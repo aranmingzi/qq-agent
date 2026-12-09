@@ -211,7 +211,7 @@ function main() {
   if (!fs.existsSync(path.join(ROOT, 'data', 'config.json'))) {
     throw new Error('找不到 data/config.json，无法生成脱敏配置');
   }
-  const rawCfg = JSON.parse(fs.readFileSync(path.join(ROOT, 'data', 'config.json'), 'utf8'));
+  const rawCfg = JSON.parse(fs.readFileSync(path.join(ROOT, 'data', 'config.json'), 'utf8').replace(/^\uFEFF/, ''));
   const secrets = collectSecrets(rawCfg);
   say(`将剔除 ${secrets.ids.length} 个 QQ/群号、${secrets.keys.length} 个密钥`);
   say('');
