@@ -199,15 +199,16 @@ export function QqCallPage() {
   }
 
   return (
-    <div className="flex flex-col gap-5">
+    <div className="scrollbar-thin h-full overflow-y-auto px-4 py-5 lg:px-8 lg:py-7">
+      <div className="mx-auto flex max-w-5xl flex-col gap-5 animate-slide-up">
       <PageHeader
-        eyebrow="运行"
-        title="QQ 通话"
-        description="在真的 QQ 客户端里替你接电话。接电话没有撤销，所以默认全关。"
+        eyebrow="通话与声音"
+        title="QQ 接听电话"
+        description="让 TA 在真实 QQ 客户端里帮你接听来电。接听操作不可撤销，所以默认关闭。"
         actions={
           <Button variant="outline" size="sm" onClick={() => void refresh()} disabled={probing}>
             <RefreshCw className="h-3.5 w-3.5" />
-            刷新
+            刷新检测
           </Button>
         }
       />
@@ -481,6 +482,7 @@ export function QqCallPage() {
           />
         </div>
       ) : null}
+      </div>
     </div>
   );
 }

@@ -297,7 +297,7 @@ const RE_NOISE = /^[\s]*(?:哦+|嗯+|啊+|哈+|嘿+|嗨+|嘻+|呵+|额+|诶+|哎
  * @param {object} m 消息（store 的原始形态）
  * @returns {'high'|'mid'|'low'}
  */
-export function valueOf(m) {
+export function valueOf(m, { keywordGuard = [] } = {}) {
   if (!m) return 'low';
   // 带图：提示词要用 #消息id 去取图；引用：唯一的"这句在回谁"线索。两者不参与压缩。
   if (Array.isArray(m.media) && m.media.length) return 'high';
@@ -307,6 +307,16 @@ export function valueOf(m) {
   if (RE_COMMIT.test(t)) return 'high';
   if (RE_QUESTION.test(t) || RE_QUESTION_TAIL.test(t)) return 'high';
   if (RE_WHEN.test(t)) return 'high';
+  // 语义关键词（2026-10-31「开盒事故」）：像「挖槽，盒」这种 3 字惊呼本身
+  // 没什么信息，但它是**下一句话的消歧现场**——丢了它，下一轮的省略句
+  // （"把调戏你的开盒了"→"开别人"）就会被猜错指代。命中关键词的短句
+  // 不判 low（保底 mid），长度封顶 12 字防长句偶然带词整条免检。
+  const guard = Array.isArray(keywordGuard) ? keywordGuard : [];
+  if (guard.length && t.length <= 12) {
+    for (const kw of guard) {
+      if (kw && t.includes(String(kw))) return 'mid';
+    }
+  }
   // 极短且没信息：这类最多，也正是"每条都带时间和昵称前缀白烧预算"的来源
   if (t.length <= 4) return 'low';
   if (RE_NOISE.test(t)) return 'low';

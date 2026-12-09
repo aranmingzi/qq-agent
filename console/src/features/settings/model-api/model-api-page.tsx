@@ -20,6 +20,7 @@ import {
 } from 'lucide-react';
 import type { BrainPreset } from '@/types';
 import { cn } from '@/lib/utils';
+import { FloatingSaveBar } from '@/components/floating-save-bar';
 import { PageHeader } from '@/components/page-header';
 import { SectionCard } from '@/components/section-card';
 import { EmptyState } from '@/components/empty-state';
@@ -258,8 +259,9 @@ export function ModelApiPage() {
     <div className="scrollbar-thin h-full overflow-y-auto">
       <div className="mx-auto max-w-[1180px] px-4 pb-8 pt-5 sm:px-6 lg:px-8 lg:pt-7">
         <PageHeader
-          title="模型 API"
-          description="配置主模型、推理参数与路由策略。预设只改参数，不覆盖已选模型；密钥仅在保存或测试时提交。"
+          eyebrow="偏好与连接"
+          title="模型与大脑"
+          description="新手只需选服务商、填好 API Key 并挑一档脑力预设即可；温度、轮数与路由策略可按需微调。"
           actions={
             <div className="flex flex-wrap items-center gap-2">
               <SaveIndicator dirty={dirty} state={saveState} />
@@ -270,13 +272,14 @@ export function ModelApiPage() {
                 disabled={!dirty || saveState === 'saving'}
               >
                 <Undo2 />
-                放弃更改
+                放弃
               </Button>
               <Button
                 variant="primary"
                 size="sm"
                 onClick={() => void model.save()}
                 disabled={!dirty || saveState === 'saving'}
+                className="bg-accent text-accent-foreground hover:bg-accent-strong"
               >
                 {saveState === 'saving' ? <Loader2 className="animate-spin" /> : <Save />}
                 保存设置
@@ -926,33 +929,18 @@ export function ModelApiPage() {
           </aside>
         </div>
 
-        {dirty ? (
-          <div className="sticky bottom-0 z-20 mt-6 flex flex-wrap items-center gap-3 border-t border-border bg-background/95 py-3 backdrop-blur">
-            <SaveIndicator dirty={dirty} state={saveState} />
-            <span className="text-[11px] text-muted">
-              修改尚未写入运行配置，保存后下一次运行生效。
-            </span>
-            <div className="ml-auto flex items-center gap-2">
-              <Button
-                variant="secondary"
-                size="sm"
-                onClick={model.discard}
-                disabled={saveState === 'saving'}
-              >
-                放弃
-              </Button>
-              <Button
-                variant="primary"
-                size="sm"
-                onClick={() => void model.save()}
-                disabled={saveState === 'saving'}
-              >
-                {saveState === 'saving' ? <Loader2 className="animate-spin" /> : <Save />}
-                保存设置
-              </Button>
-            </div>
-          </div>
-        ) : null}
+        <FloatingSaveBar
+          dirty={dirty}
+          saving={saveState === 'saving'}
+          errorText={
+            Object.keys(allErrors).length > 0
+              ? `有 ${Object.keys(allErrors).length} 项参数需要修正`
+              : null
+          }
+          saveLabel="保存模型设置"
+          onSave={() => void model.save()}
+          onDiscard={model.discard}
+        />
 
         <ProviderManagerDialog
           open={providerManagerOpen}

@@ -13,17 +13,31 @@ import { sleep, randInt, createEventBus, todayKey } from './util.js';
 import { buildSystemBundle, buildUserBundle } from './prompt.js';
 import { trimPromptSection } from './context-budget.js';
 import { describeBudget } from './context-budget.js';
+// 用量三档熔断（P1-1，学自 Estrella usage.js 的 usageLevelOf）。
+// 与 budget.dailyCostYuan 分工见 src/usage-gate.js 头注释：那条到顶就暂停（行为没变），
+// 这条到顶只**降档** —— 停主动发言、砍可重算的段，被 @ / 私聊照常回。
+// ⚠️ 导入名带 compute 前缀：本类也有一个 `usageGate()` 方法，同名会让方法体里的
+//    `usageGate(...)` 到底是"调自己"还是"调判据"变成一个要靠作用域规则回答的问题 ——
+//    这种问题不该出现在读代码的人脑子里。
+import { usageGate as computeUsageGate, shouldPauseProactive, describeGate } from './usage-gate.js';
 import { clipToolResult, describeClip } from './tool-result-budget.js';
 // 上下文窗口感知（2026-10-31）：这是本仓第一次"知道窗口有多大"。
 // 之前所有上限都是字符数，谁也说不清离窗口还有多远。实测本仓中文提示词
 // 1 字符 ≈ 1 token（data/sessions 里 calls===1 的 13 个样本校准，见 token-meter.js）。
-import { windowUsageOf, shouldCompact, describeUsage, CHARS_PER_TOKEN, COMPACT_THRESHOLD } from './token-meter.js';
+import { windowUsageOf, shouldCompact, describeUsage, CHARS_PER_TOKEN, COMPACT_THRESHOLD, CONTEXT_PROBE_FLOOR } from './token-meter.js';
 // 历史工具结果清理（Anthropic 的 tool result clearing）。tool-result-budget 只在
 // "结果当轮进历史时"截一次，之后那份 12000 字的搜索结果会一直躺在 messages 里到第 6 轮。
 // 这里只换 content 不动 role/tool_call_id/顺序 —— 动了就是 400（tool 消息必须配对）。
 import { clearStaleToolResults, describeClearing, KEEP_RECENT_ROUNDS } from './tool-history.js';
 import { windowLimitsOf, describePastWindow, isGroupChat, isPrivateChat, chatKindOf } from './past-window.js';
 import { selectPacks, selectToolDefs, stampPacks, describeOmitted, packOfTool, PACK_NAMES, PACKS } from './tool-scene.js';
+// 动作级工具权限（2026-10-31 P0-1，学 dsh-qqbot 的 approval-channel / qq-agent 的 allowSend 默认拒绝）
+import { decideToolPolicy, policyConfigOf, describePolicyDenial, renderPolicyDenials, POLICY_CODES } from './tool-policy.js';
+// 本轮事实账本（turn-facts.js，2026-10-31 降幻觉第二步）：
+//   实测 971 条群聊正文里"编造事实"只有个位数，真正的幻觉在行为层 ——
+//   78 个会话因额度满而一条没发出去，却烧掉 7.77% 的 prompt token。
+//   它看不见"到底发出去没有"，只能猜；这里把真实状态直接摊在它面前。
+import { newTurnFacts, noteSent, noteTool, noteDenied, snapshotQuota, renderTurnFacts, summarizeTurnFacts } from './turn-facts.js';
 import { PastSummaryStore, pickPending, renderForSummary, buildSummaryMessages, buildEditMessages, parseEdits, normalizeSummary, normalizeSlots, SUMMARY_DEFAULTS } from './past-summary.js';
 // 时间段摘要（time-digest.js, 2026-10-31, m00209）：把"刚才那半小时"按 15 分钟切片压成
 // 一行行大概。past-window 是"按条数"的滑窗，群里热闹时 20 条只覆盖 40 秒；past-summary
@@ -35,21 +49,24 @@ import { buildToolDefs, toOpenAiTools, executeTool } from './tools.js';
 import { looksLikeMonologue, looksSpokenToUser } from './monologue-guard.js';
 import { modelVisionVerdict } from './vision-scan.js';
 import { qwenVisionInfo } from './qwen-vision.js';
-import { MoodStore } from './mood.js';
+import { MoodStore, arousalOf } from './mood.js';
 import { chooseInitialModel, formatModelChain, isComplexRequest } from './model-routing.js';
 import { buildFallbackChain, isRetryableError } from './model-fallback.js';
 import { dialectFor } from './thinking-dialect.js';
 import { decideWake, describeWake } from './reply-gate.js';
+import { getReplyBudget, saveReplyBudget } from './reply-budget.js';
+import { chanceOf, recordChance, saveChanceState, CHANCE_REASONS } from './reply-chance.js';
 import { addresseeOf, TARGET } from './addressee.js';
 import { primarySpeaker, batchHasMaster, masterQQOf } from './speaker.js';
 import { recordSkip, describeSkip, newTraceId, SKIP_STAGES } from './skip-log.js';
 import { classifyLlmError, decideErrorReply, buildErrorReply, describeErrorReply, CONTEXT_RE } from './error-reply.js';
-import { mergeWindowMs, capWait, shouldHold, MERGE_DEFAULTS } from './waiting.js';
+import { mergeWindowMs, capWait, shouldHold, retriggerWindowMs, MERGE_DEFAULTS } from './waiting.js';
 import { crowdOf, isMultiAsk, describeCrowd } from './crowd.js';
 import { planActions, getMentionWait } from './action-planner.js';
 import { getExpressions } from './expression-learner.js';
-import { shouldGate, cheapWakeGate } from './wake-gate.js';
-import { talkWindowOf, noteTalkReply, notePartnerText, stickerEndsTalk, TALK_MAX_TURNS } from './talk-session.js';
+import { tiebaCorpusText as buildTiebaCorpusText } from './tieba-corpus.js';
+import { shouldGate, cheapWakeGate, localGateVerdict } from './wake-gate.js';
+import { talkWindowOf, talkOf, noteTalkReply, notePartnerText, stickerEndsTalk, renewTalkOnPartnerMessage, TALK_MAX_TURNS } from './talk-session.js';
 import { formatFactsForPrompt, formatRelationForPrompt, rememberFact, rememberRelation, listRelation, buildExtractionPrompt, parseExtraction, parseExtractionDetailed, parseReflectionOutput, factCount, decayFacts, forgetWeakFacts, loadAllFacts } from './memory-facts.js';
 import { recordRecall, trimRecallLedger } from './recall-ledger.js';
 import { DEFAULT_MAX_DOC_RATIO } from './fact-recall.js';
@@ -59,7 +76,18 @@ import { isStickerOnlyText } from './qq-face.js';
 import { formatForPrompt as formatDiaryForPrompt, writeDiaryFor, hasEntry, yesterdayKey } from './diary.js';
 import { ReflectionCursor, planRun, shouldReflect, pickUnprocessed } from './reflection.js';
 import { publishDiary as publishDiaryToQzone, remainingQuota, findPost as findQzonePost } from './qzone.js';
-import { VibeStore, collectSignals, driftLayers, renderVibe, vibeKey, topEmotion } from './vibe.js';
+import { VibeStore, collectSignals, driftLayers, renderVibe, vibeKey, topEmotion, lowMoodDetail, socialDrift, renderSocial } from './vibe.js';
+import { formatProfileForPrompt, getProfile, observeProfile } from './member-profile.js';
+// 黑话参考（jargon.js，2026-11-04）：这批消息里出现的已知词 + 释义。
+// 和 search_meme 的分工 —— 那个是模型**想起来要查**时才用，这个是它压根没意识到
+// 那个词有含义时兜一层（"典""急了"被当普通词读过去，一本正经接一句错的）。
+import { collectJargon } from './jargon.js';
+// 好感度（affinity.js）：两条腿 —— 日常信号自己攒（±0.02，封顶 ±0.35），
+// 模型显式调用 update_affinity 才走大步（±0.15，一天最多 6 笔）。
+// 数字永不进提示词，只产出「一句定性说法」+「一组行为调制参数」。
+import { getAffinity, localDelta, behaviorOf, formatAffinityForPrompt } from './affinity.js';
+// 顶用教训（promotion.js，批次 D1）：只有晋升过的、且就在这个会话攒出来的教训才注入。
+import { getPromotionBook, formatLessonsForPrompt, personaFingerprint } from './promotion.js';
 import { resolveTone, formatToneHint } from './voice-delivery.js';
 import { GSV_VOICES } from './gpt-sovits.js';
 import { personaAliases } from './personas.js';
@@ -72,6 +100,9 @@ import { recordSideUsage } from './side-usage.js';
 import { getProactiveBackoff, saveProactiveBackoff, describeWait } from './proactive-backoff.js';
 import { describeQuotaWait } from './send-quota.js';
 import { assessSticker, scanOwnStickers, describeSticker } from './sticker-quota.js';
+// 拍一拍的分寸（pokeState 用）：判据与 tools.js 的 send_poke 共用同一个 pokeBudget，
+// 两边必须同一个函数 —— 各写一份 = 提示词说"能拍"、工具说"不能拍"。
+import { pokeBudget } from './gesture.js';
 import { parseStickerLogId, isStickerSendable } from './stickers.js';
 
 /**
@@ -162,6 +193,8 @@ export class Orchestrator {
     this.lastFactsDecayAt = 0;
     /** 反思层（reflection.js）：游标 + 防重入 + 定时器。 */
     this.reflection = new ReflectionCursor();
+    /** 顶用教训（promotion.js）：候选池 → 人工晋升 → 提示词。进程内单例，读写都走磁盘。 */
+    this.lessons = getPromotionBook();
     this.reflecting = false;
     this.reflectionTimer = null;
     // 未登记段只 warn 一次（键 = 段名，跨轮去重），避免每轮刷屏
@@ -218,6 +251,8 @@ export class Orchestrator {
     // 计时器每来一条消息就重置，人多时会被一直往后推（"它卡着一句话不说"），
     // 所以要有一个从第一次起算的硬顶 —— 见 waiting.capWait。
     this.pendingWakeSince = new Map();
+    // chatKey -> 这批防抖里**最后一条消息是谁发的**（锚点式合并的判据，见 scheduleWake）。
+    this.pendingWakeSpeaker = new Map();
     this.consolidating = new Set();    // 正在整理记忆的 chatKey
     // 工具按场景装载（tool-scene.js）：chatKey -> { song: 命中时刻, ... }。
     // 只记时间戳，包本身是常量 —— 这里存的东西丢了最多是"重装一次"，不会坏。
@@ -356,19 +391,80 @@ export class Orchestrator {
       const lastOtherAt = others.length > 1 ? (Number(others[others.length - 2].ts) || 0) : 0;
       // 连续对话：她刚回过的那个人，在接话窗口内继续说 → 直接接住（不掷概率）。
       const talkCfg = getConfig().talk || {};
+      // ── m00001（2026-11-05）：接话窗口的「续命」─────────────────────────
+      // 原来窗口只从"她上一次回复"起算 20 秒 —— 对方打字慢一点（真人 30~60 秒很正常）
+      // 就过期，接话判定失效 → 掉进概率闸门 → 沉默，表现就是"聊着聊着不 @ 她就断"。
+      // 现在锚点在这批未读里说了真文字，就把窗口从**他那句**重新起算（上限 talk.sustainMs）。
+      // 红线（与判定层同语义）：最后一句是对别人说的 → 不续命（他换人聊了）；
+      // 纯表情不续命；迟到超过 sustainMs 不救活（那是新开场，该走新开场的判定）。
+      if (talkCfg.enabled !== false) {
+        const cur = talkOf(baseKey);
+        if (cur && cur.partnerId) {
+          const partnerStr = String(cur.partnerId);
+          const addrOpts = {
+            aliases,
+            selfIds: [this.onebot ? this.onebot.selfId : '', getConfig().selfId].filter(Boolean).map((x) => String(x)),
+            selfNickname: this.onebot ? this.onebot.selfNickname : ''
+          };
+          // 从尾往头找锚点在这批里的**自己最后一条**话（和闸门 continuation 分支同一套
+          // 语义）：中间夹的陌生人闲聊不挡路（这正是本次修的 bug），纯表情跳过继续找，
+          // 锚点最后那条转头 @ 别人 → 他换人聊了，这批不续。
+          for (let i = unread.length - 1; i >= 0; i--) {
+            const m = unread[i] || {};
+            if (String(m.senderId ?? '') !== partnerStr) continue;
+            if (isStickerOnlyText(String(m.text || ''))) continue;   // 纯表情：跳过往前找真文字
+            const a = addresseeOf(m, addrOpts);
+            if (a && a.target === TARGET.OTHER) break;   // 锚点最后一句真文字在跟别人说：这批不续
+            renewTalkOnPartnerMessage(baseKey, {
+              userId: partnerStr,
+              now: Number(m.ts) || Date.now(),
+              sustainMs: talkCfg.sustainMs
+            });
+            break;
+          }
+        }
+      }
       const talk = talkCfg.enabled === false ? null : talkWindowOf(baseKey, { windowMs: Number(talkCfg.windowMs) || 20000 });
       const mentionWait = getMentionWait();
+      // 情绪底色：mood 是慢变量（gesture/action-planner 都读它），这里再喂给闸门做"发言意愿"调制。
+      const moodState = this.mood.get(baseKey) ?? { score: 50 };
+      // 随机回复几率（reply-chance.js）：她在这个会话"此刻的兴致"。
+      // 落盘的慢变量 + 本地作息 → 让概率在时间维度上有记忆（聊一阵 / 潜水一晚），
+      // 而不是每条消息独立掷同一个骰子。关掉时传 null，闸门逐位退回旧行为。
+      const chanceCfg = getConfig().gate?.humanChance || {};
+      const chance = chanceCfg.enabled === false
+        ? null
+        : { ...chanceOf(baseKey), hour: new Date().getHours() };
       const decision = decideWake({
         kind, entries: unread, cfg: getConfig(), aliases, lastSelfAt, lastOtherAt, now: Date.now(), talk,
         // 寻址判定要知道它自己的 QQ 与昵称，才能认出"@ 的是不是它"
         selfId: this.onebot ? this.onebot.selfId : '',
         selfNickname: this.onebot ? this.onebot.selfNickname : '',
         // "等被叫"（action-planner.mentionWait）：弱触发一律不唤醒，被 @/点名立刻解除
-        wait: mentionWait.get(baseKey)
+        wait: mentionWait.get(baseKey),
+        // 情绪 → 发言意愿（mood 底色，缺省/关闭时在 reply-gate 内部不参与）
+        mood: { score: Number(moodState.score) || 50, arousal: arousalOf(moodState.score) },
+        // 自我发言占比（2026-11-04，"分寸"）：最近 30 条里我说了几条。
+        // 说太多了就调低一点（热群里别刷屏），一句没说又冷场就调高一点（该出声了）。
+        // 传的是**整个窗口**（含自己那条），不是 unread —— 算占比本来就要连自己一起数。
+        recent,
+        // 此刻的兴致（作息 × 漂移 × 刚说完的冷却 × 憋久了的回温）：只在概率路生效。
+        human: chance
       });
+      // 注：兴致的记账（#recordChanceOutcome）不在这里做 —— 要等**真正有没有说出口**
+      // 定下来才记（预判否掉 / 额度拦掉都算"没说"），所以放在各个出口。
       // 明确触发 = 已经被叫到了：等待状态作废
       if (decision.wake && ['private', 'at', 'at-all', 'named', 'reply-self', 'keyword', 'poke', 'continuation'].includes(decision.reason)) {
         mentionWait.clear(baseKey);
+        // 强制轮要**先占额度**（reply-budget.js 纪律②）：它们不经过阈值，
+        // 但确实会说一句。不预扣的话，预算会把整份额度分给主动插话，
+        // 结果就是"必回之外还想多说一轮"，热群里表现成话痨。
+        try {
+          const budget = getReplyBudget(getConfig().gate?.replyBudget || {});
+          if (budget.recordForced(baseKey)) saveReplyBudget(budget);
+        } catch (e) {
+          console.warn('[reply-budget] 记强制轮失败（不影响主流程）：', e?.message ?? e);
+        }
       }
       this.lastDecision.set(baseKey, { ...decision, at: Date.now(), traceId });
       const line = describeWake(baseKey, decision);
@@ -380,6 +476,30 @@ export class Orchestrator {
           if (shouldGate({ decision, kind, cfg: getConfig() })) {
             const gateCfg = getConfig().gate?.cheapWakeGate || {};
             const recentFew = this.store.recent(baseKey, { limit: Math.max(4, Number(gateCfg.messages) || 12) });
+            // ── 本地先手（改 #5，2026-11-20）：能本地拍板的「不接」不再问模型 ──────
+            // 预判提示词里那两条铁律（"（对某某说）"→不接、"（聊到我，没叫我）"→不接）
+            // 本来就是 addressee.js 算出来的事实，模型只能照抄。本地判掉 = 省一次
+            // 300~600 token / 0.3~1.5s 的往返；本地判不了的仍然交给模型（fail-open 同旧）。
+            const localCfg = gateCfg.local || {};
+            if (localCfg.enabled !== false) {
+              const lv = localGateVerdict({
+                entries: recentFew,
+                aliases,
+                selfId: this.onebot ? this.onebot.selfId : '',
+                selfNickname: this.onebot ? this.onebot.selfNickname : '',
+                cfg: localCfg
+              });
+              if (lv.verdict === 'skip') {
+                const marked = this.store.drainUnread(baseKey);
+                this.emit('log', { text: `[预判] ${baseKey} 本地规则：${lv.why}（没问模型，省一次往返）` });
+                this.noteSkip(SKIP_STAGES.CHEAP_GATE, baseKey, `唤醒预判·本地规则判定「接不上」：${lv.why}`, {
+                  unread: marked.length, stage: 'local'
+                }, traceId);
+                this.#recordChanceOutcome(baseKey, decision, false);
+                this.emit('chat-update', baseKey);
+                return false;
+              }
+            }
             const r = await cheapWakeGate({
               entries: recentFew,
               botName: getConfig().persona?.botName || '机器人',
@@ -396,6 +516,8 @@ export class Orchestrator {
               this.noteSkip(SKIP_STAGES.CHEAP_GATE, baseKey, '唤醒预判判定「接不上」，整轮没跑（未调主模型）', {
                 unread: marked.length, model: getConfig().api?.model || ''
               }, traceId);
+              // 预判否掉 = 这一批没说话：兴致回落（下一批的概率会更低一点）
+              this.#recordChanceOutcome(baseKey, decision, false);
               this.emit('chat-update', baseKey);
               return false;
             }
@@ -403,6 +525,27 @@ export class Orchestrator {
         } catch (e) {
           this.emit('log', { text: '[预判] 出错按「接」处理：' + (e && e.message ? e.message : e) });
         }
+        // ── 回复率闭环（reply-budget.js）────────────────────────────────
+        // 只在**概率放行**这条路上生效：@/私聊/点名/接话这些都是"已经确定要说"，
+        // 它们只记 forced（占额度），不在这里被拦。拦的只有"本来想插一嘴"这种情况。
+        // 位置放在预判之后：预判已经花过钱的那批不再二次拦（花了钱又不说话最亏）。
+        // dry-run 也走一遍：演练期要**把概率样本攒够**（分位数没有样本就是空表），
+        // 只是 #replyBudgetVerdict 内部会把"本来会拦"降级成一条日志，不真拦。
+        if (decision.reason === 'probability' || decision.reason === 'dry-run') {
+          const budgetVerdict = this.#replyBudgetVerdict(baseKey, decision);
+          if (budgetVerdict && budgetVerdict.allow === false) {
+            const marked = this.store.drainUnread(baseKey);
+            this.noteSkip(SKIP_STAGES.REPLY_BUDGET, baseKey, '回复率闭环：本小时的主动额度已经用完，这一批不再花模型钱', {
+              unread: marked.length,
+              ...budgetVerdict
+            }, traceId);
+            // 额度拦掉：同样算"这一批没说"（但只在概率路上才会走到这里）
+            this.#recordChanceOutcome(baseKey, decision, false);
+            this.emit('chat-update', baseKey);
+            return false;
+          }
+        }
+        this.#recordChanceOutcome(baseKey, decision, true);   // 真的要开口了
         return true;
       }
       const marked = this.store.drainUnread(baseKey);     // 标已读：不再触发；消息仍留在存档里当上下文
@@ -415,8 +558,14 @@ export class Orchestrator {
         p: decision.probability,
         tier: decision.tier,
         boosted: decision.boosted || undefined,
-        cooled: decision.cooled || undefined
+        cooled: decision.cooled || undefined,
+        // 此刻的兴致：概率路被跳过时，要把乘数写进日志 —— 否则"为什么这半小时特别安静"
+        // 只能靠猜（是没人说话？还是她兴致正好在低谷？）
+        humanMul: decision.humanMul,
+        human: decision.human
       }, traceId);
+      // 概率路跳过 = 这一批没说：兴致回落（明确触发的 reason 不在这里记账，见方法内注释）
+      this.#recordChanceOutcome(baseKey, decision, false);
       this.emit('chat-update', baseKey);
       return false;
     } catch (e) {
@@ -425,6 +574,84 @@ export class Orchestrator {
         error: String(e?.message ?? e)
       }, traceId);
       return true;
+    }
+  }
+
+  /**
+   * 随机回复几率的一次记账（src/reply-chance.js）。
+   *
+   * 把"这一批到底说没说"写回这个会话的兴致慢变量。**只在概率路上记**
+   * （CHANCE_REASONS）—— 被叫到就说属于需求，记进去会让 drift 变成话痨。
+   *
+   * 三个纪律：
+   * ① `spoke` 由**调用点的真实结局**给（预判否掉 / 额度拦掉都是"没说"），
+   *    不拿 decision.wake 猜 —— dry-run 下 wake 恒为 true，猜出来全是 hit。
+   * ② dry-run 特殊：它不真说话，但恰恰是攒样本的阶段，所以按 wouldSkip 反着记
+   *    （演练里"本来会跳过"= miss，"本来会说"= hit），否则演练期曲线永远是平的。
+   * ③ 失败静默：兴致坏了顶多退回平稳概率，绝不能影响聊天主流程。
+   *
+   * @param {string} baseKey
+   * @param {object} decision decideWake 的返回值
+   * @param {boolean} [spoke] 这一批实际有没有开口（省略时退回 decision.wake）
+   * @returns {boolean} 是否真的记了一次
+   */
+  #recordChanceOutcome(baseKey, decision, spoke) {
+    try {
+      const reason = decision?.reason;
+      if (!reason || !CHANCE_REASONS.includes(reason)) return false;
+      const cfg = getConfig().gate?.humanChance || {};
+      if (cfg.enabled === false) return false;
+      const hit = reason === 'dry-run'
+        ? decision.wouldSkip !== true
+        : (spoke === undefined ? !!decision.wake : !!spoke);
+      recordChance(baseKey, { hit }, cfg);
+      saveChanceState();
+      return true;
+    } catch {
+      return false;   // 兴致是锦上添花：记账失败不该冒泡到聊天主流程
+    }
+  }
+
+  /**
+   * 回复率闭环的一次裁决（src/reply-budget.js）。
+   *
+   * 只做三件事：把「这批消息」记成一次需求 → 要一个阈值 → 拿闸门算出的概率去比。
+   * 所有累计状态都在 ReplyBudget 里，这里不存任何东西，出错一律 fail-open（放行）。
+   *
+   * @returns {null|object} null = 本模块没参与（关掉了 / dryRun 演练 / 出错）
+   */
+  #replyBudgetVerdict(baseKey, decision) {
+    try {
+      const cfg = getConfig();
+      const rbCfg = cfg.gate?.replyBudget || {};
+      if (rbCfg.enabled === false) return null;
+      const dryRun = rbCfg.dryRun === undefined ? cfg.gate?.dryRun !== false : rbCfg.dryRun !== false;
+      // score 模式下的 probability 其实是「事后算出来的分」，不是掷骰子用的概率。
+      // 拿它当分位数样本会把表拉歪（它和 p 的分布完全不同），所以整条路都不参与。
+      if (decision.mode === 'score') return null;
+      const p = Number(decision.probability);
+      if (!Number.isFinite(p)) return null;        // 没算出概率的路径不归这里管
+      const budget = getReplyBudget(rbCfg);
+      const ids = this.store.recent(baseKey, { limit: 30 })
+        .filter((m) => !m.self && !m.read)
+        .map((m) => m.mid || `l${m.id}`);
+      const demandChanged = budget.recordDemand(baseKey, { messageIds: ids });
+      // 已评分批次的概率样本是分位数的唯一原料 —— 只有真判过（非 dryRun）的批次才有意义。
+      // dryRun 时也喂：这正是「挂一周看日志」期间把样本攒够的时刻，否则关掉演练那刻仍是空表。
+      const scored = budget.recordScore(baseKey, p);
+      if (demandChanged || scored) saveReplyBudget(budget);
+      const verdict = budget.allow(baseKey, { p });
+      if (dryRun) {
+        // 演练：只记「本来会拦」，不真拦。日志要和 GATE 分得开。
+        if (verdict.allow === false) {
+          this.emit('log', { text: `[预算·演练] ${baseKey} 本来会挡下：${verdict.detail}` });
+        }
+        return null;
+      }
+      return verdict;
+    } catch (e) {
+      console.warn('[reply-budget] 裁决出错，按放行处理：', e?.message ?? e);
+      return null;
     }
   }
 
@@ -532,15 +759,42 @@ export class Orchestrator {
     return null;
   }
 
-  /** 防抖聚批：等待 wakeDelayMs，期间每来一条消息重置计时（但有硬顶，见 capWait）。 */
+  /**
+   * 防抖聚批：等到"这批话说完了"再进场。
+   *
+   * ★ 锚点式（改 #4，2026-11-20）：**是谁在说**决定窗口要不要重新计时。
+   *   旧写法是"每来一条消息就把计时器重置成完整窗口"，于是一个正常的一问一答
+   *   （A 说一句 → 1 秒后 B 答一句 → …）会把她一直往后推：实测入站→首条 p90 9.6s、
+   *   p50 5.26s 里有一大块不是模型慢，是窗口被别人的话反复顺延。
+   *   现在的判据（学自 MaiBot 的 turn_trigger 四档防抖里的「续发 2s / 换人 0.5s」）：
+   *     · 同一个人还在续发（他那句话没打完）→ 用完整窗口，等他说完；
+   *     · 换了个人说话（A 问完 B 答）→ 只留一个**短窗**（otherSpeakerMs，默认 500ms）
+   *       让这句"落进这一批"，然后就进场 —— 不把整段对谈都等完。
+   *   硬顶仍然在（capWait 从第一次安排起算），一群人轮着刷也不会无限等。
+   *
+   * ⚠️ 为什么敢更早进场：闸门（reply-gate）在**每条入站**就决定了"这批值不值得跑"，
+   *    真正跑几轮由它和 reply-budget 决定，不是由窗口长短决定的。
+   *    窗口只决定"这一天最早什么时候开始做"，缩短它不会让她变成刷屏。
+   */
   scheduleWake(chatKey, delay = null) {
     const now = Date.now();
     // "第一次"从本轮真正空闲下来那一次算起；唤醒成功/进场时清掉。
     const since = this.pendingWakeSince.get(chatKey) || now;
     this.pendingWakeSince.set(chatKey, since);
-    if (this.pendingWake.has(chatKey)) clearTimeout(this.wakeTimers.get(chatKey));
-    this.pendingWake.add(chatKey);
-    let ms = delay ?? this.#wakeDelayFor(chatKey);
+    const speaker = this.#lastSpeakerOf(chatKey);
+    const anchorCfg = getConfig().waiting?.anchor || {};
+    const anchoring = delay == null && anchorCfg.enabled !== false;
+    let ms = delay;
+    const pending = this.pendingWake.has(chatKey);
+    if (pending) {
+      const prev = this.pendingWakeSpeaker.get(chatKey) || '';
+      const sameSpeaker = Boolean(speaker && prev && speaker === prev);
+      // 判据本身在 waiting.retriggerWindowMs（纯函数、单测覆盖）：换人 → 短窗，同人续发 → 完整窗口。
+      const shortMs = retriggerWindowMs({ anchoring, pending, sameSpeaker, otherSpeakerMs: anchorCfg.otherSpeakerMs });
+      if (shortMs != null) ms = shortMs;
+      clearTimeout(this.wakeTimers.get(chatKey));
+    }
+    if (ms == null) ms = this.#wakeDelayFor(chatKey);
     // 硬顶只对"防抖算出来的"生效：显式 delay（forceWake 传 0）必须立刻跑，
     // 否则手动点一下面板还要等 6 秒，看起来像没反应。
     if (delay == null) {
@@ -549,12 +803,26 @@ export class Orchestrator {
         maxWaitMs: Number(getConfig().crowd?.maxWaitMs) || MERGE_DEFAULTS.crowdMaxWaitMs
       });
     }
+    this.pendingWake.add(chatKey);
+    this.pendingWakeSpeaker.set(chatKey, speaker);
     const timer = setTimeout(() => {
       this.pendingWake.delete(chatKey);
       this.pendingWakeSince.delete(chatKey);
+      this.pendingWakeSpeaker.delete(chatKey);
       this.wake(chatKey).catch((error) => console.error(`[orchestrator] wake ${chatKey} 出错:`, error));
     }, ms);
     this.wakeTimers.set(chatKey, timer);
+  }
+
+  /** 这条会话最后一条消息是谁发的（锚点式合并用；拿不到就当不知道）。 */
+  #lastSpeakerOf(chatKey) {
+    try {
+      const { base } = parseChatKey(chatKey);
+      const last = this.store.recent(base, { limit: 1 })?.[0];
+      return String(last?.senderId ?? '');
+    } catch {
+      return '';
+    }
   }
 
   /**
@@ -861,7 +1129,12 @@ export class Orchestrator {
       ? null
       : talkWindowOf(baseKey, { windowMs: Number(talkCfg.windowMs) || 20000 });
     // 首条消息的"总延迟预算"从这里起算（扣掉模型生成耗时）。
-    this.sender.beginRun?.(chatKey, { tier, startedAt: Date.now(), traceId });
+    // triggerText 一起传：首条延迟里要加一段"读对方那条"的时间（对方写三行 vs 回一个字
+    // 不该等一样久）。主动发言没有触发文本，也就不加这一段。
+    this.sender.beginRun?.(chatKey, {
+      tier, startedAt: Date.now(), traceId,
+      triggerText: triggerEntries.map((m) => String(m?.text || '')).join('\n')
+    });
     // 日志行的 traceId 前缀：让"面板那一条"和"跳过记录/会话详情"能对上同一个把手。
     if (traceId) this.emit('log', { text: `[${traceId}] ${chatKey} 开始处理（档位 ${tier}，${triggerEntries.length} 条触发${proactive ? '，主动机会' : ''}）` });
 
@@ -890,7 +1163,9 @@ export class Orchestrator {
       chatId,
       aliases: personaAliases(p0, [selfNickname]),
       selfIds: [this.onebot ? this.onebot.selfId : ''],
-      selfNickname
+      selfNickname,
+      // 主人没 @、没引用、没叫名字，只是直接问一句，也算"在跟它说话"（见 speaker.js）。
+      masterQQ: masterQQOf(p0)
     });
     // 本轮触发消息 = 相关性排序的 query（2026-10-26 P2-1）。
     // 不传的话，"聊到吃辣时把忌口那条顶上来"这件事根本不可能发生 ——
@@ -911,6 +1186,18 @@ export class Orchestrator {
     // 关系记忆（跨群、覆盖式）：和 facts 分两段，混在一起会被当成条目念
     const relationText = speaker && cfg.memoryFacts?.enabled !== false
       ? formatRelationForPrompt(speaker.id, { chatKey })
+      : '';
+    // 群友人格画像（member-profile.js）：MaiBot"心理学人格模型"的本地降维版。
+    // 按 QQ 跨群、加权平均持久化；只在当前说话者样本足够时才注入，样本不足整段不出现。
+    // 观察时机：每轮拿当前说话者最近的说话记录攒一次（纯本地、零模型，几乎无成本）。
+    const memberProfileText = speaker && cfg.memberProfile?.enabled !== false
+      ? (() => {
+        observeProfile(speaker.id, this.store.recent(chatKey, { limit: Number(cfg.memberProfile?.limit) || 80 }), {
+          limit: Number(cfg.memberProfile?.limit) || 80,
+          minSamples: Number(cfg.memberProfile?.minSamples) || 12
+        });
+        return formatProfileForPrompt(speaker.id);
+      })()
       : '';
     // 群级记忆只在群里有 —— 私聊没有"这个群"这回事
     const groupFactStats = {};
@@ -935,6 +1222,35 @@ export class Orchestrator {
       const all = this.store.recent(chatKey, { limit: 10 });
       return all.length ? all[all.length - 1].ts : Date.now();
     })();
+
+    // 参与度实测（2026-11-04）：这个会话最近 30 条的**自我发言占比**。
+    // 两个消费者看同一组数：闸门侧 selfTalkMul 决定"要不要唤醒"，
+    // 提示词侧 participationText 决定"被唤醒后说多少" —— 一处算完往下传，不各算一份。
+    const participationStats = (() => {
+      try {
+        const win = this.store.recent(chatKey, { limit: 30 });
+        if (!win.length) return null;
+        const mine = win.filter((m) => m && m.self);
+        const last = mine.length ? Number(mine[mine.length - 1].ts) || 0 : 0;
+        return {
+          windowN: win.length,
+          mineN: mine.length,
+          // 没开过口时给 NaN（"还没说过话"和"0 分钟前说过"是两件事，别混成一句）
+          selfAgoMin: last > 0 ? Math.max(0, Math.round((Date.now() - last) / 60000)) : NaN
+        };
+      } catch { return null; }
+    })();
+
+    // 黑话参考（jargon.js）：这批触发消息里出现了哪些已知词。全程 fail-open，出问题返回 ''。
+    const jargonText = cfg.jargon?.enabled === false
+      ? ''
+      : collectJargon(triggerEntries, { cfg: cfg.jargon });
+
+    // 贴吧语感（tieba-corpus.js）：一批真实楼层量出来的"人怎么说话"。
+    // 与 jargon 的区别：jargon 是"这几个词什么意思"（本批消息的注脚），
+    // 它是"句子该长什么样、怎么收尾"（跨群的语感底色）—— 一个管懂不懂，一个管像不像人。
+    // 全程 fail-open：没装语料、文件坏了、开关关了，都返回 ''，整段不出现。
+    const tiebaCorpusText = buildTiebaCorpusText(cfg);
 
     const selfLabel = p0.selfNickname || this.onebot.selfNickname || p0.botName;
     const direct = triggerEntries.some((entry) =>
@@ -962,6 +1278,8 @@ export class Orchestrator {
     // 此刻最强的那一层情绪（语音链路要用它决定语气/参考音频）。
     // 为空 = 没什么特别的情绪，语音走中性档，不硬演。
     let vibeEmotion = '';
+    // 精力 / 社交意愿（vibe.js 第三维，默认关）：空串 = 整段不出现。
+    let socialText = '';
     const vibeSettings = VibeStore.configSettings();
     if (vibeSettings.enabled !== false) {
       try {
@@ -992,10 +1310,89 @@ export class Orchestrator {
         // "别扭里带一点委屈"。两者门槛一致（同一份 settings），否则会出现
         // 提示词说委屈、语音按平静念的分裂感。
         vibeEmotion = topEmotion(state.blend, vibeSettings)?.name || '';
+        // 精力/社交意愿（默认关）：只在开关打开时才跑，关着连 observeSocial 都不进，
+        // 保证升级后所有现网配置的行为逐字不变。
+        if (vibeSettings.sociability === true) {
+          if (!proactive && triggerEntries.length) {
+            this.vibe.observeSocial(key, socialDrift(signals, vibeSettings), { settings: vibeSettings });
+          }
+          const social = this.vibe.get(key, Date.now(), vibeSettings).social;
+          socialText = renderSocial(social, vibeSettings);
+        }
       } catch (e) {
         // 人设回路出错绝不影响这一轮对话：降级回原来那行情绪提示。
         console.warn('[vibe] 组装失败（已降级）：', e?.message || e);
         vibeText = '';
+      }
+    }
+
+    // ── 好感度（affinity.js）：这个人现在跟它多近 ────────────────────────
+    // 和 member-profile 的区别：那个是"他什么性子"（对方属性），这个是"你怎么看他"
+    // （自己的态度）。和 vibe 的区别：vibe 是这一小时的心情，这个是跨月的关系。
+    //
+    // 两条腿刻意差一个数量级：日常信号（他主动找我 / 他连着怼我）每次 ±0.02、
+    // **封顶 ±0.35**，能攒到"挺熟"但到不了"自己人"；模型显式调 update_affinity
+    // 才 ±0.15、无封顶、一天最多 6 笔 —— 要走到极端必须有"确实发生过的事"。
+    // MumuBot 那版纯工具驱动的数字最后被整块删除（全群顶格 = 没有区分度），
+    // 这个封顶就是为那件事留的。
+    let affinityText = '';
+    let affinityBehavior = null;
+    let affinityScore = 0;
+    if (speaker?.id && cfg.affinity?.enabled !== false) {
+      try {
+        const aff = getAffinity(cfg.affinity || {});
+        if (!proactive && triggerEntries.length) {
+          const hisEntries = triggerEntries.filter((e) => String(e?.senderId || '') === String(speaker.id));
+          // 敌意只认**他本人**说的，而且是 closeHostile 那套词表（和 mood 的 attackCount
+          // 共用一份，两地各写一遍词表迟早只改一处）。
+          const near = /(傻逼|智障|弱智|废物|去死|草你|你妈|滚出|有多远滚|闭嘴|烦死)/i;
+          // 低落复用 vibe 的词表与三条否决（"在说别人""转发长文"都不算）。
+          const low = lowMoodDetail(triggerEntries.map((e) => String(e?.text || '')).join('\n'));
+          const sig = localDelta({
+            hisCount: hisEntries.length,
+            towardMe: hisEntries.some((e) => isDirectMessage(e, {
+              kind, selfNickname: selfLabel, botName: p0.botName,
+              selfId: this.onebot ? this.onebot.selfId : ''
+            })),
+            hostile: hisEntries.filter((e) => near.test(String(e?.text || ''))).length,
+            lowMoodLevel: low.level === 'strong' ? 2 : (low.level === 'weak' ? 1 : 0)
+          });
+          // delta 为 0 时 observe 自己会返回「变化量是 0」，这里不用先判。
+          aff.observe(speaker.id, { delta: sig.delta, cause: sig.cause, source: 'local' });
+        }
+        const rec = aff.get(speaker.id);
+        affinityScore = Number(rec.score) || 0;
+        affinityText = formatAffinityForPrompt(rec, { settings: aff.settings });
+        affinityBehavior = behaviorOf(affinityScore);
+      } catch (e) {
+        // 好感度坏了不影响这一轮对话 —— 降级成"没有这一层"。
+        console.warn('[affinity] 组装失败（已降级）：', e?.message || e);
+        affinityText = '';
+        affinityBehavior = null;
+        affinityScore = 0;
+      }
+    }
+
+    // ── 顶用教训（promotion.js）：从真实反馈里攒出来、已经批过的行为提示 ──────
+    // 三段闸门各管一段：扫会话攒证据 → 人工 --promote → 这里注入。
+    // 只认 status='promoted'，且**只在这个会话自己的群生效**（scope 跨群不合并，
+    // 注入时也不破例：A 群试出来的分寸拿到 B 群就是张冠李戴）。
+    // 没有教训时是空串，整段不出现 —— 不占预算，也不给提示词添"训话"。
+    let lessonsText = '';
+    if (cfg.lessons?.enabled !== false) {
+      try {
+        lessonsText = formatLessonsForPrompt(this.lessons, {
+          chatKey: baseKey,
+          now: Date.now(),
+          limit: Number(cfg.lessons?.limit) || 3,
+          enabled: true,
+          personaVersion: cfg.lessons?.checkPersonaVersion === true ? personaFingerprint(p0) : '',
+          maxChars: Number(cfg.lessons?.maxChars) || 0
+        });
+      } catch (e) {
+        // 教训读不出来不该影响这一轮：降级成"没有这一层"。
+        console.warn('[lessons] 组装失败（已降级）：', e?.message || e);
+        lessonsText = '';
       }
     }
 
@@ -1076,6 +1473,8 @@ export class Orchestrator {
 
     const sysBundle = buildSystemBundle({
       persona,
+      // 群聊/私聊两套系统提示：kind 决定用哪套文案（段名/段序/配额不变）。
+      kind,
       extraSections: this.promptSections(),
       // 技能 SOP（唱歌/链接/视频 1293 字）只在对应包激活时才拼进 system，
       // 97.7% 的轮次整段不出现。放在最后是为了不破坏前缀缓存。
@@ -1096,9 +1495,36 @@ export class Orchestrator {
         if (typeof timer.unref === 'function') timer.unref();
       })
     ]);
+    // ── 本轮事实账本（turn-facts.js，2026-10-31）────────────────────────
+    // 首轮（还没发生任何事）唯一值得告诉它的：这一分钟还剩几条额度。
+    // 群聊才给 —— 私聊兜底路径已经很密，不该再往里塞新段（私聊提示词一个字节都不许变）。
+    const turnFacts = newTurnFacts();
+    if (kind === 'group') {
+      try {
+        const q = typeof this.sender?.quotaFor === 'function' ? this.sender.quotaFor(chatKey) : null;
+        if (q && !q.unlimited) snapshotQuota(turnFacts, { limit: q.limit, used: q.used });
+      } catch { /* 额度算不出来就不提这件事 */ }
+    }
+    const turnFactsText = kind === 'group' ? renderTurnFacts(turnFacts, { phase: 'start' }) : '';
+
+    // ── 用量档位（P1-1，usage-gate.js）──────────────────────────────────
+    // 每轮算一次，判据是纯函数。默认配置下（dailyTokens=0、dailyCostYuan=0）
+    // 恒为 ok，dropSections 是空数组 ⇒ 下面的提示词与改造前逐字相同。
+    //
+    // 只算一次的理由：`todayUsage()` 要读盘 + 遍历运行中会话，
+    // 一处算完往下传，比在 prompt 与发送两处各算一次更不容易漂。
+    const gateState = this.usageGate();
+    if (gateState.level !== 'ok') {
+      // 只在真降档时说话：平时每轮打一行"预算正常"等于没有日志。
+      this.emit('log', { text: describeGate(gateState) });
+    }
+
     const userBundle = buildUserBundle({
       chatKey, kind, chatId, chatName,
       triggerEntries,
+      // 降档时要砍的段（空数组 = 一个都不砍）。判据在 usage-gate.js，
+      // prompt 侧只按名字过滤 —— 它不该知道"为什么砍"。
+      dropSections: gateState.dropSections,
       // 这批里有几个人在等它（crowd.js）。solo/none 时 prompt 侧整段不出现。
       crowd,
       store: this.store,
@@ -1111,11 +1537,21 @@ export class Orchestrator {
           perSlotMax: Number.isFinite(Number(cfg.pastSummary?.perSlotMax))
             ? Math.max(0, Number(cfg.pastSummary.perSlotMax))
             : SUMMARY_DEFAULTS.perSlotMax,
-          slotMode: cfg.pastSummary?.slotMode !== false
+          slotMode: cfg.pastSummary?.slotMode !== false,
+          // 带来源（2026-11-04）：摘要条目写入时已经记了来源消息 id（applyEdits 的 sources），
+          // 但以前渲染时从来没读过它 —— 于是摘要读起来像一份无人称的会议纪要。
+          // 这里把"谁说的"补进渲染文本，磁盘上的 summary 一个字节不动。
+          withSource: cfg.pastSummary?.withSource !== false,
+          nameOf: (id) => {
+            const m = this.store.findByLocalId(chatKey, id);
+            return String(m?.senderName || '').trim();
+          }
         }),
       stickerEntries,
       // 时间段摘要（time-digest.js）：滑出热窗口的那半小时/一小时的大概。空串 = 整段不出现。
       digestText,
+      // 本轮事实账本首轮版（turn-facts.js）：只有"这一分钟还剩几条额度"。空串 = 整段不出现。
+      turnFactsText,
       // 按需工具（P1）：哪些包没挂出来。空串 = 整段不出现（私聊永远是空串）。
       toolPacksText,
       // 本轮激活的工具包：user 侧的表情包段要用它判断"能不能提 list_stickers"。
@@ -1130,6 +1566,8 @@ export class Orchestrator {
       moodText,
       // 人设回路（此刻心情 / 关系账本 / 沉默档）。为空 = 没什么特别的情绪，不注入。
       vibeText,
+      // 精力/社交意愿（第三维，默认关）：关着时永远是空串，整段不出现。
+      socialText,
       // 此刻最强情绪名（语音链路用；为空 = 中性档）
       vibeEmotion,
       // 【此刻的语气】那一段（voice-delivery 产出的写法提示），没有情绪时为空
@@ -1151,6 +1589,7 @@ export class Orchestrator {
         tier,
         hour: new Date().getHours(),
         moodScore: moodScoreNow,
+        moodArousal: arousalOf(moodScoreNow),
         hasSticker: stickerEntries.length > 0,
         canVoice: cfg.audio?.enabled !== false,
         // 真实剩余额度（-1 表示不限/未知）：让"最多几条"和发送侧同一个数。
@@ -1161,6 +1600,14 @@ export class Orchestrator {
         // （与文本桶分开，缺省 1 张/分钟）。实测 31 次表情失败里 30 次是这两条，
         // 全部可以在调用之前就知道 —— 提前说清楚，省下"调一次、撞墙、再改口"的一整轮。
         sticker: this.stickerState(chatKey, { cfg, stickerEntries }),
+        // 拍一拍这一轮到底能不能拍（2026-11-08，与 sticker 同型）：
+        // 以前 pokeOk 只看"心情 >35 且不是深夜"，而真正拦她的是**会话冷却（45 秒）**、
+        // **目标冷却（同一个人 20 分钟）**、**连戳炸毛**（人家连着戳她 4 下，回拍像弹簧）。
+        // 三条都能在调用之前就知道 —— 提前说清楚，省下"调一次、撞墙、再改口"的一整轮。
+        poke: this.pokeState(chatKey, { cfg, moodScore: moodScoreNow }),
+        // 好感度的行为调制（数值不进提示词，只改预算）：
+        // 熟了多给一条气泡、愿意甩表情、敢拍；生分反过来。
+        affinity: affinityBehavior,
       }),
       // 学到的表达（只读正式库；候选库永远进不来）
       expressions: getExpressions().pick(parseChatKey(chatKey).base, { limit: 3 }),
@@ -1168,7 +1615,24 @@ export class Orchestrator {
       extensionSections: this.promptSections(),
       factsText,
       relationText,
+      memberProfileText,
+      // 你跟他现在怎样（affinity.js）：一句定性说法，没有数字。
+      // 低于 minShow（默认 0.25）时是空串 —— 陌生人身上多一句话都是负担。
+      affinityText,
+      // 顶用教训（promotion.js）：晋升过、且属于这个群的几条行为提示。空串 = 整段不出现。
+      lessonsText,
       groupFactsText,
+      // 黑话参考（jargon.js）：这批消息里出现的已知词 + 释义。空串 = 整段不出现。
+      // 只扫**这批触发消息**（不是整个窗口）：它是"这几句话在说什么"的即时注脚，
+      // 不是背景知识库 —— 拿 40 条旧消息去匹配会把它变成一本跟当前无关的词典。
+      jargonText,
+      // 贴吧语感（tieba-corpus.js）：短句/语气词/反问的画像 + 例句。空串 = 整段不出现。
+      // 它不依赖这批消息，只依赖"语料库在不在、开关开不开"——所以每轮都一样，能吃到缓存。
+      tiebaCorpusText,
+      // 参与度实测（prompt.js::participationText 的第二参）：这个群最近 30 条里我说了几条。
+      // 它是提示词侧唯一能看到"我说过多少"的地方 —— 闸门侧的 selfTalkMul 看的是同一组数，
+      // 一处影响"要不要唤醒"，一处影响"被唤醒后怎么把握分量"。
+      participationStats,
       diaryText
     });
 
@@ -1288,25 +1752,33 @@ export class Orchestrator {
     // "群友索要主人专属操作"由提示词里的拒绝规则拦（见 securityRules）。
     const isMaster = batchHasMaster(triggerEntries, { kind, chatId, persona });
     const searchEnabled = cfg.webSearch?.enabled !== false;
-    // 开关类过滤单独抽出来：按需装载（load_tools）把包加回来时**必须再走一遍**，
-    // 否则"关掉视频功能"的会话会被模型一句 load_tools 把 watch_video 装回来。
+    // 动作级工具权限（tool-policy.js，2026-10-31 P0-1）：
+    //   以前这里是一串 if，只挡了 3 个 masterOnly 工具；改成查表后仍然**必须留在
+    //   `selectToolDefs` 之前** —— ctx.enablePack 是从 allAllowed 里把包加回来的，
+    //   放后面等于给 load_tools 留了一道后门。
+    //   能力开关一次性算好塞进 flags，判定函数保持纯函数、可单测。
+    const policyFlags = {
+      vision: visionEnabled,
+      // qwen 通道：走 qwen 模式时不需要 key（本地/自建端点），否则必须有 key。
+      qwenVision: visionMode === 'qwen' || qwenVision.hasKey,
+      audio: cfg.audio?.enabled !== false && cfg.audio?.asr?.enabled !== false,
+      search: searchEnabled,
+      video: cfg.video?.enabled !== false,
+      routing: Boolean(cfg.api?.routing?.enabled && cfg.api?.routing?.allowModelEscalation
+        && String(cfg.api?.complexModel || '').trim()),
+      sceneTrim: Boolean(sceneTrim)
+    };
+    const policyCtx = { kind, chatId, isMaster, cfg, flags: policyFlags };
+    /** 本轮被策略挡下的动作（喂给 turn-facts 与 session 详情，不静默）。 */
+    const policyDenied = new Map();
     const switchAllowed = (d) => {
-      if (!visionEnabled && (d.name === 'get_message_images' || d.name === 'get_sticker_image')) return false;
-      // 语音识别：语音功能或识别关掉时，不把 voice_to_text 暴露给模型
-      if ((cfg.audio?.enabled === false || cfg.audio?.asr?.enabled === false) && d.name === 'voice_to_text') return false;
-      if (d.name === 'qwen_vision' && visionMode !== 'qwen' && !qwenVision.hasKey) return false;
-      if (!searchEnabled && (d.name === 'web_search' || d.name === 'web_fetch')) return false;
-      // 看视频：关掉时不挂载（省一个工具位，也避免模型对着关掉的能力反复试）
-      if (d.name === 'watch_video' && cfg.video?.enabled === false) return false;
-      // 主人专属工具：仅主人触发时挂载（群友/他人触发时模型看不到这些工具）
-      if (d.masterOnly && !isMaster) return false;
-      if (d.name === 'escalate_reasoning'
-          && !(cfg.api?.routing?.enabled
-            && cfg.api?.routing?.allowModelEscalation
-            && String(cfg.api?.complexModel || '').trim())) return false;
-      // 不裁场景时（私聊/主人会话）load_tools 是纯噪声：那儿工具全挂着，它无事可做。
-      if (d.name === 'load_tools' && !sceneTrim) return false;
-      return true;
+      const v = decideToolPolicy({ name: d.name, def: d, ctx: policyCtx });
+      if (v.allow) return true;
+      // feature-off 是常态（没配视觉模型就一直关着），不记账，否则日志没法看。
+      if (v.code !== POLICY_CODES.FEATURE_OFF) {
+        policyDenied.set(d.name, { name: d.name, code: v.code, reason: v.reason });
+      }
+      return false;
     };
     const allAllowed = this.toolDefs.filter(switchAllowed);
     const scenePick = selectToolDefs(allAllowed, { active: scenePacks.active, enabled: sceneTrim });
@@ -1314,6 +1786,14 @@ export class Orchestrator {
     const openAiTools = toOpenAiTools(toolDefs);
     if (scenePick.removed.length) {
       session.toolScene = { removed: scenePick.removed, packs: [...scenePacks.active], matched: scenePacks.matched };
+    }
+    // 被动作策略挡下的工具记账：只记"因为权限/位置/配置"被挡的，不记 feature-off。
+    // 写进 session 是为了面板上能回答"她这轮为什么没发表情"。
+    if (policyDenied.size) {
+      session.toolPolicy = { denied: [...policyDenied.values()], checkedAt: Date.now() };
+      for (const d of policyDenied.values()) {
+        this.emit('log', { text: describePolicyDenial(d) });
+      }
     }
     // 插件工具：从注册表取 specs，转换后追加（插件工具已是 OpenAI 形状，直接铺平 function）
     const pluginSpecs = this.registry.specs();
@@ -1358,6 +1838,10 @@ export class Orchestrator {
       moodScore: moodScoreNow,
       // 此刻情绪名（空 = 没情绪）；send_voice 的 emotion 传 auto 时用它
       vibeEmotion,
+      // 好感度（不带数字，只有档位标签与调制参数）：工具面板/扩展读得到，
+      // 但**任何提示词渲染都不许碰这两个字段** —— 见 affinity.js 的三条纪律。
+      affinityLevel: affinityBehavior?.tag || 'plain',
+      affinityBehavior,
       /**
        * 按需装载工具包（P1，供 load_tools 调用）。
        * **真的**把定义加回 toolDefs / openAiTools —— 下一轮 round 就能调，
@@ -1481,16 +1965,31 @@ export class Orchestrator {
       // 动手的动作只有一个 —— 清掉深在历史里的工具原文（最轻的压缩）。
       // 只做一次，做完记 locked，避免每轮都扫一遍全量 messages。
       if (!compactDone) {
-        const w = await this.#windowLimit(activeModel, fallbackEndpoint?.baseUrl || cfg.api.baseUrl);
-        const usage = windowUsageOf({
+        const charsPerToken = Number(cfg.api.charsPerToken) || CHARS_PER_TOKEN;
+        // 第一步：**不发任何请求**，先用手配窗口（没配就是"未知"）算一遍。
+        let usage = windowUsageOf({
           messages,
-          contextWindow: w,
-          charsPerToken: Number(cfg.api.charsPerToken) || CHARS_PER_TOKEN,
+          contextWindow: contextWindowOf(cfg, 0),
+          charsPerToken,
           reserveTokens: roundBudget
         });
+        // 第二步：没手配、而且这一轮确实已经堆得够大，才去 /models 探一次真实窗口。
+        //
+        // 为什么要卡这道门槛（2026-10-31 踩的）：探窗口本身是一次 HTTP 请求，
+        // 而它走在**回复链路**上。常规一轮真机 p90 约 1.5 万 token，根本顶不到任何
+        // 现代模型的窗口，为它多一次网络往返是纯亏 —— 更糟的是把"一轮只发一次请求"
+        // 这条既有契约打破了（test-send-quota-e2e 当场抓到）。
+        // 门槛以下就当"窗口未知"：不压缩、只记录，交给既有的超长收缩重试兜底。
+        const probeFloor = Math.max(0, Number(cfg.api.contextProbeFloor) || CONTEXT_PROBE_FLOOR);
+        if (usage.assumed && usage.tokens >= probeFloor) {
+          const w = await this.#windowLimit(activeModel, fallbackEndpoint?.baseUrl || cfg.api.baseUrl);
+          if (w > 0) {
+            usage = windowUsageOf({ messages, contextWindow: w, charsPerToken, reserveTokens: roundBudget });
+          }
+        }
         // 窗口是猜的（/models 没给、也没手配）时只记一次日志，不压缩 ——
         // 拿一个猜出来的 128K 去砍用户真实历史，比不砍更糟。
-        if (usage.assumed && !windowWarned) {
+        if (usage.assumed && !windowWarned && usage.tokens >= probeFloor) {
           windowWarned = true;
           this.emit('log', { text: `${describeUsage(usage)}（模型窗口未知，不会据此压缩；可在设置里填 contextWindow）` });
         }
@@ -1778,7 +2277,27 @@ export class Orchestrator {
           session: { chatKey, sent: ctx.session.sent },
         });
         let result;
-        if (beforeHook.vetoed) {
+        // ── 第二道闸门：动作级权限复查（2026-10-31 P0-1）──
+        // 第一道在 switchAllowed（决定"挂不挂出来"），这一道决定"准不准执行"。
+        // 两道都要：模型可以凭上下文硬编一个没挂出来的工具名（实测拼错名 1 次），
+        // 插件工具也从不经过 switchAllowed。这里挡住才算真的挡住了。
+        const gateDef = toolDefs.find((d) => d.name === name);
+        const gateVerdict = decideToolPolicy({ name, def: gateDef, ctx: policyCtx });
+        if (!gateVerdict.allow) {
+          const denyItem = { name, code: gateVerdict.code, reason: gateVerdict.reason };
+          this.emit('log', { text: describePolicyDenial(denyItem) });
+          // 记进本轮事实账本：下一轮要让模型看见"这个动作被挡了"，
+          // 否则它会以为自己做成了，然后顺着编下去（这是最难查的一类幻觉）。
+          noteDenied(turnFacts, denyItem);
+          recordSkip({
+            stage: SKIP_STAGES.TOOL_DENIED,
+            chatKey,
+            traceId: session.traceId,
+            reason: `模型想调 ${name}，被动作权限挡下：${gateVerdict.reason}`,
+            detail: { tool: name, code: gateVerdict.code }
+          });
+          result = { content: `错误：${gateVerdict.reason}`, isError: true };
+        } else if (beforeHook.vetoed) {
           // 被否决：把否决原因作为工具结果回灌给模型，让它换个说法
           this.emit('log', { text: `[插件否决] ${name} 被 ${beforeHook.vetoed.owner} 否决：${beforeHook.vetoed.reason}` });
           result = { content: `错误：${beforeHook.vetoed.reason}`, isError: true };
@@ -1855,7 +2374,14 @@ export class Orchestrator {
         this.sessions.update(session.id);
         this.emit('session-update', session.id);
         if (name === 'finish') {
-          finish = true;
+          // ★ 2026-10-31（group:10000003）：finish 可能被工具自己驳回 ——
+          //   那一轮她只发了「拿去，不许嫌字多啊」这种预告、正文一个字没有，
+          //   tools.js 的 finish 会返回 isError 让她先补内容。
+          //   以前这里无条件 `finish = true`，工具驳回也照样退出循环，
+          //   等于"拦了但没给她补的机会"，只是把 finishReason 弄丢了。
+          //   现在只有真收尾（非 error）才退出，否则继续下一轮。
+          if (!result?.isError) finish = true;
+          else this.emit('log', { text: '[finish驳回] ' + String(result?.content ?? '').slice(0, 80) });
           // 修复：模型调 finish 收尾时，若它把话写在 content 里没走 send_message → 私聊兜底发出
           const privateChat = isPrivateChat(ctx.chatKey);
           const finContent = (typeof msg?.content === 'string' ? msg.content : '').trim();
@@ -1885,7 +2411,49 @@ export class Orchestrator {
           }
         }
       }
+      // ── 说完即收尾（2026-11-20 改 #1）─────────────────────────────
+      // send_message 真发出去了 → 这一轮已经完成，不再请求下一轮。
+      // 依据：① 提示词本来就这么写（"调用成功就等于说完""不用再调 finish 收尾"）；
+      //      ② 实测每 run 平均 2.25 次往返、p90 三次，每轮输入 ~9.6K token，
+      //         而第二轮除了补一句 finish 之外几乎不产出 —— 首条延迟 p50 5.26s
+      //         里有很大一块就是它；
+      //      ③ agent 侧的铁律（agent-arch-survey-2026.md §11）：控制流靠结构化信号，
+      //         "已投递"本来就是 stop 级信号，不该再问一次自然语言。
+      // 例外：本轮有图片工具结果（她还没"看"过，必须留一轮回应）；
+      //       预告/长文被吞/一条没发出去这三种，tools.js 不会置 turnEnded。
+      if (ctx.turnEnded && getConfig().send?.stopAfterSend !== false && !imageUserMessages.length) {
+        finish = true;
+        session.finishReason = 'sent';
+        this.emit('log', { text: '[send收尾] 已投递 → 本轮结束，省掉一次完整往返' });
+      }
       messages.push(...toolResults.map(({ role, tool_call_id, name, content }) => ({ role, tool_call_id, content, name })));
+      // ── 本轮事实账本（turn-facts.js，2026-10-31 降幻觉第二步）──────────
+      // 位置：紧跟这一轮的工具结果之后、下一轮请求之前。
+      // 为什么是 role:'user' 而不是塞进 system：system 是缓存前缀，每轮改它等于把
+      // 整个前缀缓存打掉（Manus 那条铁律：前缀稳定/只追加/别回改）。这里全部是
+      // **往后追加新消息**，前面一个字节都没动。
+      // 为什么必须有：模型看不到"这句话到底发出去没有"，只能从上下文里猜。
+      // 实测 78 个会话因额度满而一条没发出去，却烧掉 2,550,975 prompt tokens（7.77%）
+      // —— 它以为自己在回话，其实是空跑一整轮，事后当然不记得发生过什么。
+      if (kind === 'group') {
+        try {
+          const rebuilt = newTurnFacts();
+          if (turnFacts.quota) rebuilt.quota = turnFacts.quota;
+          for (const s of ctx.session.sent || []) noteSent(rebuilt, s);
+          for (const m of ctx.session.messages || []) {
+            if (m && m.toolCall && m.toolCall.name) {
+              noteTool(rebuilt, { name: m.toolCall.name, isError: m.toolCall.isError });
+            }
+          }
+          for (const d of turnFacts.denied) noteDenied(rebuilt, d);
+          Object.assign(turnFacts, rebuilt);
+          const factsText = renderTurnFacts(turnFacts, { phase: 'progress' });
+          if (factsText) messages.push({ role: 'user', content: factsText });
+        } catch (e) {
+          // 账本自己出错绝不能影响这一轮 —— 它只是辅助信息。
+          console.warn('[turn-facts] 渲染失败（按无账本继续）：', e?.message ?? e);
+        }
+      }
       // 图片消息跟随在全部 tool 结果之后（OpenAI 校验要求每个 tool_call 都有对应 tool 消息）
       messages.push(...imageUserMessages);
       // 给 UI 的简化消息流（跳过纯 tool 结果的重复展示）
@@ -1919,7 +2487,7 @@ export class Orchestrator {
           retried++;
           try {
             const retryMsg = [
-              { role: 'system', content: buildSystemBundle({ persona: ctx.persona, extraSections: this.promptSections() }).text },
+              { role: 'system', content: buildSystemBundle({ persona: ctx.persona, extraSections: this.promptSections(), kind: 'private' }).text },
               { role: 'user', content: '【系统提醒】你刚才收到主人的私聊消息，但没有给出任何回复就结束了。私聊规则：主人私聊你时必须回复。请只用自然中文输出一条简短回复正文，不要调用工具，不要输出任何 XML、DSML、invoke、parameter 或函数调用标记。' }
             ];
             const { chatCompletion } = await import('./llm.js');
@@ -1943,6 +2511,17 @@ export class Orchestrator {
           }
         }
       }
+    }
+
+    // 回复率闭环的兑现记账：只要这一轮真的发出了文字，就消耗一份主动额度。
+    // 记在**发出之后**而不是决定要说的时候 —— 决定要说不等于说出口（可能被出口闸门拦下）。
+    try {
+      if (session.sent.some((x) => x.type === 'text')) {
+        const budget = getReplyBudget(getConfig().gate?.replyBudget || {});
+        if (budget.recordReply(baseKey)) saveReplyBudget(budget);
+      }
+    } catch (e) {
+      console.warn('[reply-budget] 记兑现失败（不影响主流程）：', e?.message ?? e);
     }
 
     // 模型自己选择不说话 = **正常终态**，但必须落账。
@@ -1993,7 +2572,20 @@ export class Orchestrator {
       const stickerOnly = isStickerOnlyText(last?.text);
       const ended = stickerOnly && fromPartner && !!talkBefore?.active
         && stickerEndsTalk(talkBefore, { tolerant: talkCfg.stickerTolerant !== false });
-      if (fromPartner && !stickerOnly) notePartnerText(baseKey);   // 表情不刷新宽限，否则连发表情无限续命
+      // m00001：锚点的话可能夹在批次中间（最后一条是别人插的嘴）。
+      // 宽限计时要看"锚点最后一条真文字"，不是"这批最后一条"。
+      let partnerTexted = fromPartner && !stickerOnly;
+      if (!partnerTexted && talkBefore?.partnerId) {
+        const pStr = String(talkBefore.partnerId);
+        for (let i = triggerEntries.length - 1; i >= 0; i--) {
+          const m = triggerEntries[i] || {};
+          if (String(m.senderId ?? '') !== pStr) continue;
+          if (isStickerOnlyText(String(m.text || ''))) break;   // 锚点最后一条是纯表情：宽限不刷新
+          partnerTexted = true;
+          break;
+        }
+      }
+      if (partnerTexted) notePartnerText(baseKey);   // 表情不刷新宽限，否则连发表情无限续命
       noteTalkReply(baseKey, {
         kind: decKind,
         userId: speaker?.id || '',
@@ -2051,6 +2643,14 @@ export class Orchestrator {
       if (this.aborted || this.paused || cfg.proactive?.enabled !== true) return;
       if (this.runningChats.size >= Math.max(1, Number(cfg.maxConcurrentRuns) || 2)) return;
       if (Math.random() > (Number(cfg.proactive?.probability) || 0.25)) return;
+      // 用量降档：degrade 档停主动发言。
+      //
+      // ⚠️ 这一条只许放在**主动**这条路径上。写进 wake() 就是"太贵了 → 我不理你了"，
+      //    而用户要的是"太贵了 → 别自己找话说，有人叫你你还要应"（Estrella 原话：
+      //    只降档不哑掉）。判据名带 `proactive` 就是为了让放错地方的人一看就看出来。
+      // ⚠️ 不落 skip 记录：主动机会本来就是"掷骰子"，挡下它的不是一次失败的尝试，
+      //    记一条会让 panel 上"今天为什么没主动"全是噪声。
+      if (shouldPauseProactive(this.usageGate())) return;
       const chatKey = this.pickProactiveTarget(cfg);
       if (!chatKey) return;
       this.wake(chatKey, { proactive: true }).catch((error) => console.error('[orchestrator] proactive 出错:', error));
@@ -2321,6 +2921,97 @@ export class Orchestrator {
       return { ...state, available };
     } catch (e) {
       console.warn('[sticker-quota] 表情状态预判出错（按能发处理）：', e?.message ?? e);
+      return fallback;
+    }
+  }
+
+  /**
+   * 拍一拍「这一轮能不能拍」的预判（2026-11-08）。
+   *
+   * 与 stickerState 同型、同理由：pokeOk 以前只看"心情 >35 且不是深夜"，
+   * 而实际拦她的是三层**已经发生过的历史**：
+   *   ① 会话冷却：同一会话 45 秒内拍过一次；
+   *   ② 目标冷却：同一个人 20 分钟内被拍过；
+   *   ③ 连戳炸毛：这个人刚连着戳她 ≥4 下，这时候回拍像个弹簧。
+   * 这三条全都能在读历史时算出来，却在调用 send_poke 后才知道 ——
+   * 结果是"规划里写着能拍 → 调一次 → 被拒 → 改口"，白白多花一轮。
+   *
+   * 三条纪律（照抄 stickerState）：
+   *   · 判据与 tools.js 的 send_poke **完全对齐**（同一个 pokeBudget、同一份存档扫描口径）；
+   *   · 措辞直接复用 gesture.js 的 reason，不另造一套说法（模型两边看到的是同一句话）；
+   *   · 整段 try/catch：算不出来就按"能拍"处理（宁可让工具去判，也不能因为一个
+   *     提示词字段算错就把正常的拍一拍削掉）。
+   *
+   * @param {string} chatKey
+   * @param {object} [opts]
+   * @param {object} [opts.cfg]
+   * @param {number} [opts.moodScore]
+   * @returns {{canSend:boolean, kind:'ok'|'off'|'cooldown'|'target'|'angry'|'quiet'|'mood', reason:string, waitMs:number}}
+   */
+  pokeState(chatKey, { cfg = getConfig(), moodScore = 50 } = {}) {
+    const fallback = { canSend: true, kind: 'ok', reason: '', waitMs: 0 };
+    try {
+      const g = cfg.gesture || {};
+      if (g.enabled === false) {
+        return { canSend: false, kind: 'off', reason: '拍一拍功能关掉了', waitMs: 0 };
+      }
+      // 扫存档：与 tools.js::pokeHistory 同一套口径（同样 40 条、同样文本形态）。
+      // 不传 targetId —— 这一层还不知道她会拍谁，只能判"会话级"那两道闸门；
+      // 目标冷却要等她真的选了人才有意义（那一刻由 tools 侧判）。
+      const recent = this.store.recent(chatKey, { limit: 40 }) || [];
+      const now = Date.now();
+      const streakWindow = Math.max(1000, Number(g.pokeStreakResetMs ?? 5 * 60 * 1000));
+      let lastPokeAt = 0;
+      let lastPokeToTargetAt = 0;
+      let inboundAt = 0;
+      let inboundPokes = 0;
+      for (const m of recent) {
+        const text = String(m?.text ?? '');
+        const ts = Number(m?.ts) || 0;
+        if (m?.self && text.startsWith('[拍一拍]')) {
+          if (ts > lastPokeAt) lastPokeAt = ts;
+        } else if (!m?.self && text.includes('拍了拍你')) {
+          if (ts > inboundAt) inboundAt = ts;
+          if (now - ts <= streakWindow) inboundPokes += 1;
+        }
+      }
+
+      // 连戳炸毛：与 send_poke 的第一道判据同源（那边数的是"这个人拍了几下"，
+      // 这里只能数"这个会话里我最近被拍了几下"，所以只在私聊里口径完全一致；
+      // 群聊里它会偏保守 —— 宁可少给一次动作，也不要让规划凭空许诺）。
+      const angryAt = Math.max(2, Number(g.pokeAngryAt ?? 4));
+      if (inboundPokes >= angryAt) {
+        return {
+          canSend: false,
+          kind: 'angry',
+          reason: `他刚连着戳了你 ${inboundPokes} 下，你正毛着呢，回拍反而像没脾气`,
+          waitMs: 0
+        };
+      }
+
+      const inbound = inboundAt > 0 && now - inboundAt <= 60000;
+      const verdict = pokeBudget({
+        now,
+        moodScore: Number(moodScore ?? 50),
+        lastPokeAt,
+        lastPokeToTargetAt,
+        // 本轮已拍次数在 action-planner 里还没有计数器（ctx.pokesThisRun 是工具侧运行时字段），
+        // 传 0：这一层只负责"按历史看能不能"，"本轮拍过没有"仍由工具侧兜底。
+        pokesThisRun: 0,
+        inbound,
+        targetId: '',
+        cfg: g
+      });
+      if (!verdict.allow) {
+        // kind 用来给 action-planner 分类（冷却/时段/心情），reason 直接来自 gesture.js。
+        const kind = /这个点/.test(verdict.reason) ? 'quiet'
+          : /心情/.test(verdict.reason) ? 'mood'
+            : 'cooldown';
+        return { canSend: false, kind, reason: verdict.reason, waitMs: 0 };
+      }
+      return { canSend: true, kind: 'ok', reason: '', waitMs: Number(verdict.delayMs) || 0 };
+    } catch (e) {
+      console.warn('[gesture] 拍一拍状态预判出错（按能拍处理）：', e?.message ?? e);
       return fallback;
     }
   }
@@ -3164,6 +3855,30 @@ export class Orchestrator {
   }
 
   /**
+   * 今日用量的档位（`ok` / `trim` / `degrade`）。
+   *
+   * 判据本身在 `src/usage-gate.js`（零依赖叶子，可直接喂反例）；
+   * 这里只负责**把当前用量算出来喂进去** —— 这是全仓唯一知道
+   * "今天的数字从哪来"的地方，判据不该知道。
+   *
+   * ⚠️ `overBudget()` 与 `usageGate()` 是**两件事**，不要合并：
+   *   · `overBudget()` → 暂停整台机器人（用户显式打开的开关，面板显示 pauseReason='budget'）；
+   *   · `usageGate()`   → 降档（停主动、砍可重算段，被 @ 照常回）。
+   * 合并成一条的后果是"配一个 token 上限就等于给自己装了个闸刀"，
+   * 而那正是这次要修掉的东西（改造前只有闸刀，没有中间档）。
+   *
+   * 成本只在**真配了钱的上限**时才算：`estimateCost()` 要读价格表，
+   * 没配上限的机器上白算一遍没有收益。
+   */
+  usageGate() {
+    const budget = getConfig().budget || {};
+    const usage = this.sessions.todayUsage(todayKey());
+    const costCap = Number(budget.dailyCostYuan) || 0;
+    const cost = costCap > 0 ? estimateCost(usage) : 0;
+    return computeUsageGate({ usage, cost, budget });
+  }
+
+  /**
    * 出站许可复核（供 sender 每次发送前调用）。
    *
    * 为什么必须有这一格（学自 Estrella 主链路的 `lateSendReason`，2026-10-22 调研 P2-10）：
@@ -3355,6 +4070,9 @@ export class Orchestrator {
       paused: this.paused,
       pauseReason: this.pauseReason ?? null,
       overBudget: this.overBudget(),
+      // 档位（P1-1）：面板要能回答"今天为什么它不主动说话了"。
+      // 与 overBudget 并存不是冗余 —— 一条是"停没停"，一条是"降没降档"。
+      usageGate: this.usageGate(),
       running: [...this.runningChats],
       activeSessions: [...this.activeRuns.entries()].map(([chatKey, sessionId]) => ({ chatKey, sessionId })),
       onebotConnected: this.onebot.connected,

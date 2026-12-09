@@ -30,7 +30,8 @@ export const EMPTY_INPUT_REPLY = '嗯？';
 /** 打电话时固定追加在 system 里的说话规则。 */
 export const VOICE_STYLE_RULES = [
   '你们正在打电话，不是在打字。',
-  '说话要短：一次一到两句，能一句话说完就别说两句。',
+  '说话要短：一次一到两句，二十个字上下最像人；说不完就停下，别硬把一句说圆。',
+  '可以有停顿和改口（“那个…不是，我是说…”），但一条里最多一次，说多了像背台词。',
   '用口语，不要书面语；不要分点、不要列表、不要标题、不要 Markdown。',
   '不要念自己的名字，不要说"作为AI"，不要播报"我收到你的消息了"这类客服话。',
   '不要描述动作或表情（不要写"（笑）""*点头*"这种），只说话。',
@@ -72,7 +73,7 @@ export function buildVoiceSystemPrompt(persona = {}, options = {}) {
  *   ④ 去掉成对的括号动作描写；
  *   ⑤ 最后才截断，这样不会把 Markdown 符号截一半留在里面。
  */
-export function sanitizeSpoken(text, maxChars = 120) {
+export function sanitizeSpoken(text, maxChars = 120, { stripPrefix = true } = {}) {
   let s = String(text ?? '');
   if (!s.trim()) return '';
 
@@ -80,8 +81,9 @@ export function sanitizeSpoken(text, maxChars = 120) {
   s = s.replace(/\r\n?/g, '\n').replace(/\n+/g, ' ');
   s = s.replace(/\s+/g, ' ').trim();
 
-  // 「小雅：」「我：」这类前缀
-  s = s.replace(/^[^\s：:]{1,12}[：:]\s*/, '').trim();
+  // 「小雅：」「我：」这类前缀。分句清洗时要关掉：一句话中间的冒号
+  // 不是名字前缀（比如「回:你好」被剥掉就成了「你好」）。
+  if (stripPrefix) s = s.replace(/^[^\s：:]{1,12}[：:]\s*/, '').trim();
   // 括号里的动作/表情描写：（笑）（小声）[叹气]【停顿】*点头*
   // 方括号和圆括号都要管 —— 只处理圆括号的话，模型写「[叹气] 好吧」
   // 就会被 TTS 念成"叹气 好吧"。
@@ -188,6 +190,94 @@ export async function runVoiceTurn({
   if (!reply) {
     // 模型返回空字符串（真实发生过：被安全策略拦掉、或者只回了空白）。
     // 这时沉默是最差的选择 —— 用户会以为断线了。
+    return { reply: FALLBACK_REPLY, usedModel: true, failed: true, error: 'empty-reply' };
+  }
+
+  const limit = Number(maxChars) > 0 ? Math.floor(Number(maxChars)) : 120;
+  const cleanedRaw = sanitizeSpoken(raw, Number.MAX_SAFE_INTEGER);
+  return { reply, usedModel: true, truncated: cleanedRaw.length > limit };
+}
+
+/** 默认的流式模型调用：走降级链，逐段把文本交给 onDelta。 */
+async function defaultChatStream({ messages, maxTokens, temperature, signal, onDelta }) {
+  const { buildFallbackChain, chatCompletionStreamWithFallback } = await import('./model-fallback.js');
+  const chain = buildFallbackChain({});
+  return chatCompletionStreamWithFallback({
+    chain,
+    messages,
+    maxTokens,
+    temperature,
+    thinking: 'off',
+    signal,
+    onDelta
+  });
+}
+
+/**
+ * 流式版的 runVoiceTurn。
+ *
+ * 差别只有一个：模型每吐一小段，就通过 onDelta 交给外面（外面按句切片、
+ * 切片一成型就合成），这样第一句话不用等整段回答写完。返回值仍然是
+ * 一整段"已经念过的文本"，好让通话记到历史里 —— 记的是**念出去的**，
+ * 不是模型想说的。
+ *
+ * 契约同样：**永不抛异常**。
+ */
+export async function runVoiceTurnStream({
+  text = '',
+  history = [],
+  persona = {},
+  chatStream = defaultChatStream,
+  maxChars = 120,
+  historyTurns = 12,
+  signal = null,
+  onDelta = null,
+  extraStyle = ''
+} = {}) {
+  const said = String(text ?? '').trim();
+  if (!said) {
+    return { reply: EMPTY_INPUT_REPLY, usedModel: false, empty: true };
+  }
+
+  const messages = [
+    { role: 'system', content: buildVoiceSystemPrompt(persona, { extraStyle }) },
+    ...trimHistory(history, historyTurns),
+    { role: 'user', content: said }
+  ];
+
+  let raw = '';
+  try {
+    const result = await chatStream({
+      messages,
+      maxTokens: 320,
+      temperature: 0.7,
+      signal,
+      onDelta: (piece) => {
+        const p = String(piece ?? '');
+        if (!p) return;
+        raw += p;
+        if (typeof onDelta === 'function') {
+          try { onDelta(p); } catch { /* 切片/合成自己的错不该弄死这一轮 */ }
+        }
+      }
+    });
+    // 兼容注入口直接返回整段文本（测试里常见）或返回非流式结构
+    if (!raw && typeof result === 'string') raw = result;
+    else if (!raw && typeof result?.message?.content === 'string') raw = result.message.content;
+  } catch (error) {
+    const message = String(error?.message ?? error ?? '');
+    if (error?.name === 'AbortError') {
+      return { reply: sanitizeSpoken(raw, Number.MAX_SAFE_INTEGER), usedModel: raw.length > 0, failed: true, error: 'aborted' };
+    }
+    // 已经念出去一部分：别再说"我走神了"，那会变成两句话叠在一起
+    if (raw.trim()) {
+      return { reply: sanitizeSpoken(raw, Number.MAX_SAFE_INTEGER), usedModel: true, failed: true, error: message };
+    }
+    return { reply: FALLBACK_REPLY, usedModel: false, failed: true, error: message };
+  }
+
+  const reply = sanitizeSpoken(raw, maxChars);
+  if (!reply) {
     return { reply: FALLBACK_REPLY, usedModel: true, failed: true, error: 'empty-reply' };
   }
 

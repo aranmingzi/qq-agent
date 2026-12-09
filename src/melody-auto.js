@@ -23,11 +23,19 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { ROOT } from './config.js';
+import { ROOT, ENGINE_ROOT } from './config.js';
 import { runProcess } from './sing-song.js';
 
-const PY310 = path.join(ROOT, 'rvc', 'py310', 'python.exe');
-const SCRIPT = path.join(ROOT, 'diffsinger-hutao', 'melody_extract.py');
+// 解释器必须和 sing_engine 用同一个：demucs / torchcrepe / librosa / soundfile 都装在
+// diffsinger-env 里。以前的 rvc/py310 从来不存在（只在注释里被引用），
+// 结果 melodyAutoReady() 恒为 false —— 「按原曲旋律真唱」整条路静默关闭，
+// 用户点歌听到的一直是 gen_melody() 现编的旋律。
+const PY_CANDIDATES = [
+  path.join(ENGINE_ROOT, 'diffsinger-env', 'Scripts', 'python.exe'),
+  path.join(ENGINE_ROOT, 'rvc', 'py310', 'python.exe'),
+];
+export const PY310 = PY_CANDIDATES.find((p) => fs.existsSync(p)) || PY_CANDIDATES[0];
+const SCRIPT = path.join(ENGINE_ROOT, 'diffsinger-hutao', 'melody_extract.py');
 const CACHE_DIR = path.join(ROOT, 'cache', 'melody');
 
 /** 低于这个解释率就不值得用（宁可用算法旋律，至少不跑调）。 */
@@ -39,6 +47,13 @@ const inflight = new Map();
 
 export function melodyAutoReady() {
   return fs.existsSync(PY310) && fs.existsSync(SCRIPT);
+}
+
+/** 扒谱为什么不可用（给上层摊原因，别只说"未就绪"）。 */
+export function melodyAutoWhy() {
+  if (!fs.existsSync(PY310)) return `缺 Python 解释器：${PY310}`;
+  if (!fs.existsSync(SCRIPT)) return `缺扒谱脚本：${SCRIPT}`;
+  return null;
 }
 
 /** 文件指纹：路径 + 大小 + mtime（改文件即失效）。 */
@@ -121,7 +136,7 @@ export async function extractMelodyForSong({
   separate = true,
 } = {}) {
   if (!melodyAutoReady()) {
-    return { ok: false, reason: '扒谱环境未就绪（缺 rvc/py310 或 melody_extract.py）' };
+    return { ok: false, reason: `扒谱环境未就绪（${melodyAutoWhy()}）` };
   }
   if (!src || !fs.existsSync(src)) {
     return { ok: false, reason: `找不到原曲文件：${src || '(空)'}` };
@@ -181,7 +196,7 @@ export async function extractMelodyForSong({
     const timeout = (separate ? 180000 : 60000) + win * 2500;
     const r = await runProcess(PY310, args, {
       timeout,
-      cwd: path.join(ROOT, 'diffsinger-hutao'),
+      cwd: path.join(ENGINE_ROOT, 'diffsinger-hutao'),
       signal,
       onLine: (line) => {
         log(line);

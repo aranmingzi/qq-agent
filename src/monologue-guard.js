@@ -186,3 +186,47 @@ export function looksLikeInternalNote(text) {
   return false;
 }
 
+// ── 空交付：「说了要发」被当成了「已经发了」────────────────────────────────
+//
+// 2026-10-31 实机（group:10000003，主人问「我要学习，你告诉我启示的知识就行了」）：
+//   她这一轮只发了「行吧行吧，那就勉为其难给你上点干货」「拿去，不许嫌字多啊」，
+//   接着 load_tools 装 webRead → **一次 web_fetch 都没调** → 直接 finish。
+//   session.sent 里从头到尾只有那两句，正文一次都没生成。
+//
+// 这不是发送失败、不是限流吞消息：提示词里"承诺必须落地"和"长文用文件发"互相打架，
+// 而 file 包（send_file）在群聊里默认没装载 → 想发长文没有路，只剩"先答应一句"。
+// 出站闸门此前对这一类零覆盖（只拦括号旁白和"走神了你说啥"），所以两句预告一路绿灯。
+//
+// 判据刻意窄：**强预告词** + 短句 + 无换行。普通聊天里的"给你笑死""等我看看"不命中；
+// 而"拿去""上点干货""我这就写"这类，字面上就是"内容马上来"，来了才算数。
+const TEASER_STRONG = /(拿去|我这就|这就给你|马上给你|马上发你|给你上点|上点干货|来点干货|这就写|我写着呢|整理好就|马上整理|这就整理)/;
+
+/** 这一条是不是"光有预告、没有内容"。 */
+export function looksLikeTeaser(text) {
+  const s = String(text || '').trim();
+  if (!s) return false;
+  if (s.length > 40) return false;            // 超过 40 字多半已经在给内容了
+  if (/\n/.test(s)) return false;             // 带换行 = 分点/成段，是正文形态
+  return TEASER_STRONG.test(s);
+}
+
+/**
+ * 本轮已发送的内容是不是**全是预告、没有正文**。
+ *
+ * @param {Array} sent  session.sent（{type,text,...}）
+ * @returns {null | {texts: string[], teasers: string[]}}  null = 有实质交付/不是这一类
+ */
+export function teaserOnlyDelivery(sent) {
+  const list = Array.isArray(sent) ? sent : [];
+  if (!list.length) return null;
+  // 文件 / 图片 / 语音 / 表情 = 真把东西交付了（长文走 send_file 正是我们希望的出口）
+  if (list.some((x) => x && x.type && x.type !== 'text')) return null;
+  const texts = list.map((x) => String(x?.text ?? '').trim()).filter(Boolean);
+  if (!texts.length) return null;
+  const teasers = texts.filter(looksLikeTeaser);
+  if (!teasers.length) return null;           // 没有预告语 = 就是正常聊天
+  // 有一条像样的正文（≥40 字 / 带换行）就算交付过了
+  if (texts.some((t) => t.length >= 40 || /\n/.test(t))) return null;
+  return { texts, teasers };
+}
+

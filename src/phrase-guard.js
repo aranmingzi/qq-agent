@@ -3,8 +3,8 @@
 // ── 这个毛病是怎么长出来的（2026-10-24 实机复盘，别只看现象就改）────────────
 // 用户反馈：她老把"给钱/不给钱"挂嘴上，越说越不像人。翻存档倒推出三条链子，
 // 缺任何一条都不会长成这样：
-//   ① 群友先玩梗：group_20000005 的「国见 玉喵」连着说"没码还想让我付钱"
-//      "不付钱我继续戳"；group_20000001 的「我的拳头想喝血了」说"玩我也行你得付钱"。
+//   ① 群友先玩梗：group_10000007 的「国见 玉喵」连着说"没码还想让我付钱"
+//      "不付钱我继续戳"；group_10000003 的「我的拳头想喝血了」说"玩我也行你得付钱"。
 //   ② 她接梗接得漂亮，于是这个梗被当成"人设的一部分"继续用
 //      （"先转账五块 老规矩"、"想看先转账 十块一次"、"光笑不给钱啊"）。
 //   ③ 最要命的一条：这些话被写进了**日记** ——
@@ -35,6 +35,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { DATA_DIR } from './config.js';
+import { writeJsonAtomic } from './atomic-write.js';
 
 const PLACEHOLDER_RE = /\[[^\]]{1,40}\]/g;    // [图片] [表情:xx] [语音] [拍一拍] 这类占位符
 
@@ -69,16 +70,8 @@ function writeMarks(marks) {
   marksCacheAt = Date.now();
   const file = marksFile();
   try {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
-    const tmp = `${file}.${process.pid}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify({ version: 1, marks }, null, 1), 'utf8');
-    try {
-      fs.renameSync(tmp, file);
-    } catch (error) {
-      if (!['EPERM', 'EBUSY', 'EACCES'].includes(error?.code)) throw error;
-      try { fs.rmSync(file, { force: true }); } catch { /* 再试一次 */ }
-      fs.renameSync(tmp, file);
-    }
+    // P0-3：改用唯一实现。
+    writeJsonAtomic(file, { version: 1, marks }, { pretty: 1 });
   } catch { /* 记不下来不影响这一轮对话 */ }
 }
 

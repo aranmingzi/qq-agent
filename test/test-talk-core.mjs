@@ -7,7 +7,8 @@ import { DATA_DIR } from '../src/config.js';
 
 const {
   startTalk, extendTalk, endTalk, talkOf, talkWindowOf, noteTalkReply,
-  notePartnerText, stickerEndsTalk, TALK_MAX_TURNS, DEFAULT_WINDOW_MS, resetTalkState, flushTalkState
+  notePartnerText, stickerEndsTalk, renewTalkOnPartnerMessage,
+  TALK_MAX_TURNS, DEFAULT_WINDOW_MS, DEFAULT_SUSTAIN_MS, resetTalkState, flushTalkState
 } = await import('../src/talk-session.js');
 const { TIER_OF_KIND, contextLimitsOf, tierOfKind } = await import('../src/tier.js');
 const { firstSendDelayMs, sendGapMs, REPLY_TARGET_MS } = await import('../src/rhythm.js');
@@ -21,6 +22,11 @@ function ok(name, fn) {
   try { fn(); pass += 1; console.log('  ✓', name); }
   catch (e) { console.error('  ✗', name, '\n    ', e?.message || e); process.exitCode = 1; }
 }
+
+// 闸门用例共用的配置与随机源。必须在 [1c] 之前声明：那一节先用上了，
+// 声明留在 [6] 会踩 TDZ（Cannot access 'G' before initialization）。
+const G = { gate: { enabled: true, probability: 0, keywords: [], activeWindowMs: 0, coldGapMs: 0 } };
+const never = () => 0.99;
 
 console.log('\n[1] 连续对话状态机');
 resetTalkState();
@@ -83,6 +89,118 @@ ok('状态落盘后能读回', () => {
   resetTalkState();
 });
 endTalk(K);
+
+console.log('\n[1b] ★ m00001：不 @ 她也能接上（锚点消息续窗口）');
+// 复现原 bug：她回完 → 锚点打字 30 秒（> windowMs 20s）才发 → 窗口死 → 不接。
+resetTalkState();
+ok('锚点 30 秒后才回话（超 20s 窗口）→ 续命后窗口复活', () => {
+  startTalk(K, { userId: '20001', name: '小明', now: 1000 });
+  // 她在 t=1000 回的；锚点 t=31000 才发出下一句（打字 30 秒，人肉正常速度）
+  const renewed = renewTalkOnPartnerMessage(K, { userId: '20001', now: 31000 });
+  assert.equal(renewed, true, '锚点自己的话应该续窗口');
+  const w = talkWindowOf(K, { now: 31000, windowMs: DEFAULT_WINDOW_MS });
+  assert.equal(w.active, true, '续命后窗口应该活着');
+  assert.equal(w.partnerId, '20001');
+  assert.equal(w.partnerName, '小明', 'talkWindowOf 要带 partnerName（提示词要用）');
+  assert.equal(w.turns, 1, '续窗口不加轮数（轮数只数她回的）');
+});
+ok('不是锚点的人说话 → 不续命', () => {
+  resetTalkState();
+  startTalk(K, { userId: '20001', name: '小明', now: 1000 });
+  assert.equal(renewTalkOnPartnerMessage(K, { userId: 'C', now: 2000 }), false);
+  assert.equal(talkWindowOf(K, { now: 2000, windowMs: DEFAULT_WINDOW_MS }).active, true); // 原窗口还在
+  assert.equal(talkWindowOf(K, { now: 1000 + DEFAULT_WINDOW_MS + 1, windowMs: DEFAULT_WINDOW_MS }).active, false);
+});
+ok('超过 sustainMs（默认 5 分钟）的迟到消息不复活窗口', () => {
+  resetTalkState();
+  startTalk(K, { userId: '20001', now: 1000 });
+  assert.equal(renewTalkOnPartnerMessage(K, { userId: '20001', now: 1000 + DEFAULT_SUSTAIN_MS + 1 }), false);
+  assert.equal(talkWindowOf(K, { now: 1000 + DEFAULT_SUSTAIN_MS + 1, windowMs: DEFAULT_WINDOW_MS }).active, false);
+});
+ok('比她上次回复还早的消息不能倒拨窗口', () => {
+  resetTalkState();
+  startTalk(K, { userId: '20001', now: 5000 });
+  assert.equal(renewTalkOnPartnerMessage(K, { userId: '20001', now: 3000 }), false);
+  const t = talkOf(K);
+  assert.equal(t.lastBotAt, 5000, 'lastBotAt 不能被旧消息倒拨');
+});
+ok('软收尾那一轮（closing）不再续命', () => {
+  resetTalkState();
+  startTalk(K, { userId: '20001', now: 1000 });
+  for (let i = 0; i < TALK_MAX_TURNS - 2; i += 1) extendTalk(K, { now: 1000 + i });
+  const w = talkWindowOf(K, { now: 2000, windowMs: DEFAULT_WINDOW_MS });
+  assert.equal(w.closing, true);
+  assert.equal(renewTalkOnPartnerMessage(K, { userId: '20001', now: 3000 }), false);
+});
+ok('sustainMs=0 → 退回旧行为（锚点 30 秒后回来照样断）', () => {
+  resetTalkState();
+  startTalk(K, { userId: '20001', now: 1000 });
+  assert.equal(renewTalkOnPartnerMessage(K, { userId: '20001', now: 31000, sustainMs: 0 }), false);
+  assert.equal(talkWindowOf(K, { now: 31000, windowMs: DEFAULT_WINDOW_MS }).active, false);
+});
+ok('续命不持久化轮数幻觉：extendTalk 仍照常计数', () => {
+  resetTalkState();
+  startTalk(K, { userId: '20001', now: 1000 });
+  renewTalkOnPartnerMessage(K, { userId: '20001', now: 31000 });
+  noteTalkReply(K, { kind: 'continuation', sent: true, now: 32000 });
+  assert.equal(talkOf(K).turns, 2);
+});
+
+console.log('\n[1c] ★ m00001：闸门放宽"只认最后一条"（锚点夹在中间也算接话）');
+ok('锚点的话夹在中间、陌生人接了最后一条 → 仍算 continuation', () => {
+  const d = decideWake({
+    kind: 'group',
+    entries: [
+      { text: '那你觉得呢', senderId: 'B' },
+      { text: '哈哈哈', senderId: 'C' }      // 陌生人插嘴在最后
+    ],
+    cfg: G, rng: never,
+    talk: { active: true, partnerId: 'B', turns: 2, closing: false }
+  });
+  assert.equal(d.wake, true);
+  assert.equal(d.reason, 'continuation');
+  assert.equal(d.kind, 'continuation');
+});
+ok('锚点最后一句转头 @ 别人 → 不算接话（换人聊了）', () => {
+  const d = decideWake({
+    kind: 'group',
+    entries: [
+      { text: '那你觉得呢', senderId: 'B' },
+      { text: '@张三 你怎么看', senderId: 'B' }   // 锚点最后的话对别人说
+    ],
+    cfg: G, rng: never,
+    talk: { active: true, partnerId: 'B', turns: 2, closing: false }
+  });
+  assert.equal(d.wake, false, '锚点换人聊了，不能算接话');
+});
+ok('锚点最后一句引用别人的话 → 不算接话', () => {
+  const d = decideWake({
+    kind: 'group',
+    entries: [{ text: '[引用 张三：晚上吃啥] 火锅吧', senderId: 'B' }],
+    cfg: G, rng: never,
+    talk: { active: true, partnerId: 'B', turns: 2, closing: false }
+  });
+  assert.equal(d.wake, false);
+});
+ok('纯陌生人的批次（锚点没说话）→ 仍不接', () => {
+  const d = decideWake({
+    kind: 'group',
+    entries: [
+      { text: '今天天气不错', senderId: 'C' },
+      { text: '是啊', senderId: 'D' }
+    ],
+    cfg: G, rng: never,
+    talk: { active: true, partnerId: 'B', turns: 2, closing: false }
+  });
+  assert.equal(d.wake, false, '锚点不在场，陌生人不能替他续命');
+});
+ok('窗口已死（active:false）→ 放宽后的扫描也不复活', () => {
+  const d = decideWake({
+    kind: 'group', entries: [{ text: '然后呢', senderId: 'B' }], cfg: G, rng: never,
+    talk: { active: false, partnerId: 'B', turns: 2, closing: false }
+  });
+  assert.equal(d.wake, false);
+});
 
 console.log('\n[2] 档位 → 上下文预算');
 ok('映射表完整', () => {
@@ -187,8 +305,6 @@ ok('报告能渲染', () => {
 });
 
 console.log('\n[6] 闸门：接话窗口 / 档位');
-const G = { gate: { enabled: true, probability: 0, keywords: [], activeWindowMs: 0, coldGapMs: 0 } };
-const never = () => 0.99;
 ok('锚点在窗口内继续说 → 必接，kind=continuation', () => {
   const d = decideWake({
     kind: 'group', entries: [{ text: '然后呢', senderId: 'B' }], cfg: G, rng: never,

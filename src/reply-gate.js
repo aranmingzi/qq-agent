@@ -36,9 +36,20 @@
 //   · 概率路径按 target 降权（对别人说几乎不接，群友对谈少接）。
 // 判定本身在 addressee.js（纯函数），这里只消费结论。
 //
+// ── v5：分寸（2026-11-04）──────────────────────────────────────────────
+// 前四版回答的都是"这条消息/这批人值不值得接"，没有一个信号回答
+// **"还轮得到我说吗"**。于是群里连着五轮都是它自我接话时，它照样按同一个 p 抢话；
+// 而整晚只蹦过两个字的群，它也一样懒。这两件事在真人身上是反向的。
+//
+// 现在多一个乘数：窗口内自我发言占比（selfRatio）→ selfTalkMul（0.6 / 1 / 1.4）。
+//   · 只作用在 **probability 模式**，且位置在 emotionMul 之后、addrMul 之前；
+//   · 明确触发（@/点名/引用/私聊/被拍/关键词/连续对话）在乘数之前就 return，必回的话不受影响；
+//   · score 模式不加（评分口径是"内容值不值得接"，混进分寸会让「分=」说不清）。
+//
 // 纯函数：now / rng 都由入参给 → 每条判据都能直接断言，不必等真时间或碰运气。
 import { tierOfKind } from './tier.js';
 import { TARGET, addresseeOf, isSideTalk } from './addressee.js';
+import { humanMul, describeHuman } from './reply-chance.js';
 
 function clamp01(n) {
   const v = Number(n);
@@ -54,8 +65,13 @@ const ASK_RE = /[?？]|吗|呢|怎么|为什么|为啥|啥|多少|几点|哪里|
 /**
  * 把一批消息变成几个可解释的信号（0/1 或计数），不打分。
  * 单独导出是为了让测试能逐条断言，也方便以后加信号。
+ *
+ * @param recent 可选：该会话**最近一段窗口**（含自己与别人，一般是最近 30 条）。
+ *               用来算"我在这段对话里占了多少" —— 群里连着说了五轮还继续抢话，
+ *               和整晚没开口正好该反向使劲，这两件事前面五条信号都看不出来。
+ *               不传 → windowN=0 / selfRatio=0，其余字段与旧版逐位相同。
  */
-export function wakeSignals({ entries = [], lastSelfAt = 0, lastOtherAt = 0, now = Date.now() } = {}) {
+export function wakeSignals({ entries = [], lastSelfAt = 0, lastOtherAt = 0, now = Date.now(), recent = [] } = {}) {
   const list = Array.isArray(entries) ? entries : [];
   const texts = list.map((e) => String(e?.text ?? ''));
   const last = texts.length ? texts[texts.length - 1] : '';
@@ -69,6 +85,11 @@ export function wakeSignals({ entries = [], lastSelfAt = 0, lastOtherAt = 0, now
   // 问句看**最近三条**：一个"问"跟一个"答"打包进来时，最后一条是答案，
   // 只看最后一条会把"有人在等回应"这件事漏掉。
   const tail = texts.slice(-3);
+  // 窗口自我占比：缺字段按"别人的"算（宁可把占比算低，也别凭空判"我话太多"）。
+  const win = Array.isArray(recent) ? recent : [];
+  const windowN = win.length;
+  let mineN = 0;
+  for (const m of win) if (m && m.self) mineN += 1;
   return {
     question: tail.some((t) => ASK_RE.test(t)) ? 1 : 0,
     multiParty: senders.size >= 2 ? 1 : 0,
@@ -78,6 +99,8 @@ export function wakeSignals({ entries = [], lastSelfAt = 0, lastOtherAt = 0, now
     longSilence: lastOther > 0 && otherAgoMin >= 30 ? 1 : 0,
     count: list.length,
     senders: senders.size,
+    windowN,
+    selfRatio: windowN ? Math.round((mineN / windowN) * 1000) / 1000 : 0,
   };
 }
 
@@ -93,6 +116,44 @@ export function wakeScore(signals = {}) {
 }
 
 /**
+ * 「我最近在这个会话里说了多少」→ 开口意愿乘数（学自 MaiBot 的 recent_self_ratio）。
+ *
+ * 为什么它不能并进 wakeScore：那个分回答的是「这批消息值不值得接」（内容判断），
+ * 这个乘数回答的是「还有没有我说话的份」（分寸判断）。混在一起会让面板上
+ * 「分=0.60」同时受两件事影响，既说不清也没法单独关掉。
+ *
+ * 两个方向都只在**弱触发**时生效：被 @、被点名、被回复、被拍、私聊、连续对话
+ * 在调用方已经确定性 return，根本不经过这里 —— 有话必回的话不会被这条压掉。
+ *
+ * 三条纪律：
+ *   ① 窗口太短不判断（样本少时 3 条里 2 条是自己，可能只是刚打了个招呼）；
+ *   ② 「全场就我没开口」需要更长的窗口才成立（半小时没人说话后的第一句，
+ *      多半是该接的，不该被"我好久没说了"硬顶上去）；
+ *   ③ 配置缺失/写错一律退回 1（旧行为逐位一致），绝不因为配置手滑改变回不回复。
+ */
+export function selfTalkMul(signals = {}, gate = {}) {
+  const c = gate && typeof gate.selfTalk === 'object' && gate.selfTalk ? gate.selfTalk : {};
+  if (c.enabled === false) return 1;
+  const s = signals && typeof signals === 'object' ? signals : {};
+  const n = Number(s.windowN) || 0;
+  const minWin = Math.max(1, Number(c.minWindow) || 8);
+  if (n < minWin) return 1;
+  const r = clamp01(s.selfRatio);
+  const high = Number.isFinite(Number(c.highRatio)) ? Number(c.highRatio) : 0.5;
+  if (r >= high) {
+    const f = Number(c.highFactor);
+    return f > 0 && Number.isFinite(f) ? f : 0.6;
+  }
+  const lowMin = Number(c.lowMinWindow) || 20;
+  const low = Number.isFinite(Number(c.lowRatio)) ? Number(c.lowRatio) : 0.08;
+  if (n >= lowMin && r <= low) {
+    const f = Number(c.lowFactor);
+    return f > 0 && Number.isFinite(f) ? f : 1.4;
+  }
+  return 1;
+}
+
+/**
  * @param kind        'group' | 'private'
  * @param entries     这一批待处理的未读消息（store 条目：{ text, reply, ... }）
  * @param cfg         完整配置（读 cfg.gate）或直接传 gate 段
@@ -102,14 +163,19 @@ export function wakeScore(signals = {}) {
  * @param talk        连续对话状态（talk-window 的返回值；没有就传 null）
  * @param selfId      机器人自己的 QQ（判定"@ 的是不是它"）
  * @param selfNickname 机器人的昵称
+ * @param mood        可选：底色情绪（{ score, arousal }）。缺省 = 完全不参与（旧行为逐位一致）。
+ * @param recent      可选：会话最近窗口（含自己），用来算"我占了多少"。缺省 = 不参与（旧行为逐位一致）。
+ * @param human       可选：此刻的"兴致"（{ hour, drift, skips }，见 reply-chance.js）。
+ *                    缺省 = 不参与（旧行为逐位一致）。只在概率路生效，明确触发不受影响。
  * @returns {{wake:boolean, reason:string, kind?:string, tier?:string, wouldSkip:boolean,
  *            probability?:number, boosted?:boolean, cooled?:boolean, continuation?:boolean,
- *            toOther?:boolean, sideTalk?:boolean, targets?:string[]}}
+ *            toOther?:boolean, sideTalk?:boolean, targets?:string[], selfTalkMul?:number,
+ *            humanMul?:number, human?:object}}
  */
 export function decideWake({
   kind = 'group', entries = [], cfg = {}, aliases = [], lastSelfAt = 0, lastOtherAt = 0,
   now = Date.now(), rng = Math.random, talk = null, wait = null,
-  selfId = '', selfNickname = ''
+  selfId = '', selfNickname = '', mood = null, recent = [], human = null
 } = {}) {
   const gate = cfg && cfg.gate ? cfg.gate : (cfg || {});
   if (gate.enabled === false) return { wake: true, reason: 'gate-off', wouldSkip: false, kind: kind === 'private' ? 'private' : 'interject' };
@@ -184,7 +250,7 @@ export function decideWake({
   }
 
   const nowMs = Number(now) || Date.now();
-  const signals = wakeSignals({ entries, lastSelfAt, lastOtherAt, now: nowMs });
+  const signals = wakeSignals({ entries, lastSelfAt, lastOtherAt, now: nowMs, recent });
   const score = wakeScore(signals);
 
   // ── "等被叫"（action-planner.mentionWait）─────────────────────────────
@@ -200,17 +266,29 @@ export function decideWake({
   }
 
   // ── 连续对话（确定性，不掷骰子）──────────────────────────────────────
-  // 条件：有锚点、窗口还没过、还没到 12 轮软收尾、这条确实是锚点说的。
-  // ⚠️ 只认"这批的最后一条" —— 一个陌生人夹在中间说话不能替锚点续命。
+  // 条件：有锚点、窗口还没过、还没到 12 轮软收尾、这批里有锚点的话。
   //
-  // ★ v4：锚点这句是在**跟别人说**的话，不算接话。
-  //   这就是"我转头和群友说话，她还一句句接下去"的那条路径：她是锚点没错，
-  //   但我这句 @的是别人、引用的是别人的话 —— 我已经换人聊了。
+  // ★ m00001（2026-11-05）放宽"只认最后一条"：
+  //   以前要求这批的最后一条就是锚点发的 —— 锚点问"那你觉得呢"，中间夹一句
+  //   群友的"哈哈哈"，最后一条不是锚点 → 接话判定失效，掉进概率闸门 → 沉默。
+  //   这正是"聊着聊着不 @ 她就断"的另一半成因。现在改为：找锚点在这批里
+  //   **自己最后一条**话（中间夹的别人的闲聊不抢走对话权），看那条在跟谁说。
+  //   两条红线原样保留：
+  //   · 陌生人夹在中间说话不能替锚点续命（只认锚点自己的消息）；
+  //   ★ v4：锚点最后这句是在**跟别人说**的话，不算接话。
+  //     这就是"我转头和群友说话，她还一句句接下去"的那条路径：她是锚点没错，
+  //     但我这句 @的是别人、引用的是别人的话 —— 我已经换人聊了。
   if (talk && talk.active === true && talk.closing !== true && talk.partnerId) {
-    const last = entries.length ? entries[entries.length - 1] : null;
-    const speaker = String(last?.senderId ?? '').trim();
-    const lastTarget = targets.length ? targets[targets.length - 1] : TARGET.NONE;
-    if (speaker && speaker === String(talk.partnerId) && !(addrOn && lastTarget === TARGET.OTHER)) {
+    const partnerStr = String(talk.partnerId);
+    let hit = -1;
+    for (let i = list.length - 1; i >= 0; i--) {
+      const e = list[i] || {};
+      if (String(e.senderId ?? '').trim() !== partnerStr) continue;
+      // 找到锚点在这批里的最后一条：从它起算（他之后又转头 @ 别人 = 换人聊了）
+      hit = (addrOn && targets[i] === TARGET.OTHER) ? -1 : i;
+      break;
+    }
+    if (hit >= 0) {
       return {
         wake: true, reason: 'continuation', kind: 'continuation', tier: tierOfKind('continuation'),
         wouldSkip: false, continuation: true, probability: 1, score, signals,
@@ -240,6 +318,17 @@ export function decideWake({
   const cooled = coldGapMs > 0 && lastOther > 0 && (nowMs - lastOther) >= coldGapMs;
   if (cooled) p = clamp01(p * (Number(gate.coldFactor) || 1));
 
+  // ── 情绪调制（走 mood 底色，MaiBot「情绪影响发言意愿」的经验）─────────────
+  // 只做小幅、可解释的调制：低落少说、兴奋多说。缺省（mood=null 或 emotionMod=false）
+  // 完全不参与，保证不传 mood 的既有调用逐位一致。
+  const emotionModOn = Boolean(gate.emotionMod !== false && mood && Number.isFinite(Number(mood.arousal)));
+  let emotionMul = 1;
+  if (emotionModOn) {
+    const a = clamp01(Number(mood.arousal));
+    if (a < 0.35) emotionMul = 0.85;
+    else if (a > 0.72) emotionMul = 1.10;
+  }
+
   // 内容分：只用"这条消息本身值不值得接"的信号（问句/多人/长度），
   // 不含活跃期与冷场 —— 那两个已经通过 boost/cold 作用在 p 上了，避免重复计权。
   const contentScore = clamp01((0.42 * signals.question + 0.24 * signals.multiParty + 0.18 * signals.lengthFit) / 0.84);
@@ -247,12 +336,14 @@ export function decideWake({
   const mode = gate.mode === 'score' ? 'score' : 'probability';
   const prob = {
     probability: p, boosted, cooled, kind: 'interject', tier: tierOfKind('interject'),
-    score, signals, mode, targets, toOther, sideTalk
+    score, signals, mode, targets, toOther, sideTalk, emotionMul, emotionMod: emotionModOn
   };
 
   if (mode === 'score') {
     const threshold = gate.threshold === undefined ? 0.5 : clamp01(gate.threshold);
-    const adjScore = Math.round(clamp01(score * addrMul) * 1000) / 1000;
+    // 情绪在 score 模式只做 ±0.04 封顶的微调，且同样受 emotionMod 开关约束。
+    const emoAdj = emotionModOn ? Math.max(-0.04, Math.min(0.04, (Number(mood.arousal) - 0.5) * 0.2)) : 0;
+    const adjScore = Math.round(clamp01(score * addrMul + emoAdj) * 1000) / 1000;
     const wouldWake = adjScore >= threshold;
     const scored = { ...prob, probability: adjScore, threshold, rawScore: score };
     if (gate.dryRun) return { wake: true, reason: 'dry-run', wouldSkip: !wouldWake, ...scored };
@@ -267,12 +358,40 @@ export function decideWake({
 
   // probability 模式：分只做小幅调制（0.75~1.25 倍），不改变配置写下时的量级。
   p = clamp01(p * (0.75 + 0.5 * contentScore));
-  // 寻址降权放在最后：它在内容分之后，这样"问句+对别人说"也不会翻身。
+  // 情绪调制：放在内容分之后、寻址降权之前 —— "低落 + 对别人说"仍会继续被寻址压下去。
+  p = clamp01(p * emotionMul);
+  // ★ 2026-11-04：窗口自我占比。位置在情绪之后、寻址之前 ——
+  //   "我话太多"要让位给"这话本来就是对别人说的"（后者更硬）。见 selfTalkMul 的注释。
+  //   ⚠️ score 模式**不**加这个乘数：评分口径是"内容值不值得接"，
+  //      掺进"我说太多了"会让面板上的「分=」同时受两件事影响，既说不清也没法单独关掉。
+  const talkMul = selfTalkMul(signals, gate);
+  p = clamp01(p * talkMul);
+  // ★ 2026-11-10：随机回复几率（reply-chance.js）—— 时间维度上"此刻想不想说话"。
+  //   作息曲线 × 兴致漂移 × 刚说完的短冷却 × 憋久了的回温。
+  //   缺省（调用方不传 human）时这一项为 1，既有调用逐位一致。
+  //   位置在 selfTalk 之后、寻址之前：内容与分寸都在它前面，"对别人说"仍然最硬。
+  let humanFactor = 1;
+  let humanInfo = null;
+  if (human && typeof human === 'object' && gate.humanChance?.enabled !== false) {
+    humanInfo = humanMul({
+      hour: human.hour,
+      now: nowMs,
+      lastSelfAt: Number(lastSelfAt) || 0,
+      drift: human.drift,
+      skips: human.skips
+    }, gate.humanChance || {});
+    humanFactor = humanInfo.mul;
+  }
+  p = clamp01(p * humanFactor);
+  // 寻址降权放在最后：它在内容分与情绪调制之后，这样"问句+对别人说"也不会翻身。
   const beforeAddr = p;
   p = clamp01(p * addrMul);
   prob.probability = p;
   prob.contentScore = contentScore;
   prob.addrMul = addrMul;
+  prob.selfTalkMul = talkMul;
+  prob.humanMul = humanFactor;
+  prob.human = humanInfo;
 
   const wouldWake = Number(rng()) < p;
   if (gate.dryRun) return { wake: true, reason: 'dry-run', wouldSkip: !wouldWake, ...prob };
@@ -304,6 +423,15 @@ export function describeWake(chatKey, d = {}) {
   // 寻址那半句：她是在旁听，还是确实被叫到了
   const addr = d.toOther ? '，群友之间在说话（×' + (d.addrMul ?? '') + '）'
     : (d.sideTalk ? '，两个群友在对谈（×' + (d.addrMul ?? '') + '）' : '');
+  const emo = d.emotionMod && d.emotionMul !== undefined && d.emotionMul !== 1
+    ? '，情绪' + (d.emotionMul > 1 ? '↑' : '↓') + '（×' + d.emotionMul + '）' : '';
+  // 自我发言占比那半句：只有在真起作用时才说，否则每行都挂着"我占 17%"是噪声。
+  const talk = d.selfTalkMul !== undefined && d.selfTalkMul !== 1
+    ? '，最近群里我占' + Math.round((Number(d.signals?.selfRatio) || 0) * 100) + '%（'
+      + (d.selfTalkMul < 1 ? '少说点' : '多说点') + '×' + d.selfTalkMul + '）'
+    : '';
+  // 兴致那半句（reply-chance.js）：只在它真起作用（或真被记下来）时说。
+  const hum = d.human ? '，' + describeHuman(d.human) : '';
   if (d.reason === 'dry-run') {
     // 两种演练要分开说：本来是"该跳过"的，和本来是"会唤醒"的。
     // 以前一律写"本来会跳过"，而真实唤醒的也这么说，日志对不上账。
@@ -311,12 +439,12 @@ export function describeWake(chatKey, d = {}) {
       ? '——dryRun 开着，不在这里真跳；这批交给唤醒预判再看一眼'
       : '——dryRun 开着，本来也会唤醒';
     return '[闸门·演练] ' + chatKey + ' 这批消息' + (d.wouldSkip ? '"本来会跳过"' : '"本来就会唤醒"')
-      + '（p=' + pct + sc + (d.boosted ? '，活跃期提权' : '') + (d.cooled ? '，冷场降权' : '') + why + '）' + tail;
+      + '（p=' + pct + sc + (d.boosted ? '，活跃期提权' : '') + (d.cooled ? '，冷场降权' : '') + emo + talk + hum + why + '）' + tail;
   }
   if (d.wake) {
     const tier = d.tier ? '，档位 ' + d.tier : '';
     const cont = d.continuation ? '，接着刚才那个人的话' : '';
-    return '[闸门] ' + chatKey + ' 唤醒（' + d.reason + (d.probability !== undefined ? '，p=' + pct : '') + sc + (d.boosted ? '，活跃期提权' : '') + (d.cooled ? '，冷场降权' : '') + tier + cont + addr + '）';
+    return '[闸门] ' + chatKey + ' 唤醒（' + d.reason + (d.probability !== undefined ? '，p=' + pct : '') + sc + (d.boosted ? '，活跃期提权' : '') + (d.cooled ? '，冷场降权' : '') + emo + talk + hum + tier + cont + addr + '）';
   }
   if (d.reason === 'waiting-mention') {
     const min = Math.max(1, Math.round((Number(d.waitRemainingMs) || 0) / 60000));
@@ -327,7 +455,7 @@ export function describeWake(chatKey, d = {}) {
   }
   if (d.reason === 'to-others') {
     const raw = typeof d.rawProbability === 'number' ? d.rawProbability.toFixed(3) : '?';
-    return '[闸门] ' + chatKey + ' 跳过唤醒（这条是对别人说的，p 从 ' + raw + ' 降到 ' + pct + '（×' + (d.addrMul ?? 0) + '）没中' + sc + why + '）：消息已标已读，仍保留在存档里当上下文';
+    return '[闸门] ' + chatKey + ' 跳过唤醒（这条是对别人说的，p 从 ' + raw + ' 降到 ' + pct + '（×' + (d.addrMul ?? 0) + '）没中' + sc + emo + talk + hum + why + '）：消息已标已读，仍保留在存档里当上下文';
   }
-  return '[闸门] ' + chatKey + ' 跳过唤醒（' + d.reason + '，p=' + pct + sc + why + addr + '）：消息已标已读，仍保留在存档里当上下文';
+  return '[闸门] ' + chatKey + ' 跳过唤醒（' + d.reason + '，p=' + pct + sc + emo + talk + hum + why + addr + '）：消息已标已读，仍保留在存档里当上下文';
 }

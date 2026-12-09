@@ -24,6 +24,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DATA_DIR } from './config.js';
 import { readJsonDetailed } from './json-store.js';
+import { writeJsonAtomic } from './atomic-write.js';
 // 相关性打分复用 recall.js 的 tokenize（中文二元组 + 英文/数字按词）。
 // 不引 embedding、不加依赖 —— 先把"排序对不对"做对，再谈向量。
 // ⚠️ 分数**没有**直接用 recall.js 的 scoreEntry，原因见 scoreFactRecords 的注释。
@@ -42,6 +43,29 @@ export const MAX_FACTS_PER_USER = 60;
 export const MAX_WEIGHT = 2;
 /** 一次提取最多几条（参考包的实测值：再多就变成垃圾场）。 */
 export const MAX_FACTS_PER_EXTRACT = 3;
+
+/**
+ * 复证半衰期分档（2026-10-31，P2-1 学自 Estrella 的"独立复证"设计）：
+ * 一条事实被**独立确认**的次数越多，忘得越慢 —— 半衰期按 samples 拉长。
+ *   samples 1   → 基准 30 天（FACT_HALF_LIFE_MS，没被再次提及的普通条）
+ *   samples 2-3 → 1.5 倍（说过两三回的事，45 天）
+ *   samples ≥4  → 3 倍（熟人 staple：生日、口味、职业 —— 90 天）
+ * 刻意只分三档不写连续公式：档位可以在注释里复算，连续系数一改，
+ * 旧行为的等价性就再也没法逐字验证（学 Estrella 的"判据要可背"纪律）。
+ */
+const SAMPLE_HALF_LIFE_TIERS = [
+  { min: 4, factor: 3 },
+  { min: 2, factor: 1.5 }
+];
+// 测试与将来可能的调参工具要能读档位表本身（改档位忘了同步测试 = 假绿）。
+export { SAMPLE_HALF_LIFE_TIERS };
+export function halfLifeMsOfSamples(samples) {
+  const n = Math.floor(Number(samples) || 0);
+  for (const t of SAMPLE_HALF_LIFE_TIERS) {
+    if (n >= t.min) return FACT_HALF_LIFE_MS * t.factor;
+  }
+  return FACT_HALF_LIFE_MS;
+}
 
 /**
  * 事实的可见范围（2026-10-26 加）。
@@ -187,7 +211,7 @@ export function findConflict(facts, text) {
   const targetDigits = digitsOf(target);
   const cands = [];
   for (const f of facts) {
-    if (!f || f.tombstone || f.dormant || f.supersededAt || f.status === 'candidate') continue;
+    if (!f || f.tombstone || f.dormant || f.supersededAt || f.status === 'candidate' || f.evicted) continue;
     if (commonPrefixLen(target, f.text) < 2) continue;   // 不同主语，谈不上冲突
     // 数字不同（第1件事 vs 第11件事、3月7日 vs 3月8日）→ 不同的事，绝不判复述
     if (digitsOf(f.text) !== targetDigits) continue;
@@ -258,7 +282,40 @@ function load(qq) {
           // 复活次数（2026-10-31）：跟 source 同一个坑 —— 读不回来就等于每次重启清零，
           // "忘了又想起" 的加权会周期性地凭空消失，而我们只会看到"加权好像没生效"。
           ...(Number(f.reviveCount) > 0 ? { reviveCount: Number(f.reviveCount) } : {}),
-          ...(Number(f.reviveAt) > 0 ? { reviveAt: Number(f.reviveAt) } : {})
+          ...(Number(f.reviveAt) > 0 ? { reviveAt: Number(f.reviveAt) } : {}),
+          // 独立复证计数（P2-1）：同上，读不回来 = 重启后半衰期分档全部回落基准档，
+          // "说过四回的事忘得慢"变成"重启一次就忘得跟普通条一样快"。
+          ...(Number(f.samples) > 0 ? { samples: Math.floor(Number(f.samples)) } : {}),
+          // candidate 待定态（P2-1 补的既有缺口）：status/candidateSince 以前从来没进过
+          // 这张读回映射 —— 磁盘上写着 candidate，重启后 status 字段消失，
+          // "一次观察不算数"对重启前后的判据不一致（待业期被重载洗成活跃）。
+          ...(f.status === 'candidate'
+            ? { status: 'candidate', candidateSince: Number(f.candidateSince) || Date.now() }
+            : {}),
+          // 人工收起（P2-1）：读不回来 = 重启后归档条全部回桌 —— 与墓碑复活是同一类事故。
+          ...(f.archived || Number(f.archivedAt)
+            ? {
+              archived: true,
+              archivedAt: Number(f.archivedAt) || 0,
+              ...(f.archivedReason ? { archivedReason: String(f.archivedReason).slice(0, 80) } : {})
+            }
+            : {}),
+          // 配额淘汰留痕（P2-1）：同理，读不回来 = "被挤掉"的证据消失，名单无法复盘。
+          ...(f.evicted || Number(f.evictedAt)
+            ? {
+              evicted: true,
+              evictedAt: Number(f.evictedAt) || 0,
+              ...(f.evictedReason ? { evictedReason: String(f.evictedReason).slice(0, 80) } : {})
+            }
+            : {}),
+          // 审阅留痕（P2-1）：谁在哪一次拍板过什么动作。同上，丢了就只剩数据没有出处。
+          ...(Number(f.reviewedAt) > 0
+            ? {
+              reviewedAt: Number(f.reviewedAt),
+              ...(f.reviewedAction ? { reviewedAction: String(f.reviewedAction) } : {}),
+              ...(f.reviewedBy ? { reviewedBy: String(f.reviewedBy).slice(0, 24) } : {})
+            }
+            : {})
         }));
     }
   }
@@ -271,16 +328,9 @@ function save(st) {
   const file = fileOf(st.qq);
   if (!file) return;
   try {
-    fs.mkdirSync(DIR, { recursive: true });
-    const tmp = `${file}.${process.pid}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify({ qq: st.qq, facts: st.facts }, null, 1), 'utf8');
-    try {
-      fs.renameSync(tmp, file);
-    } catch (error) {
-      if (!['EPERM', 'EBUSY', 'EACCES'].includes(error?.code)) throw error;
-      try { fs.rmSync(file, { force: true }); } catch { /* 再试一次 */ }
-      fs.renameSync(tmp, file);
-    }
+    // P0-3：改用唯一实现。长期事实是整个项目里最"丢了你说不清"的一份数据，
+    // 它最不该用一份自己手写、缺 chmod、缺统一重试的原子写。
+    writeJsonAtomic(file, { qq: st.qq, facts: st.facts }, { pretty: 1 });
   } catch { /* 落盘失败不影响本轮对话 */ }
 }
 
@@ -303,10 +353,26 @@ export function rememberFact(qq, text, { kind = 'fact', weight = 1, now = Date.n
   // 被替代条（supersededAt）被重提时，强化目标**转投替代它的新条**（血统在 origin 链上）——
   // "住在杭州"被再次提起，该变强的是"搬到上海住了"这个新说法对应的活跃条。
   const dupRaw = st.facts.find((f) => normalizeKey(f.text) === nk);
+  // P2-1 修复（promotion 可达性 + dup 认领顺序）：dup 解析的优先级是
+  //   ① 被替代条转投的新条（血统在 origin 链上，原有逻辑）
+  //   ② 活跃条（非 dormant/墓碑/被替代）—— 强化分支的正主
+  //   ③ candidate 条（且 candidateSince 早于本次 now —— "不同时间批次的提取"判据）
+  //   ④ 兜底回落第一匹配（dormant 老条 → 走 reawakened 新建 candidate）
+  // 修复前 find 取数组第一条：dormant 老条排在前面时恒被命中 ⇒ "candidate 转正"分支
+  // 永远不可达、candidate 无限堆积（HEAD 基线实测同样如此，属既有 bug，2026-10-31
+  // tmpdir 系列复现：三次重提后 raw = dormant + candidate×2）；转正后（status 已删）
+  // 再提还会经 ④ 兜底回落 dormant 条再建一条。修后：活跃条在数组后面也能被认领。
+  // 墓碑挡的是 dormantRevive 那种"权重回升就自动回来"，挡不住两次独立观察的重新学得
+  // —— 那不是复活，是新学（转正判据本身就是二次确认）。
+  const sameKey = (f) => normalizeKey(f.text) === nk;
   const dup = dupRaw
     ? (dupRaw.supersededBy
         ? st.facts.find((f) => f.id === dupRaw.supersededBy && !f.dormant && !f.tombstone && !f.supersededAt) || null
-        : dupRaw)
+        : (!dupRaw.dormant && !dupRaw.tombstone && !dupRaw.supersededAt && !dupRaw.evicted
+            ? dupRaw
+            : st.facts.find((f) => sameKey(f) && !f.dormant && !f.tombstone && !f.supersededAt && !f.evicted))
+          || st.facts.find((f) => sameKey(f) && f.status === 'candidate' && Number(f.candidateSince) < now)
+          || dupRaw)
     : null;
   // candidate 的二次独立出现 = 转正（对外版纪律 1"一次观察不算数"的正向出口）。
   // 判据用"不同时间批次的提取"：candidateSince 早于本次 now 即算独立确认；
@@ -316,15 +382,21 @@ export function rememberFact(qq, text, { kind = 'fact', weight = 1, now = Date.n
     delete dup.candidateSince;
     dup.weight = Math.min(MAX_WEIGHT, Math.max(Number(dup.weight) || 0.5, Math.min(Number(weight) || 1, 1)));
     dup.updatedAt = now;
+    // 转正即第一次独立确认（P2-1）：candidate 期的"一次观察"不算数，转正这一下才算。
+    // 计数从 1 起步 —— 后续每次"重复提及=强化"再 +1（见下方 duplicate 分支）。
+    dup.samples = Math.max(1, Math.floor(Number(dup.samples) || 0) + 1);
     if (source && !dup.source) dup.source = clip(source, 24);
     if (String(scope) === SCOPES.GROUP) dup.scope = SCOPES.GROUP;
     if ((kind === 'negative' || kind === 'rule') && dup.kind !== kind) dup.kind = String(kind);
     save(st);
     return { ok: true, record: dup, duplicate: true, promoted: true, total: st.facts.length };
   }
-  if (dup && !dup.dormant && !dup.tombstone) {
+  if (dup && !dup.dormant && !dup.tombstone && !dup.evicted) {
     dup.weight = Math.min(MAX_WEIGHT, dup.weight + 0.3);
     dup.updatedAt = now;
+    // 重复提及 = 又一次独立确认（P2-1）：权重在涨（+0.3），"说过几回"也要跟着涨。
+    // 两者记的是同一件事的两个维度：weight 管"现在多重要"，samples 管"忘得多快"。
+    dup.samples = Math.max(1, Math.floor(Number(dup.samples) || 0) + 1);
     // 重复提及可以补上来源/范围（以前只有新建时写，重复提及反而不补）
     if (source && !dup.source) dup.source = clip(source, 24);
     if (String(scope) === SCOPES.GROUP) dup.scope = SCOPES.GROUP;
@@ -339,6 +411,8 @@ export function rememberFact(qq, text, { kind = 'fact', weight = 1, now = Date.n
   // 淡化≠删除的另一面：**不复活旧条，新增一条 candidate**。
   // 好处：旧条的休眠史不丢（"这条曾经淡出过"本身是信息）；新条转正要过二次确认，
   // 不会因为归档里恰好又出现同一句话就把刚忘掉的内容送回提示词。
+  // 墓碑/evicted 也走这里：**不复活旧条，新增 candidate** —— 墓碑防'重新学到'，
+  // evicted 防'把刚腾出的名额占回去'；新条转正要过二次确认，两道防线都保住。
   if (dup) {
     const inherited = Number(dup.reviveCount) || 0;
     const revived = {
@@ -385,18 +459,29 @@ export function rememberFact(qq, text, { kind = 'fact', weight = 1, now = Date.n
   st.facts.push(record);
   // 超上限：先丢权重最低的（同权重丢最旧的）。规则/雷点类（rule/negative）不参与丢弃；
   // 休眠/墓碑/candidate/被替代条不占配额也不被裁（candidate 转正后才进入配额竞争）。
-  const isActive = (f) => !f.dormant && !f.tombstone && f.status !== 'candidate' && !f.supersededAt;
-  if (st.facts.filter(isActive).length > MAX_FACTS_PER_USER) {
+  // 淘汰留痕（P2-1）：被裁条**不物理删除**，打 evicted 三件套 —— 它当年真过，
+  // "为什么这条没了"必须是可回答的问题（反思链重读归档时也不再把它当活条重新学到；
+  // isActive 已含 evicted 判断，listFacts/scoreFactRecords 的可见性过滤自动生效）。
+  // 与 dormant 的分工：dormant = 权重掉下去了（可经 dormantRevive 复活）；
+  // evicted = 被更强的挤掉了（不复活 —— 复活它等于把刚腾出的名额又占回去）。
+  const isActive = (f) => !f.dormant && !f.tombstone && f.status !== 'candidate' && !f.supersededAt && !f.evicted;
+  const activeNow = st.facts.filter(isActive);
+  if (activeNow.length > MAX_FACTS_PER_USER) {
     const spareable = st.facts.filter((f) => f.kind !== 'rule' && f.kind !== 'negative' && isActive(f));
-    const dropCount = Math.min(st.facts.length - MAX_FACTS_PER_USER, spareable.length);
+    const overflow = activeNow.length - MAX_FACTS_PER_USER;
     const drop = new Set(
       spareable
         .slice()
         .sort((a, b) => (a.weight - b.weight) || (a.updatedAt - b.updatedAt))
-        .slice(0, dropCount)
+        .slice(0, overflow)
         .map((f) => f.id)
     );
-    st.facts = st.facts.filter((f) => !drop.has(f.id));
+    for (const f of st.facts) {
+      if (!drop.has(f.id)) continue;
+      f.evicted = true;
+      f.evictedAt = now;
+      f.evictedReason = `超出每人 ${MAX_FACTS_PER_USER} 条配额（权重 ${Number(f.weight).toFixed(2)}）`;
+    }
   }
   save(st);
   return { ok: true, record, duplicate: false, total: st.facts.length };
@@ -431,8 +516,10 @@ export function listFacts(qq, opts = {}) {
   // 四态过滤（2026-10-29/30）：休眠（自然淡出）、墓碑（显式遗忘）、candidate（一次观察未转正）、
   // 已被替代（有 supersededAt：新说法已在库里，旧说法继续注入 = 两条矛盾并出，模型挑顺口的信）
   // **都不召回**。墓碑防"重新学到"；candidate 落实"一次观察不算数"——二次独立确认才转正。
+  // 五态（P2-1）：evicted（被配额挤掉，带留痕）同样不召回 —— 不挤掉名额、也不再学回来。
+  // 六态（P2-1）：archived（人工收起，无自动出口）不召回 —— dormantRevive 与重提都碰不到它。
   const visible = st.facts.filter((f) => factVisibleIn(f, chatKey) && !f.dormant && !f.tombstone
-    && f.status !== 'candidate' && !f.supersededAt);
+    && f.status !== 'candidate' && !f.supersededAt && !f.evicted && !f.archived);
   const detailed = sample ? recallFactRecords(visible, { query, now, limit: n, ...recallOpts }) : null;
   const rows = detailed ? detailed.rows : rankFactRecords(visible, { query, now, limit: n });
   if (detailed?.stats && stats && typeof stats === 'object') Object.assign(stats, detailed.stats);
@@ -459,10 +546,23 @@ export function listAllFactsRaw(qq) {
     tombstone: !!f.tombstone,
     tombstoneAt: Number(f.tombstoneAt) || 0,
     tombstoneReason: String(f.tombstoneReason || ''),
+    ...(f.archived || Number(f.archivedAt)
+      ? { archived: true, archivedAt: Number(f.archivedAt) || 0, ...(f.archivedReason ? { archivedReason: String(f.archivedReason) } : {}) }
+      : {}),
+    ...(f.evicted || Number(f.evictedAt)
+      ? { evicted: true, evictedAt: Number(f.evictedAt) || 0, ...(f.evictedReason ? { evictedReason: String(f.evictedReason) } : {}) }
+      : {}),
+    ...(f.reviewedAt ? { reviewedAction: String(f.reviewedAction || ''), reviewedBy: String(f.reviewedBy || ''), reviewedAt: Number(f.reviewedAt) } : {}),
     ...(f.supersedes ? { supersedes: String(f.supersedes) } : {}),
     ...(f.supersededAt ? { supersededAt: Number(f.supersededAt), supersededBy: String(f.supersededBy || '') } : {}),
     ...(f.origin ? { origin: String(f.origin), originAt: Number(f.originAt) || 0 } : {}),
-    ...(Number(f.reviveCount) > 0 ? { reviveCount: Number(f.reviveCount), reviveAt: Number(f.reviveAt) || 0 } : {})
+    ...(Number(f.reviveCount) > 0 ? { reviveCount: Number(f.reviveCount), reviveAt: Number(f.reviveAt) || 0 } : {}),
+    ...(Number(f.samples) > 0 ? { samples: Math.floor(Number(f.samples)) } : {}),
+    // candidate 待定态（P2-1）：读取口径必须与 load() 一致，否则'控制台看到待定、
+    // 判据却当它活跃'——两个消费方各说各话。
+    ...(f.status === 'candidate'
+      ? { status: 'candidate', candidateSince: Number(f.candidateSince) || 0 }
+      : {})
   }));
 }
 
@@ -549,7 +649,7 @@ export function reviveBoostOf(f) {
 function scoreFactRecords(records, { query = '', now = Date.now(), halfLifeMs = FACT_HALF_LIFE_MS } = {}) {
   // 兜底：调用方忘了过滤休眠/墓碑/candidate/被替代（未来新增列表函数）也不至于把"忘掉的内容"注回提示词。
   const list = (Array.isArray(records) ? records : []).filter((f) => f && f.text
-    && !f.dormant && !f.tombstone && f.status !== 'candidate' && !f.supersededAt);
+    && !f.dormant && !f.tombstone && f.status !== 'candidate' && !f.supersededAt && !f.evicted);
   const q = String(query || '').trim();
   const queryTokens = q ? tokenize(q) : null;
   const raw = list.map((f) => {
@@ -559,7 +659,10 @@ function scoreFactRecords(records, { query = '', now = Date.now(), halfLifeMs = 
       for (const t of queryTokens) if (own.has(t)) hits += 1;
     }
     const age = Math.max(0, now - (Number(f.updatedAt) || now));
-    const freshness = halfLifeMs > 0 ? Math.max(0, Math.min(1, 1 - age / (halfLifeMs * 2))) : 1;
+    // 半衰期按复证次数分档（P2-1）：说过几回的事忘得慢 —— 不是改 weight（那是重要度），
+    // 是改"多久没提就开始掉新鲜度"。分档判据在 halfLifeMsOfSamples，注释可复算。
+    const halfLife = f.samples > 1 ? halfLifeMsOfSamples(f.samples) : halfLifeMs;
+    const freshness = halfLife > 0 ? Math.max(0, Math.min(1, 1 - age / (halfLife * 2))) : 1;
     return { record: f, core: isCoreFact(f), hits, freshness };
   });
   const restHits = raw.filter((x) => !x.core).reduce((m, x) => Math.max(m, x.hits), 0);
@@ -921,7 +1024,7 @@ export function decayFacts({ ratePerDay = 0.02, now = Date.now() } = {}) {
     for (const f of st.facts) {
       // 休眠/墓碑/candidate/被替代是终态或待定态：衰减不再扣分
       //（candidate 本来就不参与注入，等它转正后从满权重起算，不该被待业期偷偷扣光）。
-      if (f.tombstone || f.dormant || f.status === 'candidate' || f.supersededAt) continue;
+      if (f.tombstone || f.dormant || f.status === 'candidate' || f.supersededAt || f.evicted) continue;
       // 雷点 / 规矩**不衰减**（2026-10-26 修：这条以前只写在注释里，代码无差别衰减）。
       // 语义上它们不是"记不记得住"的问题 —— 过敏和"别叫我某某"不该因为三个月没提就淡出。
       // ⚠️ 只豁免 kind，不豁免高权重：weight≥1.2 的普通事实照样衰减（那是"提过两次"，不是"不能丢"）。
@@ -953,7 +1056,8 @@ export function decayFacts({ ratePerDay = 0.02, now = Date.now() } = {}) {
  *
  * 现在打 `dormant: true`：召回端跳过（listFacts / scoreFactRecords 双重过滤），
  * 上限裁剪与衰减不再碰它（相当于冻结），真实重提可经 dormantRevive() 唤醒。
- * 唯一保留物理删除语义的地方：`trimToFacts` 类的容量裁剪 —— 那是配额，不是遗忘。
+ * 物理删除语义（2026-10-31 P2-1 修正）已一并取消：rememberFact 的配额裁剪同样改为
+ * 打 `evicted` 留痕不删 —— "配额，不是遗忘"说的是**语义**，不是"可以不留痕"。
  *
  * @returns {{removed:number, dormant:number, revived:number}} removed 保留为 0 只为兼容旧日志格式
  */
@@ -964,7 +1068,12 @@ export function forgetWeakFacts({ minWeight = 0.3, qq = '', now = Date.now(), re
   for (const st of list) {
     let dirty = false;
     for (const f of st.facts) {
-      if (f.tombstone || f.dormant) continue;                     // 已有终态的不动
+      if (f.tombstone || f.dormant) continue;                    // 已有终态的不动
+      // evicted（P2-1 配额淘汰）**不跳过**：配额标记不是遗忘终点 —— 一条被挤掉又
+      // 低于注入线的记录，在自然淡出巡检时照样该转 dormant（evictedReason 留在记录上
+      // 不冲突：evicted 说明'曾被挤'，dormant 说明'现在淡出'，两段历史可以同条共存）。
+      // 2026-10-31 实测反例：test-memory-forget ⑩ 里 weight 0.1 的弱条刚建就被配额
+      // evict，forgetWeakFacts 再也够不到它 —— '淡出'对配额受害者失效。
       if (f.kind === 'negative' || f.kind === 'rule') continue;   // 雷点与规矩永不淡出
       if (f.weight >= minWeight) continue;
       f.dormant = true;
@@ -1041,11 +1150,96 @@ export function dormantRevive(qq, factId, { now = Date.now() } = {}) {
   return { id: f.id, text: f.text, weight: f.weight, reviveCount: times };
 }
 
+/**
+ * 人工审阅入口（P2-1，学自 Estrella 记忆卡的"人工复核"五动作）。
+ *
+ * 五个动作，按语义分三类：
+ *   confirm   — 确认这条是真的：candidate → active（或 active 直接加权）、samples +1。
+ *               与 dormantRevive 的分工：那是"机器侧真实重提"，这是"人侧拍板"。
+ *   reject    — 这条不对/不该记：打墓碑（同 forgetFact 的语义，按 id 精确打）。
+ *   archive   — 人工收起：**与 dormant 刻意区分** —— dormant 是权重掉线的自然淡出，
+ *               真实重提可经 dormantRevive 回来；archived 是人把它收走了，
+ *               **没有自动出口**（要回来只能 unarchive），否则"人工收起"会被
+ *               下一轮反思链原样端回来，等于没收。
+ *   unarchive — 归还：摘掉 archived 位，回到正常竞争。
+ *   evict     — 撤销一次配额淘汰：只在 evicted 条上有意义（review 时发现挤错了）。
+ *
+ * 每个动作都带 who/reason 留痕 —— 审阅是"人的意志"写进数据，必须有出处可查。
+ * @returns {{ok:boolean, action?:string, record?:object, reason?:string}}
+ */
+export const REVIEW_ACTIONS = ['confirm', 'reject', 'archive', 'unarchive', 'evict'];
+
+export function reviewFact(qq, factId, action, { now = Date.now(), who = '', reason = '', weight = null } = {}) {
+  const key = String(qq || '').trim();
+  const act = String(action || '').trim().toLowerCase();
+  if (!key) return { ok: false, reason: '没有 QQ' };
+  if (!REVIEW_ACTIONS.includes(act)) return { ok: false, reason: `未知动作「${act}」，可选：${REVIEW_ACTIONS.join(' / ')}` };
+  const st = load(key);
+  const f = st.facts.find((x) => x.id === String(factId || ''));
+  if (!f) return { ok: false, reason: '没有这条记录（可能已被更早的审阅处理过）' };
+  const audit = { who: clip(String(who || ''), 24), reason: clip(String(reason || ''), 80), at: now };
+  if (audit.who) f.reviewedBy = audit.who;
+  f.reviewedAt = now;
+  f.reviewedAction = act;
+  if (act === 'confirm') {
+    // candidate → active（samples +1，与机器侧转正同一判据）；active 的补一次确认计数并按需提权。
+    if (f.status === 'candidate') {
+      f.status = 'active';
+      delete f.candidateSince;
+    }
+    f.samples = Math.max(1, Math.floor(Number(f.samples) || 0) + 1);
+    const w = Number(weight);
+    if (Number.isFinite(w) && w > 0) f.weight = Math.min(MAX_WEIGHT, w);
+    f.updatedAt = now;
+  } else if (act === 'reject') {
+    // 与 forgetFact 同语义：墓碑、让位休眠、不看 kind（人工意志 > 默认保护）。
+    f.tombstone = true;
+    f.tombstoneAt = now;
+    f.tombstoneReason = clip(`人工审阅驳回${audit.reason ? '：' + audit.reason : ''}`, 80);
+    delete f.dormant;
+    delete f.dormantAt;
+    delete f.dormantReason;
+    delete f.evicted;
+    delete f.evictedAt;
+    delete f.evictedReason;
+  } else if (act === 'archive') {
+    // 人工收起：独立于 dormant 的一位。没有自动出口 —— 重提不强化它（rememberFact 的
+    // 强化分支不看 archived，但可见性过滤挡了它，不会被注入，也就不会被"重复提及"命中）。
+    f.archived = true;
+    f.archivedAt = now;
+    if (audit.reason) f.archivedReason = audit.reason;
+  } else if (act === 'unarchive') {
+    delete f.archived;
+    delete f.archivedAt;
+    delete f.archivedReason;
+    f.updatedAt = now;
+  } else if (act === 'evict') {
+    // 撤销配额淘汰：只对 evicted 条有意义；给回一个中等权重重新参与竞争。
+    if (!f.evicted) return { ok: false, reason: '这条不在淘汰态，撤销无意义' };
+    delete f.evicted;
+    delete f.evictedAt;
+    delete f.evictedReason;
+    f.weight = Math.min(MAX_WEIGHT, Math.max(Number(f.weight) || 0.5, 0.6));
+    f.updatedAt = now;
+  }
+  save(st);
+  return {
+    ok: true,
+    action: act,
+    record: {
+      id: f.id, text: f.text, kind: f.kind, weight: Number(f.weight.toFixed(2)),
+      status: f.status || 'active',
+      samples: Math.floor(Number(f.samples) || 0),
+      dormant: !!f.dormant, tombstone: !!f.tombstone, archived: !!f.archived, evicted: !!f.evicted
+    }
+  };
+}
+
 /** 某个 QQ 的事实条数（面板/排查用）。
  *  2026-10-29 起休眠/墓碑不物理删除，`factCount` 改报**活跃**数（进得来召回的），
  *  总量看 factCountTotal —— 否则"忘掉的"还在数字里，面板会说谎。 */
 export function factCount(qq) {
-  return load(qq).facts.filter((f) => !f.dormant && !f.tombstone && f.status !== 'candidate').length;
+  return load(qq).facts.filter((f) => !f.dormant && !f.tombstone && f.status !== 'candidate' && !f.evicted).length;
 }
 
 /** 含休眠与墓碑的总条数（数据治理/备份核对用）。 */

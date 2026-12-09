@@ -17,6 +17,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { DATA_DIR } from './config.js';
+import { truncateLinesAtomic } from './atomic-write.js';
 
 /** 阶段枚举。**加一项要同时想清楚"面板上怎么显示"**，不要加同义项。 */
 export const SKIP_STAGES = {
@@ -39,7 +40,11 @@ export const SKIP_STAGES = {
   RUN_ERROR: 'run-error',           // 整轮抛异常（模型/网络/内部错误）
   SEND_GATE: 'send-gate',           // 发送前复核否决（白名单/暂停/预算在生成期间变了）
   PROACTIVE_BACKOFF: 'proactive-backoff', // 主动机会被退避挡下（连败/冷却中，没花钱）
-  SEND_QUOTA: 'send-quota'          // 这一分钟/小时额度已满，开跑前就放弃（没花模型钱）
+  SEND_QUOTA: 'send-quota',         // 这一分钟/小时额度已满，开跑前就放弃（没花模型钱）
+  TOOL_DENIED: 'tool-denied',       // 模型想调一个这轮不允许的工具，被动作权限挡下（tool-policy.js）
+  // 回复率闭环挡下（reply-budget.js）：和 GATE 分开记 —— GATE 是「这一批不值钱」，
+  // 这里是「这一批想回，但本小时额度已经用完」。混在一起就分不清是该调闸门还是该调预算。
+  REPLY_BUDGET: 'reply-budget'
 };
 
 const MAX_LINES = 240;
@@ -153,13 +158,10 @@ function scheduleTrim() {
   flushing = true;
   setTimeout(() => {
     try {
-      const text = fs.readFileSync(ensurePath(), 'utf8');
-      const lines = text.split('\n').filter(Boolean);
-      if (lines.length <= MAX_LINES) return;
-      const kept = lines.slice(-KEEP_LINES);
-      const tmp = `${filePath}.${process.pid}.tmp`;
-      fs.writeFileSync(tmp, kept.join('\n') + '\n', 'utf8');
-      fs.renameSync(tmp, filePath);
+      // P0-3：裁剪判据搬进 atomic-write.js 的 truncateLinesAtomic。
+      // 三个判据（够不够线才动手 / 留最后 KEEP_LINES 行 / 裁剪本身也原子）
+      // 以前散在这里，和别的环形日志各写一份；留前面 = 把最新证据删掉。
+      truncateLinesAtomic(ensurePath(), { maxLines: MAX_LINES, keepLines: KEEP_LINES });
     } catch (error) {
       if (error?.code !== 'ENOENT') console.warn('[skip-log] 裁剪失败：', error?.message ?? error);
     } finally {

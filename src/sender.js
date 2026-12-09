@@ -8,6 +8,8 @@ import { getConfig } from './config.js';
 import { sleep, randInt, createSendChain, escapeCqText, formatClockTime } from './util.js';
 import { mdToPlain, splitForQQ } from './md-to-plain.js';
 import { despace } from './space-split.js';
+import { stripParenActions } from './paren-action.js';
+import { splitLongBubble } from './soft-split.js';
 import { firstSendDelayMs, sendGapMs } from './rhythm.js';
 import { scanEgress } from './egress.js';
 import { recordSkip, SKIP_STAGES } from './skip-log.js';
@@ -166,10 +168,15 @@ export class SendQueue {
    * 首条消息的延迟 = 目标总时长 − 已经花掉的时间（模型生成耗时），
    * 所以不会出现"模型慢 2 秒 + 再硬等 1.2 秒"。
    */
-  beginRun(chatKey, { tier = 'direct', startedAt = Date.now(), traceId = '' } = {}) {
+  beginRun(chatKey, { tier = 'direct', startedAt = Date.now(), traceId = '', triggerText = '' } = {}) {
     // traceId 一并存下来：出站被拦时要用**这一轮的**把手记账，
     // 否则"面板上那条被拦的消息"和跳过记录对不上。
-    this.paceRuns.set(String(chatKey), { tier, startedAt, used: false, traceId });
+    // triggerText 是"对方这次说了什么"：首条延迟要按它的长度加一段阅读时间 ——
+    // 以前不看这个，回一个字和回三行等的时间一模一样（见 rhythm.readingDelayMs）。
+    this.paceRuns.set(String(chatKey), {
+      tier, startedAt, used: false, traceId,
+      triggerText: String(triggerText ?? '').slice(0, 600)
+    });
   }
 
   endRun(chatKey) {
@@ -356,11 +363,27 @@ export class SendQueue {
   /** 首条消息还要等多久（每轮只算一次；算完就作废）。 */
   #firstDelay(chatKey, text = '') {
     const ctx = this.paceRuns.get(String(chatKey));
-    if (!ctx || ctx.used) return 0;
+    // ── 本 run 已经发过一批 → 这一批不是"首条"，按条间间隔等（2026-11-20 改 #2）──
+    // 以前这里 `ctx.used` 直接 return 0：同一个 run 里连调两次 send_message，
+    // 第二批是零间隔冲出去的。实测（data/messages，n=1449 自我→自我无插话）
+    // 间隔 <1000ms 占 63.0% —— 那不是"回得快"，那是一句话被切成五个气泡糊在屏幕上，
+    // 也正是"她打字像机器"最直接的指纹。现在第二批起走 sendGapMs（1~3s + 20ms/字），
+    // 和"一次数组分条"的手感对齐；数组那条路本来就走 #gap，两边终于一致。
+    if (ctx?.used) return this.#gap(text, false);
+    if (!ctx) return 0;
     ctx.used = true;
-    if (getConfig().send?.pace?.enabled === false) return 0;
-    // text 传进去是为了"按字数附加一点读的时间"（有硬上限，见 waiting.typingExtraMs）
-    return firstSendDelayMs(ctx.tier, Date.now() - ctx.startedAt, undefined, { text });
+    const cfgSend = getConfig().send || {};
+    if (cfgSend.pace?.enabled === false) return 0;
+    // text 是"自己要说的话"（按字数附加打字时间，有硬上限，见 waiting.typingExtraMs）；
+    // trigger 是"对方说的话"（按字数附加阅读时间）；hour 决定深夜要不要整体放慢。
+    // 三段都由 rhythm.firstSendDelayMs 合并，仍然扣掉模型已经花掉的时间。
+    return firstSendDelayMs(ctx.tier, Date.now() - ctx.startedAt, undefined, {
+      text,
+      // 没有触发文本（主动发言/错误回执）就不加阅读时间：本来就没有"对方那句话"可读。
+      trigger: ctx.triggerText ? ctx.triggerText : undefined,
+      hour: new Date().getHours(),
+      pace: cfgSend.pace || {}
+    });
   }
 
   /**
@@ -425,7 +448,42 @@ export class SendQueue {
         }
       }
       const rawText = plain === trimmed ? null : trimmed;
-      if (hardSplitAt > 0 && plain.length > hardSplitAt) {
+      // 括号动作剥除（paren-action.js）：（笑）（叹气）这类写进正文的动作描写在出站前摘掉。
+      // 位置在 despace 之后（先定标点再摘，摘完不会留下"空格接逗号"的残局）、硬切分之前。
+      // rawText 必须在这个时点定版 —— 它要记录"她原本写的"（给 rule-audit 的 raw 列对账）。
+      if (cfgSend.stripParenAction !== false) {
+        const clipped = stripParenActions(plain);
+        if (clipped.changed) {
+          plain = clipped.text;
+          console.info(`[paren-action] 摘除 ${clipped.stripped} 处括号动作（原文不落日志）`);
+        }
+      }
+      // 软拆条（soft-split.js）：超长小作文按句末拆成几条，接住"多数 ≤30 字"的形态。
+      // 位置在 paren-action 之后（摘完动作再拆，切点不会落在括号中间）、硬切分之前。
+      // 与 hardSplitAt 分工：softSplitAt 管"像不像她"，hardSplitAt 管"发不发得出去"。
+      let softParts = null;
+      if (cfgSend.softSplitAt !== 0) {
+        const soft = splitLongBubble(plain, {
+          softAt: cfgSend.softSplitAt,
+          targetAt: cfgSend.softSplitTargetAt
+        });
+        if (soft.changed) {
+          softParts = soft.parts;
+          console.info(`[soft-split] ${plain.length} 字拆成 ${soft.parts.length} 条（原文不落日志）`);
+        }
+      }
+      if (softParts) {
+        // 拆过的每条都不再对应一段完整 raw（原本那句已被切开，对账只会错位）
+        for (const c of softParts) {
+          if (hardSplitAt > 0 && c.length > hardSplitAt) {
+            const chunks = splitForQQ(c, hardSplitAt);
+            for (const x of chunks) { parts.push(x); rawOf.push(null); }
+          } else {
+            parts.push(c);
+            rawOf.push(null);
+          }
+        }
+      } else if (hardSplitAt > 0 && plain.length > hardSplitAt) {
         const chunks = splitForQQ(plain, hardSplitAt);
         for (const c of chunks) { parts.push(c); rawOf.push(chunks.length === 1 ? rawText : null); }
       } else {
@@ -509,7 +567,7 @@ export class SendQueue {
           atUserId: i === 0 ? options.atUserId : null
         }));
         const ts = Date.now();
-        this.store.appendSelf(chatKey, { text, ts });
+        this.store.appendSelf(chatKey, { text, ts, mid: data?.message_id ?? null });
         this.onSent?.({ chatKey, text, messageId: data?.message_id ?? null });
         // raw 只在出站前被改过时才带：session.sent 里留着它，看板才能把
         // 「她原本写的」和「用户实际看到的」分成两个数（见 rule-audit 的 space-split-raw）。
@@ -552,7 +610,7 @@ export class SendQueue {
       await this.#checkMedia(chatKey, 'file', filePath, `文件（${shown}）`);
       const data = await this.#attempt(chatKey, `[文件]${shown}`, 'file', () => this.platform.sendFile(kind, id, filePath, fileName));
       const ts = Date.now();
-      this.store.appendSelf(chatKey, { text: `[文件:${fileName || String(filePath).split('/').pop()}]`, ts });
+      this.store.appendSelf(chatKey, { text: `[文件:${fileName || String(filePath).split('/').pop()}]`, ts, mid: data?.message_id ?? null });
       this.onSent?.({ chatKey, text: '[文件]', messageId: data?.file_id ?? null });
       return data;
     });
@@ -574,7 +632,7 @@ export class SendQueue {
         atUserId: options.atUserId ?? null
       }));
       const ts = Date.now();
-      this.store.appendSelf(chatKey, { text: `[图片:${String(imageUrl).split('/').pop().slice(0, 60)}]`, ts });
+      this.store.appendSelf(chatKey, { text: `[图片:${String(imageUrl).split('/').pop().slice(0, 60)}]`, ts, mid: data?.message_id ?? null });
       this.onSent?.({ chatKey, text: '[图片]', messageId: data?.message_id ?? null });
       return { message_id: data?.message_id ?? null };
     });
@@ -614,7 +672,7 @@ export class SendQueue {
         atUserId: options.atUserId ?? null
       }));
       const ts = Date.now();
-      this.store.appendSelf(chatKey, { text: `[表情包：${sticker.desc || sticker.localNote || sticker.id}（${sticker.id}）]`, ts });
+      this.store.appendSelf(chatKey, { text: `[表情包：${sticker.desc || sticker.localNote || sticker.id}（${sticker.id}）]`, ts, mid: data?.message_id ?? null });
       this.onSent?.({ chatKey, text: `[表情包]`, messageId: data?.message_id ?? null, sticker: sticker.id });
       return { message_id: data?.message_id ?? null };
     });
@@ -657,7 +715,7 @@ export class SendQueue {
         }
       }
       const ts = Date.now();
-      this.store.appendSelf(chatKey, { text: `[语音：${String(voice.label || '').slice(0, 40) || '（语音）'}]`, ts });
+      this.store.appendSelf(chatKey, { text: `[语音：${String(voice.label || '').slice(0, 40) || '（语音）'}]`, ts, mid: data?.message_id ?? null });
       this.onSent?.({ chatKey, text: '[语音]', messageId: data?.message_id ?? null, voice: voice.label || '' });
       return { message_id: data?.message_id ?? null };
     });

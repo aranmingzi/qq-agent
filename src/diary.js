@@ -19,6 +19,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DATA_DIR, getConfig } from './config.js';
 import { readJsonSafe, writeJsonAtomic } from './json-store.js';
+import { writeTextAtomic } from './atomic-write.js';
 import { todayKey } from './util.js';
 import { recordSideUsage } from './side-usage.js';
 
@@ -158,16 +159,8 @@ export function writeEntry(chatKey, date, { title = '', body = '', meta = {}, ov
   const heading = String(title || '').trim();
   const content = `---\n${metaLines.join('\n')}\n---\n${heading ? `# ${heading}\n\n` : ''}${text}\n`;
 
-  fs.mkdirSync(path.dirname(target), { recursive: true });
-  const tmp = `${target}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, content, 'utf8');
-  try {
-    fs.renameSync(tmp, target);
-  } catch (error) {
-    if (!['EPERM', 'EBUSY', 'EACCES'].includes(error?.code)) throw error;
-    try { fs.rmSync(target, { force: true }); } catch { /* 再试一次 rename */ }
-    fs.renameSync(tmp, target);
-  }
+  // P0-3：改用唯一实现。日记是 Markdown 不是 JSON，所以走 writeTextAtomic。
+  writeTextAtomic(target, content);
   return { ok: true, path: target, date: d };
 }
 

@@ -61,11 +61,31 @@ const EMOTION_HINTS = [
 ];
 
 // ── 语音识别（ASR）────────────────────────────────────────────────
-// 实测可用：compatible-mode 的 /chat/completions + input_audio（data URI），模型 qwen3-omni-flash。
-// wav / mp3 都认；返回的就是转写文字。
+// 走 compatible-mode 的 /chat/completions + input_audio（data URI），wav/mp3 都认。
+//
+// **模型选型是这块最大的坑，2026-10-31 实测结论（同一段 61 秒音频）：**
+//
+//   | 模型 | 结果 | 耗时 |
+//   |---|---|---|
+//   | qwen3-omni-flash | ✗ 输出 1783 字"你这段文字简直是语言混搭艺术的巅峰…我来给你拆解+翻译+致敬一下" | 18.1s |
+//   | qwen3-asr-flash  | ✓ 136 字纯转写，无幻觉无评论 | 1.4s |
+//   | paraformer-v2 | ✗ 404 model_not_supported（compat 模式不认） | — |
+//   | qwen3-asr-flash-2025-07-15 | ✗ 404 model_not_found（不认带日期的快照名） | — |
+//
+// omni-flash 是**通用对话模型**：它把音频当素材来点评，不是来转写的。原来默认用它，
+// 结果整条 136 秒音频尾部吐出 200 个连续"？？？"、切成 75 秒片时第 2 片整段全是问号。
+// 这个 bug 只在"整段无人声/收尾"时才暴露，看起来像幻觉，根子是选错了模型。
+//
+// asr-flash 的第二个脾气：**只吃音频，不吃文字指令**。
+// 传 {type:'text', text:'请逐字转写…'} 直接 400：
+//   InternalError.Algo.InvalidParameter: The dedicated task `asr` corresponding
+//   to the current service does not support this input.
+// 所以 buildAsrRequest 对专用 ASR 模型只放 input_audio，参数走 asr_options
+// （{language, enable_itn}，enable_itn 会把"三十斤"规范成"30斤"）。
 export const ASR_PATH = '/chat/completions';
-export const DEFAULT_ASR_MODEL = 'qwen3-omni-flash';
+export const DEFAULT_ASR_MODEL = 'qwen3-asr-flash';
 export const DEFAULT_ASR_BASE = 'https://dashscope.aliyuncs.com/compatible-mode/v1';
+// 只给"通用对话模型（omni 系）"当 ASR 用时加的一句提示；专用 ASR 模型看不到它。
 export const DEFAULT_ASR_PROMPT = '把这段语音逐字转成中文文字，只输出文字本身；听不清的地方用「？」代替，不要编造。';
 
 const FORMAT_MIME = { wav: 'wav', mp3: 'mpeg', m4a: 'mp4', mp4: 'mp4', ogg: 'ogg', flac: 'flac', amr: 'amr', aac: 'aac' };
@@ -196,6 +216,19 @@ export function qwenAsrConfig(raw = null) {
     model: String(current.model || DEFAULT_ASR_MODEL).trim(),
     prompt: String(current.prompt || DEFAULT_ASR_PROMPT),
     maxBytes: Math.max(64 * 1024, Number(current.maxBytes) || MAX_AUDIO_BYTES),
+    // 专用 ASR 模型的解码参数（语言 + 数字规范化）。实测 enable_itn=true 会把
+    // "三十斤" 输出成 "30斤" —— 念数字的场景多半想要后者。
+    language: String(current.language || 'zh').trim(),
+    enableItn: current.enableItn !== false,
+    // 兜底供应商（可选）：主模型失败时回落。apiKey 空 = 没配兜底，主路失败就照旧抛错。
+    fallback: (() => {
+      const f = current.fallback && typeof current.fallback === 'object' ? current.fallback : {};
+      return {
+        baseUrl: String(f.baseUrl || 'https://api.siliconflow.cn/v1').replace(/\/+$/, ''),
+        apiKey: String(f.apiKey || '').trim(),
+        model: String(f.model || 'FunAudioLLM/SenseVoiceSmall').trim()
+      };
+    })(),
     timeoutMs: base.timeoutMs
   };
 }
@@ -205,22 +238,44 @@ export function qwenAsrInfo(raw = null) {
   return { enabled: c.enabled, model: c.model, baseUrl: c.baseUrl, hasKey: !!c.apiKey };
 }
 
-/** 纯函数：ASR 请求体（便于断言）。 */
-export function buildAsrRequest({ dataUri = '', format = 'mp3', model = DEFAULT_ASR_MODEL, prompt = DEFAULT_ASR_PROMPT } = {}) {
-  return {
-    path: ASR_PATH,
-    payload: {
-      model: String(model || DEFAULT_ASR_MODEL),
-      messages: [{
-        role: 'user',
-        content: [
-          { type: 'input_audio', input_audio: { data: String(dataUri), format: String(format) } },
-          { type: 'text', text: String(prompt || DEFAULT_ASR_PROMPT) }
-        ]
-      }],
-      max_tokens: 512
-    }
+/** 专用语音识别模型（只吃音频，不吃文字指令）—— 见文件头 2026-10-31 实测表。 */
+export function isDedicatedAsr(model) {
+  return /^qwen3-asr/i.test(String(model || '').trim());
+}
+
+/**
+ * 纯函数：ASR 请求体（便于断言）。
+ *
+ * 两类模型要发**不同**的东西，这是实测踩出来的，不是设计偏好：
+ *   · 专用 ASR（qwen3-asr-*）：content 里只能有 input_audio。多塞一条 text 就 400
+ *     「The dedicated task `asr` … does not support this input」。
+ *     语言/数字规范化走顶层 asr_options。
+ *   · 通用对话模型（qwen3-omni-*）：能同时吃音频和文字，提示词才有意义。
+ */
+export function buildAsrRequest({
+  dataUri = '', format = 'mp3', model = DEFAULT_ASR_MODEL,
+  prompt = DEFAULT_ASR_PROMPT, asrOptions = null
+} = {}) {
+  const m = String(model || DEFAULT_ASR_MODEL);
+  const audio = { type: 'input_audio', input_audio: { data: String(dataUri), format: String(format) } };
+  const content = isDedicatedAsr(m)
+    ? [audio]
+    : [audio, { type: 'text', text: String(prompt || DEFAULT_ASR_PROMPT) }];
+  const payload = {
+    model: m,
+    messages: [{ role: 'user', content }],
+    // 长片转写是真·长输出：实测 136 秒 ≈ 350 tokens，512 太紧，给到 2048 留余量。
+    // （推理模型的思考过程也吃 max_tokens，这里给宽不影响成本的，因为只按实际输出计费）
+    max_tokens: 2048
   };
+  if (isDedicatedAsr(m)) {
+    const opts = asrOptions || { language: 'zh', enable_itn: true };
+    const clean = {};
+    if (opts.language) clean.language = String(opts.language);
+    if (opts.enable_itn !== undefined) clean.enable_itn = !!opts.enable_itn;
+    payload.asr_options = clean;
+  }
+  return { path: ASR_PATH, payload };
 }
 
 /** 把音频字节转成 ASR 用的 data URI。 */
@@ -243,7 +298,12 @@ export async function transcribeSpeech({ buffer, format = 'mp3', model = null, p
   if (!buf.length) throw new Error('拿到的语音是空的');
   if (buf.length > cfg.maxBytes) throw new Error('语音文件过大（' + Math.round(buf.length / 1024) + 'KB），已拒绝识别');
   const dataUri = audioDataUri(buf, format);
-  const { path: apiPath, payload } = buildAsrRequest({ dataUri, model: model || cfg.model, prompt: prompt || cfg.prompt });
+  const { path: apiPath, payload } = buildAsrRequest({
+    dataUri,
+    model: model || cfg.model,
+    prompt: prompt || cfg.prompt,
+    asrOptions: { language: cfg.language, enable_itn: cfg.enableItn }
+  });
   const res = await fetch(cfg.baseUrl + apiPath, {
     method: 'POST',
     headers: { 'content-type': 'application/json', authorization: 'Bearer ' + cfg.apiKey },
@@ -258,6 +318,55 @@ export async function transcribeSpeech({ buffer, format = 'mp3', model = null, p
   const text = String(body?.choices?.[0]?.message?.content ?? '').trim();
   if (!text) throw new Error('语音识别没有返回文字');
   return text;
+}
+
+/**
+ * 兜底转写：OpenAI 兼容 /audio/transcriptions（multipart）。硅基流动 SenseVoiceSmall 等。
+ * 跟主路（qwen3-asr-flash 走 chat/completions）是两家协议，不能共用请求构造。
+ */
+export async function transcribeSpeechFallback({ buffer, format = 'mp3' } = {}) {
+  const cfg = qwenAsrConfig();
+  const fb = cfg.fallback || {};
+  if (!fb.apiKey) throw new Error('没配兜底转写（audio.asr.fallback.apiKey 为空）');
+  const buf = Buffer.from(buffer || Buffer.alloc(0));
+  if (!buf.length) throw new Error('拿到的语音是空的');
+  if (buf.length > cfg.maxBytes) throw new Error('语音文件过大（' + Math.round(buf.length / 1024) + 'KB），已拒绝识别');
+  const fd = new FormData();
+  fd.append('model', fb.model);
+  fd.append('file', new Blob([buf], { type: 'audio/mpeg' }), `audio.${format || 'mp3'}`);
+  const res = await fetch(fb.baseUrl + '/audio/transcriptions', {
+    method: 'POST',
+    headers: { authorization: 'Bearer ' + fb.apiKey },
+    body: fd,
+    signal: AbortSignal.timeout(cfg.timeoutMs)
+  });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const msg = body?.error?.message || body?.message || body?.code || ('HTTP ' + res.status);
+    throw new Error('兜底转写失败：' + String(msg).slice(0, 200));
+  }
+  const text = String(body?.text ?? body?.data?.text ?? '').trim();
+  if (!text) throw new Error('兜底转写没有返回文字');
+  return text;
+}
+
+/** 主路 + 兜底：主路任何失败且配了兜底 Key → 自动回落。返回 { text, via }，via 标明走了哪路。 */
+export async function transcribeSpeechWithFallback({ buffer, format = 'mp3', log = null } = {}) {
+  try {
+    const text = await transcribeSpeech({ buffer, format });
+    return { text, via: 'primary' };
+  } catch (e) {
+    const primaryErr = String(e?.message || e);
+    const fb = qwenAsrConfig().fallback || {};
+    if (!fb.apiKey) throw e;   // 没配兜底：行为同以前，主路错误原样抛
+    if (log) log(`[ASR] 主路失败（${primaryErr.slice(0, 80)}），走兜底 ${fb.model}`);
+    try {
+      const text = await transcribeSpeechFallback({ buffer, format });
+      return { text, via: 'fallback' };
+    } catch (e2) {
+      throw new Error(`主路：${primaryErr.slice(0, 100)}；兜底：${String(e2?.message || e2).slice(0, 100)}`);
+    }
+  }
 }
 
 /** 纯函数：按模型系列算出要请求的路径和 body（便于断言）。 */

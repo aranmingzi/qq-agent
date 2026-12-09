@@ -8,7 +8,7 @@ import assert from 'node:assert';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { buildNapcatProcessScript, resolveNapcatPorts } from '../src/napcat-process.js';
+import { buildNapcatProcessScript, parseQuickNativeProbe, resolveNapcatPorts } from '../src/napcat-process.js';
 import { readConfiguredPorts } from '../src/napcat-onebot-config.js';
 
 const mk = () => fs.mkdtempSync(path.join(os.tmpdir(), 'qqagent-napcatproc-'));
@@ -68,7 +68,9 @@ const write = (dir, name, data) => {
   const dir = mk();
   const withPid = buildNapcatProcessScript({ dir, embeddedPid: 12345, ports: [3002, 3003], kill: true });
   assert.ok(!withPid.includes('if ($candidates.Count -eq 0)'), '端口扫描不能被 Count==0 包着');
-  assert.ok(withPid.includes('Get-NetTCPConnection'), '给了 embeddedPid 也要照样扫端口');
+  assert.ok(withPid.includes('netstat.exe -ano'), '给了 embeddedPid 也要照样扫端口（netstat 版）');
+  // 注释里会提到旧实现的名字，判据要看"没有那行调用"，不是看字符串不存在
+  assert.ok(!/^Get-NetTCPConnection/m.test(withPid), '端口判据不再走 Get-NetTCPConnection（2.9s → 0.14s）');
   assert.ok(withPid.includes('@(3002,3003)'), '端口要真的进脚本');
   assert.ok(withPid.includes('taskkill.exe /F /T /PID'), 'kill=true 才带 taskkill');
 
@@ -102,9 +104,9 @@ const write = (dir, name, data) => {
 {
   const dir = mk();
   const s = buildNapcatProcessScript({ dir, ports: [], kill: false });
-  assert.ok(!s.includes('Get-NetTCPConnection'), '端口列表为空就别扫');
+  assert.ok(!s.includes('netstat.exe -ano'), '端口列表为空就别扫');
   const bad = buildNapcatProcessScript({ dir, ports: [0, -1, 99999, 'x', null], kill: false });
-  assert.ok(!bad.includes('Get-NetTCPConnection'), '非法端口要被过滤掉');
+  assert.ok(!bad.includes('netstat.exe -ano'), '非法端口要被过滤掉');
 }
 
 // ── ⑦ extraPorts 与配置取并集 ───────────────────────────────────────────
@@ -117,7 +119,67 @@ const write = (dir, name, data) => {
   assert.strictEqual(r.ports.filter((p) => p === 3002).length, 1, '不能重复');
 }
 
-// ── ⑧ 真实环境冒烟（可选）：NAPCAT_PROC_LIVE=1 才跑，只看不杀 ────────────
+// ── ⑦b desktopScan：电脑版 QQ 预检并进同一次扫描 ─────────────────────────
+// 理由：预检原本单独起一个 powershell.exe，而冷启动本身就要 0.8–1.1s；
+// 合并后启动路径少一次进程创建，模块枚举本来就为注入判据做，白捡。
+{
+  const dir = mk();
+  const off = buildNapcatProcessScript({ dir, ports: [3002], kill: false });
+  assert.ok(!/\$desktopQQ \+=/.test(off), 'desktopScan=false 时不该产出电脑版 QQ 预检');
+
+  const on = buildNapcatProcessScript({ dir, ports: [3002], kill: false, hookDll: path.join(dir, 'NapCatWinBootHook.dll'), desktopScan: true });
+  assert.ok(on.includes('$desktopQQ = @()'), '要初始化预检结果');
+  assert.ok(/\$desktopQQ \+=/.test(on), 'desktopScan=true 要产出预检条目');
+  assert.ok(on.includes('desktop = @($desktopQQ)'), 'JSON 输出要带 desktop 字段');
+  assert.ok(on.includes('$_.ModuleName -ieq $hookName'), '判据优先按 hook 的精确名');
+  // 一次枚举模块同时服务两个目的：不能为了预检再加一次 Modules 遍历
+  assert.strictEqual((on.match(/\$q\.Modules/g) || []).length, 1, 'Modules 只能枚举一次');
+  // 带 hookDll 时 hook 名要进脚本；不给就退回 NapCatWinBootHook.dll
+  const named = buildNapcatProcessScript({ dir, ports: [3002], kill: false, hookDll: 'D:/x/CustomHook.dll', desktopScan: true });
+  assert.ok(named.includes('CustomHook.dll'), 'hookDll 的名字要真的用上');
+  assert.ok(named.includes('NapCat*'), '保留前缀兜底（换过 hook 名/版本时仍能认出来）');
+}
+
+// ── ⑦c 原生快速预检的判定（决定能不能跳过 2s 的 PowerShell 扫描）──────────
+// 冷启动（开机自启）时最常见的是"什么都没有"，那 2 秒就是纯白等；
+// 但预检一旦漏判（说没事、其实有进程），就等于"点了关闭没关掉"。
+// 所以两边都要钉：干净的机器判干净，脏的机器绝不判干净。
+{
+  const clean = '"System Idle Process","0","Services","0","8 K"\r\n"explorer.exe","1234","Console","1","80,000 K"\r\n';
+  const cleanNet = '  TCP    127.0.0.1:3210         0.0.0.0:0              LISTENING       2400\r\n';
+
+  const r0 = parseQuickNativeProbe({ tasklistOut: clean, netstatOut: cleanNet, ports: [3002, 3003] });
+  assert.strictEqual(r0.needed, false, '没有 QQ、端口也没人听 → 不用扫');
+  assert.deepStrictEqual(r0.listening, [], '无关端口不算');
+
+  // 有 QQ.mm / QQProtect 这类前缀相近的进程，不能误判成 QQ.exe
+  const near = '"QQProtect.exe","11","Services","0","1 K"\r\n"QQMusic.exe","22","Console","1","2 K"\r\n';
+  assert.strictEqual(parseQuickNativeProbe({ tasklistOut: near, netstatOut: '', ports: [] }).needed, false, '前缀相近的进程不算 QQ');
+
+  const withQQ = near + '"QQ.exe","38484","Console","1","416,816 K"\r\n';
+  const r1 = parseQuickNativeProbe({ tasklistOut: withQQ, netstatOut: cleanNet, ports: [3002] });
+  assert.strictEqual(r1.needed, true, '有 QQ 在跑就必须走完整扫描（要分辨注入态还是电脑版）');
+  assert.strictEqual(r1.qq, true);
+
+  const withNapcat = '"NapCatWinBootMain.exe","999","Console","1","1 K"\r\n';
+  const r2 = parseQuickNativeProbe({ tasklistOut: withNapcat, netstatOut: '', ports: [] });
+  assert.strictEqual(r2.napcat, true, ' NapCat 引导进程在跑也要扫');
+
+  // 端口被占（哪怕进程名不认识）也必须扫：可能是被别的程序占着，得看清楚是谁
+  const busyNet = '  TCP    127.0.0.1:3003         0.0.0.0:0              LISTENING       40640\r\n';
+  const r3 = parseQuickNativeProbe({ tasklistOut: clean, netstatOut: busyNet, ports: [3002, 3003] });
+  assert.strictEqual(r3.needed, true, '配置端口在听就必须扫');
+  assert.deepStrictEqual(r3.listening, [3003]);
+
+  // tasklist 查不到进程时输出本地化提示语，不是 CSV —— 不能把它当成"有 QQ"
+  const notice = '信息: 没有运行的任务匹配指定标准。\r\n';
+  assert.strictEqual(parseQuickNativeProbe({ tasklistOut: notice, netstatOut: '', ports: [] }).needed, false, '本地化提示语不能被当成进程');
+
+  // 端口列表为空时不该去解析 netstat（也不该因为 netstat 里有东西就判脏）
+  assert.strictEqual(parseQuickNativeProbe({ tasklistOut: clean, netstatOut: busyNet, ports: [] }).needed, false, '没端口可判时只看进程');
+}
+
+
 if (process.env.NAPCAT_PROC_LIVE === '1') {
   const { findNapcatProcesses } = await import('../src/napcat-process.js');
   const dir = process.env.NAPCAT_PROC_LIVE_DIR || path.resolve(process.cwd(), 'snowluma');

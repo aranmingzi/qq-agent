@@ -67,6 +67,7 @@ export class JobQueue {
    * @param {number} [spec.priority]   越大越先跑
    * @param {number} [spec.etaMs]
    * @param {number} [spec.maxAttempts]
+   * @param {number} [spec.stallMs]    本作业专属心跳窗口；不传用队列默认
    * @param {object} [spec.meta]       透传给 run 的原始参数
    * @param {function} spec.run        async (ctl, meta) => result
    * @param {function} [spec.onDone]   async (result, meta) => void
@@ -76,7 +77,7 @@ export class JobQueue {
   add(spec) {
     const {
       group = 'default', key = null, priority = 10, etaMs = 30000,
-      maxAttempts = 2, meta = {}, run, onDone = null, onFail = null,
+      maxAttempts = 2, stallMs = null, meta = {}, run, onDone = null, onFail = null,
     } = spec;
     if (typeof run !== 'function') throw new Error('JobQueue.add 需要 run 函数');
 
@@ -105,6 +106,7 @@ export class JobQueue {
       run, onDone, onFail, waiters: [],
       createdAt: Date.now(), startedAt: null, finishedAt: null,
       heartbeatAt: Date.now(), seq: ++this.seq, error: null,
+      stallMs: (Number.isFinite(stallMs) && stallMs > 0) ? stallMs : this.stallMs,
       controller: new AbortController(),
     };
     this.jobs.set(job.id, job);
@@ -146,6 +148,11 @@ export class JobQueue {
       position: this.positionOf(j), createdAt: j.createdAt,
       // 给「查队列」用的人类可读标签（歌名/歌词开头），由提交方写进 meta
       label: j.meta?.label ?? null,
+      // 作业种类（cover = 按原曲翻唱，sing = 按歌词唱）。控制台的「翻唱中」状态靠它，
+      // 取不到就是 null —— 老作业里没有这个字段，不能替它们编一个。
+      kind: j.meta?.kind ?? null,
+      // 最近一句进度文案（「分离人声与伴奏」/「换音色」），没有就是 null
+      msg: j.msg ?? null,
       startedAt: j.startedAt, finishedAt: j.finishedAt,
       error: j.error ? { code: j.error.code, message: j.error.message } : null,
     };
@@ -227,9 +234,13 @@ export class JobQueue {
         if (p.stage) {
           if (job.stage !== p.stage) {
             job.stage = p.stage;
+            job.msg = p.msg ? String(p.msg) : job.msg;
             this.#emit('job.stage', job, { stage: p.stage, msg: p.msg || '' });
           }
         }
+        // 最近一句「正在干什么」留在 job 上：控制台轮询 /api/jobs 时不用订阅 SSE
+        // 也能说出「分离人声与伴奏」这种话，而不是只给一个百分比。
+        if (p.msg) job.msg = String(p.msg);
         if (Number.isFinite(p.pct)) job.progress = Math.max(job.progress, Math.min(99, Math.round(p.pct)));
         if (Number.isFinite(p.etaMs)) job.etaMs = Math.max(500, Math.round(p.etaMs));
         this.#emit('job.progress', job, { stage: job.stage, progress: job.progress, etaMs: job.etaMs, msg: p.msg || '' });
@@ -256,6 +267,10 @@ export class JobQueue {
 
   // ── 终态 ───────────────────────────────────────────────────────────────
   async #finishOk(job, result) {
+    // 终态守卫：判死（#sweep）已经收过一次，随后子进程 close 触发的 Promise
+    // 还会再走一遍 .then/.catch。没有这道守卫，同一单会落两条 fail / 发两条群消息
+    // （2026-11-14 21:45:12 实测两条 fail 相隔 36ms）。
+    if (TERMINAL.has(job.status)) return;
     if (job.cancelRequested) {
       job.status = 'canceled';
       job.finishedAt = Date.now();
@@ -267,11 +282,17 @@ export class JobQueue {
     job.status = 'succeeded';
     job.progress = 100;
     job.finishedAt = Date.now();
+    // ★ 次品不进缓存：result.noCache === true 表示「这单跑完了，但成品是降级的」
+    //   （翻唱换音色那一步 skipped，出来还是原唱的声音）。
+    //   以前照样进缓存 + 落日志，下次同样的 key 直接命中，把次品当成成品又发一遍 ——
+    //   2026-11-16 01:37 实测踩到：上一单 voiceSwapped=false，重跑 0.8 秒「成功」，
+    //   发出去还是原唱。降级结果必须每次重算，不能复用。
+    const cacheable = result && typeof result === 'object' && result.noCache !== true;
     if (job.key) {
       this.byKey.delete(job.key);
-      this.cache.set(job.key, { result, at: Date.now() });
+      if (cacheable) this.cache.set(job.key, { result, at: Date.now() });
     }
-    this.#journal({ type: 'done', job, result: this.#cacheableResult(result) });
+    this.#journal({ type: 'done', job, result: cacheable ? this.#cacheableResult(result) : null });
     this.#emit('job.done', job, { result });
 
     const hooks = [job.onDone, ...job.waiters.map((w) => w.onDone)].filter(Boolean);
@@ -281,6 +302,7 @@ export class JobQueue {
   }
 
   async #finishErr(job, err) {
+    if (TERMINAL.has(job.status)) return; // 终态守卫，见 #finishOk
     const canceled = job.cancelRequested || err?.code === 'CANCELED';
     const code = err?.code || 'JOB_FAILED';
     const retryable = canceled ? false : (err?.retryable !== false);
@@ -329,8 +351,11 @@ export class JobQueue {
   #sweep() {
     const now = Date.now();
     for (const job of this.active.values()) {
-      if (now - job.heartbeatAt <= this.stallMs) continue;
-      this.log(`[queue] ${job.id} 心跳超时 ${Math.round((now - job.heartbeatAt) / 1000)}s，判死`);
+      if (job.status !== 'running') continue; // 已进终态的等 Promise 收敛即可
+      const window = job.stallMs || this.stallMs;
+      if (now - job.heartbeatAt <= window) continue;
+      this.log(`[queue] ${job.id} 心跳超时 ${Math.round((now - job.heartbeatAt) / 1000)}s`
+        + `（窗口 ${Math.round(window / 1000)}s），判死`);
       try { job.controller.abort(); } catch { /* ignore */ }
       job.heartbeatAt = now;
       this.#finishErr(job, Object.assign(new Error('任务超时（心跳停止）'), { code: 'STALLED', retryable: false }));

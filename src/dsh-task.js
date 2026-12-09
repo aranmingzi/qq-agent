@@ -3,11 +3,14 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { ROOT } from './config.js';
+import { writeJsonAtomic } from './atomic-write.js';
 
 const DSH_BASE = process.env.DSH_BASE_URL || 'http://127.0.0.1:3080';
 // 部署目录不固定（历史上是 /root/qq-agent-v2），跟着项目根走，换机器/换路径都不用改代码。
+// 版本化安装后 ROOT 是 versions/<v>/app，任务产物不能写到只读的版本目录里，
+// 所以两个路径都允许由启动器用环境变量接管；不设变量时行为不变。
 const WORK_ROOT = process.env.QQ_AGENT_WORK_ROOT || path.join(ROOT, 'dsh-work');
-const WORKSPACE_DIR = path.join(ROOT, 'workspace');
+const WORKSPACE_DIR = process.env.QQ_AGENT_WORKSPACE || path.join(ROOT, 'workspace');
 
 let rpcSeq = 1;
 
@@ -342,12 +345,10 @@ export function savePendingTasks() { savePending(pendingDshTasks); }
 
 function savePending(map) {
   try {
-    fs.mkdirSync(WORK_ROOT, { recursive: true });
     const obj = {};
     for (const [k, v] of map) obj[k] = v;
-    const tmp = PENDING_FILE + '.' + process.pid + '.tmp';
-    fs.writeFileSync(tmp, JSON.stringify(obj, null, 1), 'utf8');
-    fs.renameSync(tmp, PENDING_FILE);
+    // P0-3：改用唯一实现（原来无重试）。
+    writeJsonAtomic(PENDING_FILE, obj, { pretty: 1 });
   } catch { /* 落盘失败不影响主流程 */ }
 }
 

@@ -106,8 +106,14 @@ function MetaLine({ label, value }: { label: string; value: React.ReactNode }) {
   );
 }
 
-function ToolCard({ tool }: { tool: ToolCapability }) {
-  return (
+/** 动作性质的中文标签（后端 src/tool-policy.js 的 scope）。read 不显示徽章 —— 那是默认状态。 */
+const SCOPE_LABEL: Record<string, string> = {
+  write: '会改动',
+  control: '控制',
+  master: '主人专属',
+};
+
+function ToolCard({ tool }: { tool: ToolCapability }) {  return (
     <AccordionItem value={tool.name} className="border-b border-border last:border-b-0">
       <AccordionTrigger className="py-3 pr-2">
         <span className="min-w-0 flex-1">
@@ -118,6 +124,19 @@ function ToolCard({ tool }: { tool: ToolCapability }) {
             {tool.masterOnly ? (
               <Badge variant="warning" className="px-1.5 py-0 text-[10px]">
                 主人专属
+              </Badge>
+            ) : null}
+            {tool.policy && tool.policy.scope !== 'read' ? (
+              <Badge
+                variant={tool.policy.risk === 'high' ? 'warning' : 'neutral'}
+                className="px-1.5 py-0 text-[10px]"
+              >
+                {SCOPE_LABEL[tool.policy.scope] || tool.policy.scope}
+              </Badge>
+            ) : null}
+            {tool.policy && tool.policy.where !== 'any' ? (
+              <Badge variant="outline" className="px-1.5 py-0 text-[10px]">
+                {tool.policy.where === 'group' ? '仅群聊' : '仅私聊'}
               </Badge>
             ) : null}
             <span className="text-[10px] text-muted">{tool.params.length} 个参数</span>
@@ -132,9 +151,15 @@ function ToolCard({ tool }: { tool: ToolCapability }) {
           <p className="break-words text-[12px] leading-6 text-muted">
             {tool.description || '接口未提供说明。'}
           </p>
+          {tool.policy?.why ? (
+            <p className="break-words rounded-md border border-border bg-surface-muted px-2.5 py-1.5 text-[11.5px] leading-5 text-muted">
+              <span className="font-medium text-foreground">为什么要这样限：</span>
+              {tool.policy.why}
+            </p>
+          ) : null}
           {tool.params.length ? (
             <div className="overflow-hidden rounded-lg border border-border">
-              <div className="grid grid-cols-[minmax(0,1.1fr)_minmax(0,1fr)_64px] gap-2 border-b border-border bg-surface-muted px-3 py-1.5 text-[9.5px] font-medium uppercase tracking-[0.08em] text-muted">
+              <div className="hidden grid-cols-[minmax(0,1.1fr)_minmax(0,1fr)_64px] gap-2 border-b border-border bg-surface-muted px-3 py-1.5 text-[10.5px] font-medium text-muted sm:grid">
                 <span>参数</span>
                 <span>类型</span>
                 <span>必填</span>
@@ -143,15 +168,15 @@ function ToolCard({ tool }: { tool: ToolCapability }) {
                 {tool.params.map((param) => (
                   <div
                     key={param.name}
-                    className="grid grid-cols-[minmax(0,1.1fr)_minmax(0,1fr)_64px] items-start gap-2 px-3 py-2"
+                    className="grid grid-cols-[minmax(0,1fr)_auto] items-start gap-2 px-3 py-2.5 sm:grid-cols-[minmax(0,1.1fr)_minmax(0,1fr)_64px]"
                   >
-                    <code className="break-all font-mono text-[11px] text-foreground">
+                    <code className="break-all font-mono text-[11px] leading-5 text-foreground">
                       {param.name}
                     </code>
-                    <code className="break-all font-mono text-[10.5px] text-muted">
+                    <code className="col-span-2 break-all font-mono text-[10.5px] leading-5 text-muted sm:col-span-1">
                       {param.type || '未提供'}
                     </code>
-                    <span className="text-[10.5px] text-muted">
+                    <span className="col-start-2 row-start-1 text-[10.5px] leading-5 text-muted sm:col-start-auto sm:row-start-auto">
                       {param.required === true ? (
                         <span className="text-danger">必填</span>
                       ) : param.required === false ? (
@@ -161,9 +186,24 @@ function ToolCard({ tool }: { tool: ToolCapability }) {
                       )}
                     </span>
                     {param.description ? (
-                      <span className="col-span-3 text-[10.5px] leading-4 text-muted/90">
+                      <p className="col-span-2 text-[11px] leading-5 text-muted/90 sm:col-span-3">
                         {param.description}
-                      </span>
+                      </p>
+                    ) : null}
+                    {param.options?.length ? (
+                      <div
+                        className="col-span-2 flex flex-wrap gap-1 sm:col-span-3"
+                        aria-label={`${param.name} 可选值`}
+                      >
+                        {param.options.map((option) => (
+                          <code
+                            key={String(option)}
+                            className="max-w-full break-all rounded bg-surface-muted px-1.5 py-0.5 font-mono text-[10px] text-muted"
+                          >
+                            {String(option)}
+                          </code>
+                        ))}
+                      </div>
                     ) : null}
                   </div>
                 ))}
@@ -194,14 +234,20 @@ export function CapabilitiesPage() {
     const keyword = query.trim().toLowerCase();
     const map = new Map<string, ToolCapability[]>();
     for (const tool of data.tools) {
-      if (
-        keyword &&
-        !tool.name.toLowerCase().includes(keyword) &&
-        !tool.description.toLowerCase().includes(keyword) &&
-        !tool.group.toLowerCase().includes(keyword)
-      ) {
-        continue;
-      }
+      const searchable = [
+        tool.name,
+        tool.description,
+        tool.group,
+        ...tool.params.flatMap((param) => [
+          param.name,
+          param.type ?? '',
+          param.description ?? '',
+          ...(param.options ?? []).map(String),
+        ]),
+      ]
+        .join(' ')
+        .toLowerCase();
+      if (keyword && !searchable.includes(keyword)) continue;
       const list = map.get(tool.group) ?? [];
       list.push(tool);
       map.set(tool.group, list);
@@ -349,7 +395,7 @@ export function CapabilitiesPage() {
               {groups.map(([group, tools]) => (
                 <div key={group}>
                   <div className="flex items-center justify-between bg-surface-muted/40 px-5 py-2">
-                    <h3 className="text-[11px] font-semibold uppercase tracking-[0.08em] text-muted">
+                    <h3 className="text-[11.5px] font-semibold text-muted">
                       {group}
                     </h3>
                     <span className="text-[10.5px] text-muted">{tools.length} 个工具</span>

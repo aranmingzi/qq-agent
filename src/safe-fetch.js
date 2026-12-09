@@ -61,6 +61,17 @@ function parseEmbeddedIpv4(h) {
   return null;
 }
 
+/** Clash/Mihomo/Sing-box 等本机代理 TUN 模式的 Fake-IP 网段（RFC 2544: 198.18.0.0/15）。 */
+export function isFakeIp(ip) {
+  const h = String(ip || '').toLowerCase().replace(/^\[|\]$/g, '');
+  if (!h) return false;
+  const embedded = h.includes(':') ? parseEmbeddedIpv4(h) : null;
+  const target = embedded || h;
+  if (net.isIP(target) !== 4) return false;
+  const parts = target.split('.').map(Number);
+  return parts[0] === 198 && parts[1] >= 18 && parts[1] <= 19;
+}
+
 export function isPrivateIp(ip) {
   const h = String(ip || '').toLowerCase().replace(/^\[|\]$/g, '');
   if (!h) return true;
@@ -128,7 +139,11 @@ async function resolveSafeHost(hostname, { allowPrivate = false } = {}) {
   if (!addresses.length) throw new Error('域名没有解析结果');
   if (!allowPrivate) {
     for (const { address } of addresses) {
-      if (isPrivateIp(address)) throw new Error('域名解析到内网/本机地址，已阻止');
+      // 本机开了 Clash/Mihomo TUN Fake-IP 时，所有公网域名都会解析到 198.18.0.0/15；
+      // 仅对“域名解析结果”放行 Fake-IP（直接传 IP 字面量 198.18.x.x 仍由上面 net.isIP 分支拦截）。
+      if (isPrivateIp(address) && !isFakeIp(address)) {
+        throw new Error('域名解析到内网/本机地址，已阻止');
+      }
     }
   }
   return addresses[0].address;

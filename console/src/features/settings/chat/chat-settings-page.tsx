@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { AlertCircle, MessageSquare, Save, Undo2 } from 'lucide-react';
 import type { AppConfig } from '@/types';
 import { useSettingsConfig } from '@/hooks/use-settings-config';
+import { FloatingSaveBar } from '@/components/floating-save-bar';
 import { PageHeader } from '@/components/page-header';
 import { SectionCard } from '@/components/section-card';
 import { EmptyState } from '@/components/empty-state';
@@ -128,8 +129,9 @@ export function ChatSettingsPage() {
     <div className="scrollbar-thin h-full overflow-y-auto">
       <div className="mx-auto max-w-[960px] px-4 py-5 sm:px-6 lg:px-8 lg:py-7">
         <PageHeader
-          title="聊天设置"
-          description="回复节奏、发送保护、主动开话题与发给模型的历史预算。保存后下一次运行生效。"
+          eyebrow="偏好与连接"
+          title="聊天习惯与几率"
+          description="调整回复节奏、主动开话题倾向、表情包与上下文历史预算。保存后下一次回复生效。"
           actions={
             <div className="flex flex-wrap items-center gap-2">
               <SaveStatus dirty={dirty} state={settings.saveState} />
@@ -342,6 +344,16 @@ export function ChatSettingsPage() {
               />
             </div>
           </SectionCard>
+
+          <FloatingSaveBar
+            dirty={dirty}
+            saving={settings.saveState === 'saving'}
+            disabled={invalid}
+            errorText={invalid ? `有 ${Object.keys(errors).length} 项参数需要修正` : null}
+            saveLabel="保存聊天习惯"
+            onSave={() => void save()}
+            onDiscard={() => setDraft(JSON.parse(baseline) as ChatDraft)}
+          />
         </div>
       </div>
     </div>

@@ -37,7 +37,7 @@ next.persona = {
   botName: next.persona?.botName || '小鲸鱼',
   roleText: PERSONAS.xiaojingyu_tsundere_v1.text,
   customRules: String(next.persona?.customRules || ''),
-  masterQQ: '10000001'
+  masterQQ: ''
 };
 next.wakeDelayMs = 1800;
 next.directWakeDelayMs = 500;

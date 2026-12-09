@@ -210,8 +210,12 @@ function startServer() {
   child.logs = logs;
 }
 
-async function waitReady(timeoutMs = 25000) {
+// 60s：整套 npm test 串跑时，Windows 上起进程 + 读 OneBot 配置明显更慢，
+// 25s 曾在整套串跑时超时（单跑不到 3s）——就绪判据不该跟着机器负载漂。
+// 超时报错带上最后一次探活错误，下次挂掉能直接看出是"连不上"还是"起了但没响应"。
+async function waitReady(timeoutMs = 60000) {
   const started = Date.now();
+  let lastError = null;
   while (Date.now() - started < timeoutMs) {
     if (child && child.exitCode != null) {
       throw new Error('临时进程已退出：\n' + (child.logs || []).join('').slice(-1200));
@@ -219,12 +223,16 @@ async function waitReady(timeoutMs = 25000) {
     try {
       const res = await fetch(`http://127.0.0.1:${port}/api/auth/status`);
       if (res.ok) return await res.json();
-    } catch {
-      /* 还没起来 */
+      lastError = `HTTP ${res.status}`;
+    } catch (error) {
+      lastError = error?.cause?.code || error?.message || String(error);
     }
     await new Promise((r) => setTimeout(r, 300));
   }
-  throw new Error('等不到临时进程就绪：\n' + (child?.logs || []).join('').slice(-1200));
+  throw new Error(
+    `等不到临时进程就绪（${timeoutMs}ms，端口 ${port}，最后一次探活：${lastError}）：\n` +
+    (child?.logs || []).join('').slice(-1200)
+  );
 }
 
 function stopServer() {
@@ -310,6 +318,42 @@ try {
   await acheck('带 header 也能读状态（PC 端/脚本用）', async () => {
     const res = await fetch(`http://127.0.0.1:${port}/api/status`, { headers: { 'x-console-token': TOKEN } });
     assert.equal(res.status, 200, '实际 ' + res.status);
+  });
+
+  await acheck('预设接口直接回传可应用参数，前端无需另抄一份', async () => {
+    const res = await fetch(`http://127.0.0.1:${port}/api/presets`, {
+      headers: { 'x-console-token': TOKEN }
+    });
+    assert.equal(res.status, 200, '实际 ' + res.status);
+    const data = await res.json();
+    assert.ok(Array.isArray(data.presets) && data.presets.length >= 4, '预设列表不完整');
+    for (const preset of data.presets) {
+      for (const key of ['temperature', 'maxOutputTokens', 'complexMaxOutputTokens', 'maxRounds']) {
+        assert.ok(Number.isFinite(preset[key]), `${preset.id}.${key} 不是数值`);
+      }
+      assert.ok(['auto', 'off'].includes(preset.thinkingMode), `${preset.id}.thinkingMode 非法`);
+      assert.ok(!('modelHint' in preset), `${preset.id} 泄露了内部模型提示`);
+    }
+  });
+
+  await acheck('能力接口回传参数元数据，但不暴露工具实现', async () => {
+    const res = await fetch(`http://127.0.0.1:${port}/api/capabilities`, {
+      headers: { 'x-console-token': TOKEN }
+    });
+    assert.equal(res.status, 200, '实际 ' + res.status);
+    const data = await res.json();
+    assert.ok(Array.isArray(data.tools) && data.tools.length > 0, '工具列表为空');
+    assert.ok(
+      data.tools.some((tool) => tool.params?.some((param) => param.type && param.description)),
+      '所有参数都缺少类型或说明，契约没有真正生效'
+    );
+    for (const tool of data.tools) {
+      assert.ok(!('execute' in tool) && !('config' in tool), `${tool.name} 暴露了实现或配置`);
+      for (const param of tool.params || []) {
+        assert.equal(typeof param.name, 'string', `${tool.name} 存在无名参数`);
+      }
+    }
+    assert.ok(!JSON.stringify(data).includes('sk-fake-should-not-leak'), '能力响应泄露了密钥');
   });
 
   await acheck('配置接口不下发 server.token 明文', async () => {

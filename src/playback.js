@@ -15,7 +15,7 @@ import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { PLAYLIST_DIR, playlistConfig, recordPlay, formatDuration } from './playlist.js';
-import { runProc, resolveFfmpeg, cleanedSource, probeMedia } from './media-tools.js';
+import { runProc, runProcToFile, resolveFfmpeg, cleanedSource, probeMedia } from './media-tools.js';
 
 const AUDIO_DIR = path.join(PLAYLIST_DIR, 'audio');
 const VOICE_DIR = path.join(PLAYLIST_DIR, 'voice');
@@ -58,6 +58,15 @@ export function isAudioCached(track) {
 /** 转码（或命中缓存）后返回 mp3 绝对路径。 */
 export async function ensureMp3(track, { log = logFn } = {}) {
   if (!track?.audio?.path) throw new Error('这首歌没有可用的音频文件');
+  const out = path.join(AUDIO_DIR, `${track.id}.mp3`);
+  // ★ 先看转码产物，再去看原始 m4s —— 顺序不能反。
+  //   原实现先 stat 原始文件，B站缓存目录是用户的下载目录，清缓存是常事，
+  //   而 data/playlist/audio/<id>.mp3 是已经转好的成品，原始 m4s 没了它也照样能放。
+  //   2026-11-16 实测：26 首里 23 首的原始 m4s 已被清掉，但 mp3 全在，
+  //   于是 ensureMp3 一律抛「缓存文件读不到」，点歌台整片失效、还被上层误报成「找不到这首歌」。
+  //   isAudioCached 已比对过 sig.src.path + size，命中就证明这份 mp3 正是这首转出来的，
+  //   与原始文件当下在不在无关。
+  if (isAudioCached(track)) return out;
   try {
     const st = fs.statSync(track.audio.path);
     if (!st.size) throw new Error('音频文件是空的（缓存可能没下完）');
@@ -66,15 +75,12 @@ export async function ensureMp3(track, { log = logFn } = {}) {
   }
 
   const cfg = playlistConfig();
-  const out = path.join(AUDIO_DIR, `${track.id}.mp3`);
   const sigFile = `${out}.json`;
   const sig = {
     version: MP3_VERSION,
     bitrate: cfg.bitrate,
     src: { path: track.audio.path, size: track.audio.size, mtimeMs: track.audio.mtimeMs || 0 },
   };
-
-  if (isAudioCached(track)) return out;
 
   const ff = resolveFfmpeg();
   if (!ff) throw new Error('找不到 ffmpeg，无法转码 B站缓存');
@@ -100,7 +106,10 @@ export async function ensureMp3(track, { log = logFn } = {}) {
   ];
 
   const tmp = `${out}.${process.pid}.part.mp3`;
-  const r = await runProc(ff, [...baseArgs, tmp]);
+  // ★ 让 ffmpeg 吐到管道、Node 落盘（runProcToFile 的注释里有原因）：
+  //   这台机器上 ffmpeg 子进程写 data/playlist/audio 会 Permission denied，
+  //   而 Node 自己写没问题 —— 直接写文件的话点歌台整片转码失败。
+  const r = await runProcToFile(ff, [...baseArgs, '-f', 'mp3', 'pipe:1'], tmp);
   if (r.code !== 0 || !fs.existsSync(tmp)) {
     try { fs.unlinkSync(tmp); } catch { /* ignore */ }
     const tail = (r.stderr || '').trim().split('\n').slice(-4).join(' ');
@@ -161,14 +170,15 @@ export async function ensureSnippetWav(track, { seconds = null, startRatio = 0.3
   const total = track.duration || (await probeDuration(mp3)) || 0;
   const start = total > sec ? Math.max(0, Math.min(total - sec, total * startRatio)) : 0;
   const ff = resolveFfmpeg();
-  const r = await runProc(ff, [
+  // 同样走管道落盘：ffmpeg 子进程写 data/playlist/voice 也会 Permission denied（见 runProcToFile 注释）
+  const r = await runProcToFile(ff, [
     '-hide_banner', '-nostdin', '-y',
     '-ss', String(Math.round(start * 10) / 10), '-t', String(sec),
     '-i', mp3,
     '-ac', '1', '-ar', '16000', '-c:a', 'pcm_s16le',
-    out,
-  ]);
-  if (r.code !== 0 || !fs.existsSync(out)) {
+    '-f', 'wav', 'pipe:1',
+  ], out);
+  if (r.code !== 0 || !r.bytes || !fs.existsSync(out)) {
     throw new Error(`生成试听片段失败：${(r.stderr || '').split('\n').slice(-2).join(' ')}`);
   }
   return out;

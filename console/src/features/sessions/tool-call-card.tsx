@@ -77,7 +77,7 @@ export function ToolCallCard({ toolCall }: { toolCall: ToolCallRecord }) {
       {expanded ? (
         <div className="space-y-2 border-t border-border/70 bg-surface-muted/40 px-2.5 py-2">
           <div>
-            <p className="mb-1 px-1 text-[10px] font-medium uppercase tracking-[0.1em] text-muted">
+            <p className="mb-1 px-1 text-[11px] text-muted">
               参数
             </p>
             <pre className="scrollbar-thin max-h-48 overflow-auto whitespace-pre-wrap break-words rounded-md border border-border/70 bg-surface px-2.5 py-2 font-mono text-[11px] leading-5 text-foreground">
@@ -85,7 +85,7 @@ export function ToolCallCard({ toolCall }: { toolCall: ToolCallRecord }) {
             </pre>
           </div>
           <div>
-            <p className="mb-1 px-1 text-[10px] font-medium uppercase tracking-[0.1em] text-muted">
+            <p className="mb-1 px-1 text-[11px] text-muted">
               结果
             </p>
             <pre

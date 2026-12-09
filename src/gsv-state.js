@@ -17,9 +17,12 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import { ROOT } from './config.js';
+import { DATA_DIR } from './config.js';
 
-export const SNAPSHOT_FILE = path.join(ROOT, 'data', 'voice', 'gsv-active.json');
+// 走 DATA_DIR 而不是 ROOT/data：版本化安装后程序目录是 versions/<v>/app（只读且升级即换），
+// 快照是"服务实际加载了什么权重"的事实记录，必须跟着用户数据走。
+// 注意：这是模块加载时求值的常量。测试要注入别处时用 readSnapshot(file)/writeSnapshot(file, ...) 的入参。
+export const SNAPSHOT_FILE = path.join(DATA_DIR, 'voice', 'gsv-active.json');
 
 /**
  * 读快照。损坏/缺失一律返回 null —— 快照是优化项，不是事实源。

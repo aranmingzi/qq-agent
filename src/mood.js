@@ -1,7 +1,7 @@
-import fs from 'node:fs';
 import path from 'node:path';
 import { DATA_DIR } from './config.js';
 import { readJsonSafe } from './json-store.js';
+import { writeJsonAtomic } from './atomic-write.js';
 
 const DEFAULT_MOOD = {
   score: 50,
@@ -47,6 +47,33 @@ function moodTip(label) {
   }
 }
 
+/**
+ * 把 mood 底色（20..90）单调映射成 0..1 的唤醒度。
+ * 50（平静）→ 0.5，越低越"提不起劲"，越高越"上头"。
+ * 只用于行为调制（发言意愿/气泡预算），**不进提示词**，避免把数字感喂给模型。
+ * @param {number} score
+ * @returns {number}
+ */
+export function arousalOf(score) {
+  const n = Number(score);
+  if (!Number.isFinite(n)) return 0.5;
+  const s = Math.max(20, Math.min(90, n));
+  return Number(((s - 20) / (90 - 20)).toFixed(3));
+}
+
+/**
+ * 把 mood 底色翻成"人话"的行为提示，给行为层日志/调试面板用，**不进模型提示词**。
+ * @param {number} score
+ * @returns {string}
+ */
+export function formatBehaviorHint(score) {
+  const n = Math.max(20, Math.min(90, Number(score) || 50));
+  if (n <= 39) return '这轮话少点、别硬撩';
+  if (n <= 59) return '正常节奏';
+  if (n <= 79) return '愿意多说、爱接梗';
+  return '忍不住多说、爱起哄';
+}
+
 export class MoodStore {
   constructor(file = path.join(DATA_DIR, 'moods.json')) {
     this.file = file;
@@ -62,16 +89,8 @@ export class MoodStore {
   }
 
   #save() {
-    fs.mkdirSync(path.dirname(this.file), { recursive: true });
-    const tmp = `${this.file}.${process.pid}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(this.cache || {}, null, 2), 'utf8');
-    try {
-      fs.renameSync(tmp, this.file);
-    } catch (error) {
-      if (!['EPERM', 'EBUSY', 'EACCES'].includes(error?.code)) throw error;
-      try { fs.rmSync(this.file, { force: true }); } catch { /* retry below */ }
-      fs.renameSync(tmp, this.file);
-    }
+    // P0-3：改用唯一实现。
+    writeJsonAtomic(this.file, this.cache || {}, { pretty: 2 });
   }
 
   get(chatKey, now = Date.now()) {

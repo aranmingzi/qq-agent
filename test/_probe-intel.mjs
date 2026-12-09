@@ -1,0 +1,12 @@
+import { fetchIntel, buildDigest } from '../src/video-intel.js';
+const url = process.argv[2];
+const t0 = Date.now();
+const intel = await fetchIntel(url, { log: (m) => console.log('LOG', m) });
+console.log('\n=== 材料 ===', intel.materials.join('、'));
+console.log('=== 缺 ===', intel.missing.join('、'));
+console.log('时长', intel.duration, '| 转写 ok:', intel.transcript?.ok, '| 字数', intel.transcript?.text?.length, '| 密度', intel.transcript?.density?.toFixed(1));
+console.log('frames:', intel.frames ? '有' : '无', intel.frames?.autoReason || '');
+const d = buildDigest(intel, { maxChars: 6000 });
+console.log('\n=== digest', d.length, '字 ===');
+console.log(d);
+console.log('\n耗时', ((Date.now() - t0) / 1000).toFixed(1) + 's');

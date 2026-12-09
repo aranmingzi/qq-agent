@@ -143,6 +143,14 @@ export class OneBotClient {
       let event = null;
       try { event = JSON.parse(String(data)); } catch { return; }
       if (!event || typeof event !== 'object') return;
+      // 2026-11-03（m02726）：事件里带 self_id，先用它把「我是谁」钉住，再交给 onEvent。
+      //   以前只靠 open 时那次 get_login_info：连接刚建立，或那次调用失败/超时，
+      //   selfId 就是空串 —— 这期间收到「@她」的消息，app.js 的 at 段扫描会走
+      //   onebot.selfId && … 的短路分支，把「@自己」塞进 atOthers，于是提示词里
+      //   那条消息既不算叫她、名字又被当成别人，她只好回一句「你只甩一个 @ 过来
+      //   我怎么认得出是主人」。每个事件都带 self_id（见 snowluma/napcat.mjs 的事件
+      //   schema：self_id 是必填字段），这是最便宜的兜底。
+      this.#noteSelfId(event.self_id ?? event.selfId);
       try { this.onEvent(event); } catch (error) { console.error('[onebot] 事件处理出错:', error); }
     });
     socket.on('close', () => {
@@ -168,6 +176,27 @@ export class OneBotClient {
     this.socket = null;
     try { old?.close(); } catch { /* ignore */ }
     this.#setStatus(false);
+  }
+
+  /**
+   * 从事件的 self_id 兜底记住「我是谁」。
+   *
+   * get_login_info 只在 socket open 那一刻调一次，两个窗口会掉进去：
+   *   ① open 之前就到的消息（热重连时很常见）；
+   *   ② 那次调用超时/失败（只 console.error 就过去了，重连之前一直是空串）。
+   * selfId 为空时，app.js 的 at 段扫描把「@自己」算成「@别人」、segmentsToText
+   * 把「@我」渲染成对方昵称、自己发的 message_sent 也会被当成别人说话 ——
+   * 三条都指向同一个现象：她认不出正在跟她说话的人。
+   *
+   * 只做加法：拿到合法 QQ 号就写；同一个号重复出现不重写（保住 nickname）。
+   * 换号（self_id 变了）时清掉旧昵称，免得 /api/status 报一个别人的名字。
+   */
+  #noteSelfId(value) {
+    const id = String(value ?? '').trim();
+    if (!/^\d+$/.test(id) || id === '0') return;
+    const known = this.selfInfo?.user_id != null ? String(this.selfInfo.user_id) : '';
+    if (known === id) return;
+    this.selfInfo = { user_id: id, nickname: known ? '' : String(this.selfInfo?.nickname ?? '') };
   }
 
   /** OneBot HTTP API（发送与查询都走这里）。 */
@@ -391,6 +420,34 @@ export class OneBotClient {
     throw last ?? new Error('拍一拍：所有写法都试过了，没有可用的');
   }
 
+  /**
+   * 给某条消息贴一个表情回应（QQ 的「表情回应」，不是发一条表情包）。
+   *
+   * 动作名各协议端不统一：NapCat/snowLuma 用 set_msg_emoji_like，参数是
+   * { message_id, emoji_id, set }。这里只报一个表情，不做「取消」的入口 ——
+   * 真人贴错了也很少去撤回，多一个 set:false 只会被模型拿来反复折腾。
+   *
+   * ⚠️ 这是**扩展动作**，老协议端没有就抛 EPLATFORM_UNSUPPORTED 并被 call() 拉黑，
+   *    上层必须能降级（贴不上就当没贴，别让整轮失败）。
+   */
+  async reactMessage(messageId, emojiId) {
+    const id = String(messageId ?? '').trim();
+    if (!id) throw new Error('贴表情需要消息 id');
+    const emoji = String(emojiId ?? '').trim();
+    if (!/^\d+$/.test(emoji)) throw new Error('表情 id 必须是数字');
+    return this.call('set_msg_emoji_like', { message_id: id, emoji_id: emoji, set: true });
+  }
+
+  /**
+   * 撤回消息（delete_msg）。QQ 只允许撤回自己发的、且有时间窗（约 2 分钟），
+   * 超时由服务端拒绝 —— 这里不预判，让服务端说话，但把它的拒绝原样带上来。
+   */
+  async recallMessage(messageId) {
+    const id = String(messageId ?? '').trim();
+    if (!id) throw new Error('撤回需要消息 id');
+    return this.call('delete_msg', { message_id: id });
+  }
+
   async getMsg(messageId) {
     return this.call('get_msg', { message_id: Number(messageId) });
   }
@@ -448,6 +505,24 @@ const CARD_URL_KEYS = ['jumpUrl', 'qqdocurl', 'qqdocUrl', 'jump_url', 'url', 'pr
 const CARD_TITLE_KEYS = ['title', 'desc', 'nickname', 'name'];
 
 /**
+ * 把卡片里带转义反斜杠的 URL 洗成正常链接。
+ * 为什么要有：QQ 卡片的 json 常把 `/` 转义成 `\/`，NapCat 某些版本会原样透传
+ * （parse 后值里仍是字面 `\/`，甚至 `\\\/` 混合），直接 match/fetch 都是坏 URL。
+ * 洗法：把「反斜杠+斜杠」的组合统一压成正斜杠 —— `\/`、`\\/`、`\\\/` 全覆盖；
+ * 单独的反斜杠（不该出现在合法 URL 里）也一并清掉。
+ */
+function cleanCardUrl(u) {
+  let s = String(u || '');
+  if (!s) return '';
+  s = s.replace(/\\+\/+/g, '/');   // 反斜杠(1..n)+斜杠(1..n) 的组合 → 一个 /
+  s = s.replace(/\\+/g, '');       // 残余的孤立反斜杠直接删（合法 URL 里没有它）
+  s = s.replace(/^([a-z][a-z0-9+.-]*):\/+/, '$1://'); // scheme:/// → scheme://
+  s = s.replace(/([^:])\/{2,}/g, '$1/');              // 路径里的 // 压成一个（scheme:// 不动）
+  s = s.replace(/[，。、；：！？…]+$/u, '');            // 从 prompt 里捞出来的尾巴标点
+  return s;
+}
+
+/**
  * 从 QQ 分享卡片的 json 段里抠出真正的跳转链接。
  *
  * 为什么必须抠：群友发「公众号文章 / 网页 / 音乐」时，QQ 给的是 `type:'json'` 段，
@@ -461,26 +536,47 @@ export function cardLinkFromJson(data) {
   const empty = { url: '', title: '', desc: '' };
   const raw = data?.data ?? data?.content ?? data?.json ?? '';
   let obj = null;
+  // 先 parse 成对象；parse 出来还是字符串（协议端把 json 再包了一层引号/序列化）
+  // 就继续剥，最多三层 —— 卡片结构没那么深，三层足够且防无界循环。
   if (raw && typeof raw === 'object') obj = raw;
   else if (typeof raw === 'string') {
-    try { obj = JSON.parse(raw); } catch {
-      // 有些协议端会把 json 转义两次
-      try { obj = JSON.parse(JSON.parse('"' + raw.replace(/"/g, '\\"') + '"')); } catch { obj = null; }
-      if (!obj) {
-        const m = raw.match(/https?:\/\/[^\s"'\\]+/);
-        return m ? { url: m[0].replace(/[，。、；：！？]+$/u, ''), title: '', desc: '' } : empty;
-      }
+    let cur = raw;
+    for (let i = 0; i < 3 && typeof cur === 'string'; i++) {
+      let next = null;
+      try { next = JSON.parse(cur); } catch { break; }
+      cur = next;
+    }
+    obj = (cur && typeof cur === 'object') ? cur : null;
+    if (!obj) {
+      // parse 全挂的最后一道网：字符串里直接搜链接。
+      // ⚠️ 转义斜杠（https:\/\/b23.tv\/x）在这里也要认 —— 以前只认 \/\/，
+      // NapCat 转义过的卡片就掉进这个缝里，链接彻底丢了。
+      // 主体不排除反斜杠（cleanCardUrl 负责洗），只排除空白/引号/花括号/中文标点。
+      const m = raw.match(/https?:(?:(?:\\+\/)+|\/{2})[^\s"',}{，。、；！？…]+/);
+      if (m) return { url: cleanCardUrl(m[0]), title: '', desc: '' };
+      return empty;
     }
   }
   if (!obj || typeof obj !== 'object') return empty;
 
-  // 深度有限遍历：卡片结构最多两层（obj.meta.news.xxx），不做无限递归
+  // 深度有限遍历：卡片结构最多两层（obj.meta.news.xxx），不做无限递归。
+  // URL 严格按 CARD_URL_KEYS 优先级挑（jumpUrl > qqdocurl > url > preview > picUrl），
+  // 不按 JSON 键出现顺序 —— B站 QQ 小程序卡里 preview（qq.ugcimg.cn 封面图）排在
+  // qqdocurl（真正的 b23.tv 短链）前面，按出现顺序会被封面图抢占，丢掉真链接。
   const found = { url: '', title: '', desc: '' };
+  let bestUrlRank = Infinity;
   const walk = (node, depth) => {
     if (!node || typeof node !== 'object' || depth > 4) return;
     for (const [key, value] of Object.entries(node)) {
       if (typeof value === 'string') {
-        if (!found.url && CARD_URL_KEYS.includes(key) && /^https?:\/\//i.test(value)) found.url = value;
+        const rank = CARD_URL_KEYS.indexOf(key);
+        if (rank >= 0 && rank < bestUrlRank) {
+          const cleaned = cleanCardUrl(value);
+          if (/^https?:\/\//i.test(cleaned)) {
+            found.url = cleaned;
+            bestUrlRank = rank;
+          }
+        }
         if (!found.title && CARD_TITLE_KEYS.includes(key) && value.trim() && value.length < 120) found.title = value.trim();
         else if (!found.desc && key === 'desc' && value.trim()) found.desc = value.trim().slice(0, 80);
       } else if (value && typeof value === 'object') {
@@ -490,9 +586,13 @@ export function cardLinkFromJson(data) {
   };
   walk(obj, 0);
   if (!found.url) {
-    // 最后兜底：整份 json 里第一个 http(s) 字符串（有些卡片把地址藏在 prompt 里）
-    const m = JSON.stringify(obj).match(/https?:\\?\/\\?\/[^\s"',}]+/);
-    if (m) found.url = m[0].replace(/\\\//g, '/');
+    // 最后兜底：整份 json 里第一个 http(s) 字符串（有些卡片把地址藏在 prompt 里）。
+    // 转义斜杠形态（https:\/\/…）也要认；尾部中文标点由 cleanCardUrl 剥。
+    const m = JSON.stringify(obj).match(/https?:(?:(?:\\+\/)+|\/{2})[^\s"',}{，。、；！？…]+/);
+    if (m) {
+      const u = cleanCardUrl(m[0]);
+      if (/^https?:\/\//i.test(u)) found.url = u;
+    }
   }
   return found;
 }

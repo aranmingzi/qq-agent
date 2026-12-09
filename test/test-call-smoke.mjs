@@ -129,10 +129,16 @@ try {
     assert(res.status === 200, `状态码：${res.status}`);
     const html = await res.text();
     assert(html.includes('<div id="root"'), '返回的不是控制台页面');
-    const assets = fs.readdirSync(path.join(process.cwd(), 'ui-console', 'assets'));
+    const assetsDir = path.join(process.cwd(), 'ui-console', 'assets');
+    const assets = fs.readdirSync(assetsDir);
     const js = assets.find((f) => f.startsWith('index-') && f.endsWith('.js'));
     assert(js, 'ui-console/assets 里没有 index-*.js —— 没跑 build:electron');
-    const bundle = fs.readFileSync(path.join(process.cwd(), 'ui-console', 'assets', js), 'utf8');
+    // 路由改成按页懒加载后，页面本体不再躺在 index-*.js 里，而是各自的 chunk。
+    // 所以这里扫全部 .js：要证明的是"这份文案确实被打进产物"，而不是"它在哪个文件里"。
+    const bundle = assets
+      .filter((f) => f.endsWith('.js'))
+      .map((f) => fs.readFileSync(path.join(assetsDir, f), 'utf8'))
+      .join('\n');
     // 这一条查的是"页面本体在不在打包里"。组件被 tree-shake 掉（比如路由那行被删、
     // 只剩一个没人用的 import）时这句独有的文案就没了 —— 这正是语音通话那轮 404 的形态。
     // 路由注册本身由 tsc 的 noUnusedLocals 兜底：删了路由行，import 就变成未使用，构建直接失败。

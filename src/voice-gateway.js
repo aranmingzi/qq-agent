@@ -25,7 +25,11 @@
 import { WebSocketServer } from 'ws';
 import { createVad, DEFAULT_THRESHOLD } from './vad.js';
 import { wrapWav, pcmDurationMs } from './pcm.js';
-import { runVoiceTurn } from './voice-turn.js';
+import { runVoiceTurnStream, sanitizeSpoken } from './voice-turn.js';
+import { toneInstruction, TONE_HINT } from './voice-lines.js';
+import { looksUnfinished, isBackchannel } from './voice-eot.js';
+import { createSpeaker } from './voice-pipeline.js';
+import { createClipBank, DEFAULT_BACKCHANNELS, DEFAULT_FILLERS, FILLER_INSTRUCTION } from './voice-clips.js';
 
 /** 通话状态机的状态。前端拿它显示「听/想/说」。 */
 export const VOICE_STATES = Object.freeze(['idle', 'listening', 'transcribing', 'thinking', 'speaking']);
@@ -51,7 +55,12 @@ export const LEVEL_PUSH_MS = 50;
  * @param {(msg: string) => void} [args.log]
  * @param {string} [args.path='/voice/ws']
  * @param {(args:{buffer:Buffer,format:string}) => Promise<string>} [args.transcribe]  ASR 注入点
- * @param {(args:{text:string}) => Promise<Buffer>} [args.synthesize]                 TTS 注入点
+ * @param {(args:{text:string,tone?:string|null,instruction?:string|null}) => Promise<Buffer>} [args.synthesize]
+ *        正文 TTS 注入点（走角色本音；没注入就走千问）。
+ * @param {(args:{text:string,instruction?:string|null}) => Promise<Buffer>} [args.synthesizeClip]
+ *        垫话/接话词的 TTS 注入点。**故意和正文分开**：这两类短音要的是立刻出声，
+ *        用慢一点的引擎（本地角色本音 1~2s）就失去意义了。
+ *        不注入时回落到 synthesize（旧行为，测试不受影响）。
  * @param {(args:object) => Promise<object>} [args.turn]                              一轮对话注入点
  * @param {object} [args.config]  覆盖默认配置（测试用）
  * @returns {{close: () => Promise<void>, stats: () => object, wss: WebSocketServer}}
@@ -63,7 +72,10 @@ export function attachVoiceGateway({
   path = '/voice/ws',
   transcribe = null,
   synthesize = null,
+  synthesizeClip = null,
   turn = null,
+  // 流式模型调用注入点（测试用）。不注入就走 voice-turn 的默认降级链。
+  chatStream = null,
   config = {}
 } = {}) {
   if (!server) throw new Error('attachVoiceGateway 需要一个 http server');
@@ -84,6 +96,32 @@ export function attachVoiceGateway({
     vadPreRollMs: 200,
     vadKeepTailMs: 200,
     bargeIn: true,
+    // 多长的一句才算"抢话"（把上一轮作废）。一声咳嗽不该弄丢回答。
+    // 0.5s 对齐 LiveKit 的 interruption.min_duration 默认值。
+    bargeInMinMs: 500,
+    // 自适应打断（P1-2）：抢话的判定挪到识别之后 —— 认出是"嗯/好/对"这种
+    // 接话词就不作废上一轮（对应 LiveKit 的 adaptive interruption / Pipecat 的
+    // backchannel 抑制）。关掉就退回"够长即抢话"的老行为。
+    smartBargeIn: true,
+    // 语义断句（P1-1）：识别完先看这句话"说完没有"，尾巴挂着"因为/然后"
+    // 就先等一小会儿（对应 LiveKit 的 turn detector + endpointing）。
+    eotHold: true,
+    eotExtendMs: 900,     // 等多久看用户还说不说
+    eotMaxHolds: 2,       // 最多连等几次，防止一直不回答
+    // 首句流式（P0-1/P0-2）：模型边吐字、这边边按句合成，第一句成型就出声。
+    sentenceMaxChars: 42, // 一句话最多多长才敢先念（太长会让语气断得奇怪）
+    ttsMaxInFlight: 2,    // 最多提前合成几句
+    // 慢轮垫话（P0-3）：模型超过这么久还没出声，先说一句"嗯…"顶着。
+    // 0 = 关闭。
+    fillerAfterMs: 1200,
+    // 接话词（P2-1）：用户在说、它听着的时候偶尔"嗯"一声，表示在听。
+    backchannel: true,
+    backchannelAfterMs: 1400,
+    backchannelProbability: 0.8,
+    // 自适应噪声底（P2-2）：按房间底噪抬高阈值，嘈杂环境下少误触。
+    vadAdaptive: false,
+    // 语气标签（实验性）：模型写 [soft]，TTS 用温柔一点的读法。默认关。
+    toneTags: false,
     replyMaxChars: 120,
     historyTurns: 12,
     ttsFormat: 'mp3',
@@ -92,7 +130,8 @@ export function attachVoiceGateway({
     // 给前端显示的识别模型名。这里只用于展示与排障，
     // 真正用哪个模型由 src/qwen-audio.js 的 audio.asr.model 决定。
     asrModel: 'wav/http',
-    ...config
+    // 认不出的键不动默认值；但 config 里显式给的 undefined 也不该把默认值冲掉。
+    ...Object.fromEntries(Object.entries(config).filter(([, v]) => v !== undefined))
   };
 
   const wss = new WebSocketServer({ noServer: true });
@@ -105,7 +144,16 @@ export function attachVoiceGateway({
     turns: 0,
     errors: 0,
     segments: 0,
-    dropped: 0
+    dropped: 0,
+    // 用户抢话次数（它在出声/在生成时用户开口）。这个数字直接决定
+    // 「打断」这条体验是真好用还是白写：为 0 说明一次都没触发过。
+    bargeIns: 0,
+    // 每一轮的耗时累计（毫秒）。均值 = 各项 / turns。
+    // 不埋这个坑，任何"优化延迟"的改动都只能靠感觉验收。
+    //
+    // firstAudioMs 是"从用户说完到它开口"—— 这才是通话快不快的那个数，
+    // 总时长里的大头是后面边说边合成的时间，用户其实感知不到。
+    timing: { turns: 0, asrMs: 0, turnMs: 0, ttsMs: 0, totalMs: 0, firstAudioMs: 0 }
   };
 
   function onUpgrade(req, socket, head) {
@@ -208,7 +256,10 @@ export function attachVoiceGateway({
       silenceMs: cfg.vadSilenceMs,
       preRollMs: cfg.vadPreRollMs,
       keepTailMs: cfg.vadKeepTailMs,
-      sampleRate: cfg.sampleRate
+      sampleRate: cfg.sampleRate,
+      // 自适应噪声底（P2-2）：按房间底噪抬阈值，嘈杂环境下少误触。
+      // 默认关：老行为可预测，测试与线上都以显式配置为准。
+      adaptive: cfg.vadAdaptive === true
     });
 
     let state = 'idle';
@@ -217,6 +268,17 @@ export function attachVoiceGateway({
     let disposed = false;
     let busy = false;            // 正在处理上一段语音
     let currentAbort = null;     // 用来打断上一段
+    /**
+     * 轮次序号。
+     *
+     * 为什么需要：被作废的那一轮是**异步**收尾的（await 抛 AbortError 后才走到
+     * finally），而新的一轮可能已经把 state 推到 transcribing 了。没有这个序号，
+     * 旧轮次的 finally 会把新轮次的状态改写回 listening —— 面板上就是
+     * 「刚识别完突然跳回听」这种幽灵 bug。
+     */
+    let turnSeq = 0;
+    /** 这一句里是否已经记过一次抢话（避免同一句记两遍）。 */
+    let bargedThisSegment = false;
     let idleTimer = null;
     let callTimer = null;
     /**
@@ -230,6 +292,13 @@ export function attachVoiceGateway({
     let lastLevelAt = 0;
     /** @type {Array<{role:string,content:string}>} */
     const history = [];
+    /** 用户此刻是不是正在说话（backchannel / EOT 暂存都看它）。 */
+    let userSpeaking = false;
+    /** "没说完"被暂存的那一段（等用户接着说，或者等超时自己回答）。 */
+    let heldSegment = null;
+    let holdTimer = null;
+    let backchannelTimer = null;
+    let fillerTimer = null;
 
     function setState(next, extra = null) {
       state = next;
@@ -252,6 +321,11 @@ export function attachVoiceGateway({
       if (!disposed) setState('listening');
     }
 
+    /** 让它立刻闭嘴（不影响正在跑的生成）。 */
+    function stopOutput(reason) {
+      send(ws, { type: 'stop-playback', reason });
+    }
+
     /** 打断正在进行的这一轮（用户抢话，或者自己点了打断）。 */
     function interrupt(reason = 'user') {
       if (currentAbort) {
@@ -260,126 +334,377 @@ export function attachVoiceGateway({
       }
       busy = false;
       vad.reset();
-      send(ws, { type: 'stop-playback', reason });
+      stopOutput(reason);
       if (!disposed) setState('listening');
     }
 
-    async function handleSegment(pcm) {
-      if (busy) {
-        // 上一段还没处理完：新的一段直接丢掉并告知，避免两段回复交错。
-        stats.dropped += 1;
-        send(ws, { type: 'dropped', reason: 'busy' });
-        return;
+    /**
+     * 用户在说话过程中把上一轮作废（VAD 抓到人声，不是点按钮）。
+     *
+     * 和 interrupt() 唯一的区别：**不 reset VAD** —— VAD 正在录这句抢话，
+     * 重置等于把用户刚说的话抹掉，这一轮就白丢了。
+     */
+    function voidCurrentTurn() {
+      if (!currentAbort && !busy) return false;
+      if (currentAbort) {
+        try { currentAbort.abort(); } catch { /* ignore */ }
+        currentAbort = null;
       }
-      const ms = pcmDurationMs(pcm.length, cfg.sampleRate, 1);
-      if (ms < MIN_SEGMENT_MS) {
-        stats.dropped += 1;
-        send(ws, { type: 'dropped', reason: 'too-short', ms });
-        return;
-      }
-
-      busy = true;
-      stats.segments += 1;
-      const abort = new AbortController();
-      currentAbort = abort;
-      if (callTimer) clearTimeout(callTimer);
-      callTimer = setTimeout(() => {
-        send(ws, { type: 'closed', reason: 'max-call-duration' });
-        try { ws.close(1000, 'timeout'); } catch { /* ignore */ }
-      }, Math.max(1000, cfg.maxCallMs));
-      if (callTimer.unref) callTimer.unref();
-
-      try {
-        // ── 1. 识别 ──
-        setState('transcribing');
-        const wav = wrapWav(pcm, { sampleRate: cfg.sampleRate, channels: 1 });
-        let text = '';
-        try {
-          text = String(await (transcribe
-            ? transcribe({ buffer: wav, format: 'wav' })
-            : defaultTranscribe({ buffer: wav, format: 'wav' })) ?? '').trim();
-        } catch (error) {
-          fail(`没听清（识别失败）：${error?.message ?? error}`, 'asr-failed');
-          return;
-        }
-        if (!text) {
-          // 识别成功但没内容 —— 多半是噪音。不要当成故障弹错误，也不要沉默，
-          // 只提示一句"这段没听出内容"，然后继续听。
-          send(ws, { type: 'dropped', reason: 'no-speech' });
-          return;
-        }
-        send(ws, { type: 'asr', text });
-        if (abort.signal.aborted) return;
-
-        // ── 2. 想 ──
-        setState('thinking');
-        let reply = '';
-        try {
-          const result = await (turn
-            ? turn({ text, history, persona: null, maxChars: cfg.replyMaxChars, historyTurns: cfg.historyTurns, signal: abort.signal })
-            : runVoiceTurn({ text, history, maxChars: cfg.replyMaxChars, historyTurns: cfg.historyTurns, signal: abort.signal }));
-          reply = String(result?.reply ?? '');
-          if (result?.failed) {
-            stats.errors += 1;
-            send(ws, { type: 'error', message: `回答时出了点问题（${result.error ?? '未知'}）`, code: 'turn-failed' });
-          }
-        } catch (error) {
-          fail(`想不出怎么回：${error?.message ?? error}`, 'turn-failed');
-          return;
-        }
-        if (abort.signal.aborted) return;
-        if (!reply.trim()) {
-          send(ws, { type: 'dropped', reason: 'empty-reply' });
-          return;
-        }
-        send(ws, { type: 'reply', text: reply });
-
-        // ── 3. 说 ──
-        setState('speaking');
-        let audio = null;
-        try {
-          audio = await (synthesize
-            ? synthesize({ text: reply })
-            : defaultSynthesize({ text: reply }));
-        } catch (error) {
-          // 合成失败：话已经生成出来了，至少把文本给前端显示，别让这一轮白费。
-          stats.errors += 1;
-          send(ws, { type: 'error', message: `朗读失败：${error?.message ?? error}`, code: 'tts-failed' });
-          return;
-        }
-        if (abort.signal.aborted) return;
-        if (!audio || audio.length === 0) {
-          send(ws, { type: 'error', message: '朗读失败：合成结果是空的', code: 'tts-empty' });
-          return;
-        }
-        sendBinary(ws, audio);
-
-        // ── 4. 记账 ──
-        history.push({ role: 'user', content: text });
-        history.push({ role: 'assistant', content: reply });
-        const keep = Math.max(2, cfg.historyTurns * 2);
-        while (history.length > keep) history.shift();
-        turns += 1;
-        stats.turns += 1;
-        if (turns >= cfg.maxTurns) {
-          send(ws, { type: 'closed', reason: 'max-turns' });
-          try { ws.close(1000, 'done'); } catch { /* ignore */ }
-        }
-      } finally {
-        busy = false;
-        if (currentAbort === abort) currentAbort = null;
-        if (!disposed && state !== 'speaking') {
-          // 正常收尾后回到 listening；speaking 交给前端播完再回。
-          setState('listening');
-        }
-        armIdleTimer();
-      }
+      busy = false;
+      return true;
     }
+
+  // ── 垫话 / 接话词：都是短句，先合成好缓存，真要用时不至于现等 ──────
+  const clipBank = createClipBank({
+    synthesize: async ({ text: line, instruction }) => {
+      // 优先用专门的短音合成：它比正文快（正文走角色本音 1~2s，短音走千问 ~1s）。
+      // 没注入 synthesizeClip 时退回 synthesize —— 老行为和所有现有测试都不变。
+      let out;
+      if (synthesizeClip) out = await synthesizeClip({ text: line, instruction });
+      else if (synthesize) out = await synthesize({ text: line, instruction });
+      else out = await defaultSynthesize({ text: line, instruction });
+      return out && out.length ? out : null;
+    },
+    sendAudio: (audio) => sendBinary(ws, audio),
+    probability: Number.isFinite(Number(cfg.backchannelProbability)) ? Number(cfg.backchannelProbability) : 0.8,
+    log
+  });
+
+  /** 通话一开始就把短句合成好缓存起来：真到要"嗯"一声的时候再合成来不及。 */
+  function prewarmClips() {
+    if (disposed) return;
+    // 垫话只在模型慢的时候用；接话词只在用户说话时用。各有各的语气。
+    const jobs = [];
+    if (cfg.backchannel) {
+      for (const phrase of DEFAULT_BACKCHANNELS) jobs.push(clipBank.warm(phrase));
+    }
+    if (Number(cfg.fillerAfterMs) > 0) {
+      for (const phrase of DEFAULT_FILLERS) jobs.push(clipBank.warm(phrase, FILLER_INSTRUCTION));
+    }
+    for (const job of jobs) job.catch(() => { /* 预热失败不影响通话 */ });
+  }
+
+  function clearFiller() {
+    if (fillerTimer) { clearTimeout(fillerTimer); fillerTimer = null; }
+  }
+
+  function clearBackchannel() {
+    if (backchannelTimer) { clearTimeout(backchannelTimer); backchannelTimer = null; }
+  }
+
+  /**
+   * 接话词：用户说了 backchannelAfterMs 还没停，就轻轻"嗯"一声。
+   *
+   * 不占回合、不进历史 —— 它只是"我在听"的声音信号（Pipecat 的 backchannel
+   * processor 是同一个思路：短接话词不消耗一轮对话）。
+   */
+  function scheduleBackchannel() {
+    if (!cfg.backchannel || backchannelTimer || disposed) return;
+    backchannelTimer = setTimeout(() => {
+      backchannelTimer = null;
+      if (disposed || !userSpeaking || busy || state !== 'listening') return;
+      clipBank.sayAny(DEFAULT_BACKCHANNELS).catch(() => {});
+    }, Math.max(200, cfg.backchannelAfterMs));
+    if (backchannelTimer.unref) backchannelTimer.unref();
+  }
+
+  function clearHoldTimer() {
+    if (holdTimer) { clearTimeout(holdTimer); holdTimer = null; }
+  }
+
+  /** 暂存的那句"没说完"：等 eotExtendMs 还没人接着说，就按已有内容回答。 */
+  function startHoldTimer() {
+    clearHoldTimer();
+    holdTimer = setTimeout(function tick() {
+      holdTimer = null;
+      const held = heldSegment;
+      if (!held || disposed) return;
+      // 用户又开口了：别抢在他半句话中间开始回答
+      if (userSpeaking) {
+        holdTimer = setTimeout(tick, 300);
+        if (holdTimer.unref) holdTimer.unref();
+        return;
+      }
+      heldSegment = null;
+      handleSegment(held.pcm, { depth: held.depth }).catch((error) => {
+        log(`[语音] 处理语音段时出错：${error?.message ?? error}`);
+        fail(`处理语音时出错：${error?.message ?? error}`);
+      });
+    }, Math.max(200, cfg.eotExtendMs));
+    if (holdTimer.unref) holdTimer.unref();
+  }
+
+  /** 识别一段 PCM。失败返回 null（错误已经发给前端）；没听出内容返回 ''。 */
+  async function recognize(wav) {
+    try {
+      return String(await (transcribe
+        ? transcribe({ buffer: wav, format: 'wav' })
+        : defaultTranscribe({ buffer: wav, format: 'wav' })) ?? '').trim();
+    } catch (error) {
+      fail(`没听清（识别失败）：${error?.message ?? error}`, 'asr-failed');
+      return null;
+    }
+  }
+
+  /**
+   * 想 + 说。
+   *
+   * 和旧实现的区别：不再"等模型写完 → 整段合成 → 一次性发掉"，
+   * 而是模型吐一段就切片、切出一整句就合成、合成完就发。
+   * 第一句成型就能出声，用户听到的是"接得上话"，而不是一段沉默之后突然一大段。
+   */
+  async function runTurn({ text, abort, t0, asrMs, segmentMs }) {
+    setState('thinking');
+
+    let firstAudioAt = 0;
+    // 分句清洗：流式路径才需要（模型可能带 Markdown）。名字前缀只在第一句剥，
+    // 否则「回:你好」这种中间带冒号的话会被误伤。
+    let firstLine = true;
+    let intended = '';
+    const streamedClean = (s) => {
+      const out = sanitizeSpoken(s, Number.MAX_SAFE_INTEGER, { stripPrefix: firstLine });
+      if (out) firstLine = false;
+      return out;
+    };
+    const speaker = createSpeaker({
+      synthesize: async ({ text: line, tone }) => {
+        const instruction = tone ? toneInstruction(tone) : null;
+        // tone 必须一起传下去：角色本音（GSV）是靠「换参考音频」表达语气的，
+        // 只给它一句中文描述（instruction）它认不出来 —— 那是千问的接口形态。
+        // 两类引擎要的东西不一样，所以在这一层两个都给，各自取自己认识的。
+        const out = synthesize
+          ? await synthesize({ text: line, tone, instruction })
+          : await defaultSynthesize({ text: line, tone, instruction });
+        return out && out.length ? out : null;
+      },
+      sendAudio: (audio) => sendBinary(ws, audio),
+      signal: abort.signal,
+      maxChars: cfg.sentenceMaxChars,
+      maxInFlight: cfg.ttsMaxInFlight,
+      clean: turn
+        // 注入的一轮对话（测试/别的编排）：回复已经是成品，原样念
+        ? (s) => String(s ?? '').trim()
+        : streamedClean,
+      onFirstAudio: () => {
+        firstAudioAt = Date.now() - t0;
+        clearFiller();
+        if (!disposed && !abort.signal.aborted) setState('speaking');
+      },
+      log
+    });
+
+    // 慢轮垫话：模型迟迟不出字的时候，先说一声"嗯…"，别让对面以为断线了。
+    clearFiller();
+    if (Number(cfg.fillerAfterMs) > 0) {
+      fillerTimer = setTimeout(() => {
+        fillerTimer = null;
+        if (disposed || abort.signal.aborted) return;
+        clipBank.sayAny(DEFAULT_FILLERS, { gate: false }).catch(() => {});
+      }, Math.max(200, Number(cfg.fillerAfterMs)));
+      if (fillerTimer.unref) fillerTimer.unref();
+    }
+
+    let sawDelta = false;
+    let result = null;
+    try {
+      if (turn) {
+        result = await turn({
+          text, history, persona: null,
+          maxChars: cfg.replyMaxChars,
+          historyTurns: cfg.historyTurns,
+          signal: abort.signal
+        });
+        const replyText = String(result?.reply ?? '');
+        if (replyText) { intended += replyText; speaker.push(replyText); }
+      } else {
+        result = await runVoiceTurnStream({
+          text,
+          history,
+          maxChars: cfg.replyMaxChars,
+          historyTurns: cfg.historyTurns,
+          signal: abort.signal,
+          ...(chatStream ? { chatStream } : {}),
+          // 语气标签（实验性）：让模型在句首写 [soft]/[warm] 之类，交给 TTS 演出来。
+          extraStyle: cfg.toneTags ? TONE_HINT : '',
+          onDelta: (piece) => {
+            sawDelta = true;
+            intended += String(piece ?? '');
+            speaker.push(piece);
+          }
+        });
+        // 注入口没走流式（测试里常见）：至少把成品那句话念出来
+        if (!sawDelta && result?.reply && !abort.signal.aborted) {
+          intended += String(result.reply);
+          speaker.push(result.reply);
+        }
+      }
+    } catch (error) {
+      clearFiller();
+      speaker.stop();
+      fail(`想不出怎么回：${error?.message ?? error}`, 'turn-failed');
+      return;
+    }
+
+    if (result?.failed) {
+      stats.errors += 1;
+      send(ws, { type: 'error', message: `回答时出了点问题（${result.error ?? '未知'}）`, code: 'turn-failed' });
+    }
+
+    if (abort.signal.aborted) {
+      clearFiller();
+      speaker.stop();
+      return;
+    }
+
+    const done = await speaker.flush();
+    clearFiller();
+    if (done.failed) {
+      stats.errors += 1;
+      const why = String(done.failed?.message ?? done.failed ?? '');
+      const code = /空/.test(why) ? 'tts-empty' : 'tts-failed';
+      // 话已经生成出来了，至少把文本给前端显示，别让这一轮白费。
+      const shown = String(done.spoken || intended || '').trim();
+      if (shown) send(ws, { type: 'reply', text: shown, turnMs: Math.max(0, Date.now() - t0 - asrMs) });
+      send(ws, { type: 'error', message: `朗读失败：${why || '合成结果是空的'}`, code });
+      return;
+    }
+    if (!done.spokenCount) {
+      send(ws, { type: 'dropped', reason: 'empty-reply' });
+      return;
+    }
+
+    const reply = String(done.spoken ?? '');
+    const totalMs = Date.now() - t0;
+    const firstAudioMs = firstAudioAt || totalMs;
+    // turnMs = "想到开口"的等待；ttsMs = 剩下边合成边播的时间。
+    // 这样两个数都还有意义：一个对应模型，一个对应 TTS。
+    const turnMs = Math.max(0, firstAudioMs - asrMs);
+    const ttsMs = Math.max(0, totalMs - asrMs - turnMs);
+    send(ws, { type: 'reply', text: reply, turnMs });
+
+    stats.timing.turns += 1;
+    stats.timing.asrMs += asrMs;
+    stats.timing.turnMs += turnMs;
+    stats.timing.ttsMs += ttsMs;
+    stats.timing.totalMs += totalMs;
+    stats.timing.firstAudioMs += firstAudioMs;
+    // 这几个数就是「通话为什么慢」的全部答案：识别慢找 ASR/网络，
+    // 首字慢找模型，合成慢找 TTS。没有它们，"优化延迟"只能靠感觉。
+    send(ws, { type: 'timing', segmentMs, asrMs, turnMs, ttsMs, totalMs, firstAudioMs });
+    log(`[语音] 第 ${stats.timing.turns} 轮：识别 ${asrMs}ms / 首字 ${firstAudioMs}ms / 合计 ${totalMs}ms / ${done.spokenCount} 句`);
+
+    history.push({ role: 'user', content: text });
+    history.push({ role: 'assistant', content: reply });
+    const keep = Math.max(2, cfg.historyTurns * 2);
+    while (history.length > keep) history.shift();
+    turns += 1;
+    stats.turns += 1;
+    if (turns >= cfg.maxTurns) {
+      send(ws, { type: 'closed', reason: 'max-turns' });
+      try { ws.close(1000, 'done'); } catch { /* ignore */ }
+    }
+  }
+
+  async function handleSegment(pcm, opts = {}) {
+    const depth = Number(opts.depth) || 0;
+    const preempt = opts.preempt === true;
+
+    if (busy && !preempt) {
+      // 上一段还没处理完：新的一段直接丢掉并告知，避免两段回复交错。
+      stats.dropped += 1;
+      send(ws, { type: 'dropped', reason: 'busy' });
+      return;
+    }
+    const ms = pcmDurationMs(pcm.length, cfg.sampleRate, 1);
+    if (ms < MIN_SEGMENT_MS) {
+      stats.dropped += 1;
+      send(ws, { type: 'dropped', reason: 'too-short', ms });
+      return;
+    }
+
+    const wasBusy = busy;
+    const previousAbort = currentAbort;
+    busy = true;
+    stats.segments += 1;
+    const mySeq = ++turnSeq;
+    const t0 = Date.now();
+    const abort = new AbortController();
+    currentAbort = abort;
+    if (callTimer) clearTimeout(callTimer);
+    callTimer = setTimeout(() => {
+      send(ws, { type: 'closed', reason: 'max-call-duration' });
+      try { ws.close(1000, 'timeout'); } catch { /* ignore */ }
+    }, Math.max(1000, cfg.maxCallMs));
+    if (callTimer.unref) callTimer.unref();
+
+    try {
+      // ── 1. 识别 ──
+      setState('transcribing');
+      const wav = wrapWav(pcm, { sampleRate: cfg.sampleRate, channels: 1 });
+      const text = await recognize(wav);
+      if (text === null) return;
+      if (!text) {
+        // 识别成功但没内容 —— 多半是噪音。不要当成故障弹错误，也不要沉默。
+        send(ws, { type: 'dropped', reason: 'no-speech' });
+        return;
+      }
+      const asrMs = Date.now() - t0;
+      send(ws, { type: 'asr', text, asrMs });
+      if (abort.signal.aborted) return;
+
+      // ── 1.5 抢话：认出是接话词就不打断 ──
+      // 语音里"嗯/好/对"大量出现，旧实现把它们一律当成抢话，结果用户
+      // 一边点头一边把自己正在听的回答弄丢。现在先看字面，接话词放行。
+      if (preempt && wasBusy) {
+        if (cfg.smartBargeIn && isBackchannel(text)) {
+          stats.dropped += 1;
+          send(ws, { type: 'dropped', reason: 'backchannel', text });
+          return;
+        }
+        if (previousAbort) {
+          try { previousAbort.abort(); } catch { /* ignore */ }
+        }
+        if (!bargedThisSegment) {
+          bargedThisSegment = true;
+          stats.bargeIns += 1;
+        }
+        log(`[语音] 用户抢话（「${text}」），作废上一轮`);
+      }
+
+      // ── 1.6 语义断句：这句到底说完没有 ──
+      // "因为我"、"然后"这种尾巴意味着后面还有话，先别急着答；
+      // 用户接着说就把两段音频拼起来重新识别（最多续 eotMaxHolds 次）。
+      if (cfg.eotHold && depth < cfg.eotMaxHolds && looksUnfinished(text)) {
+        heldSegment = { pcm, depth: depth + 1 };
+        send(ws, { type: 'eot-hold', text, waitMs: cfg.eotExtendMs });
+        startHoldTimer();
+        return;
+      }
+
+      // ── 2+3. 想 + 说 ──
+      await runTurn({ text, abort, t0, asrMs, segmentMs: ms });
+    } finally {
+      busy = false;
+      clearFiller();
+      if (currentAbort === abort) currentAbort = null;
+      if (!disposed && mySeq === turnSeq && state !== 'speaking') {
+        // 正常收尾后回到 listening；speaking 交给前端播完再回。
+        // mySeq 是给「被抢话作废的那一轮」兜底的：它收尾时新的一轮可能已经在
+        // transcribing 了，这里不能把新轮次的状态改回 listening。
+        setState('listening');
+      }
+      armIdleTimer();
+    }
+  }
 
     function dispose() {
       disposed = true;
       if (idleTimer) clearTimeout(idleTimer);
       if (callTimer) clearTimeout(callTimer);
+      clearFiller();
+      clearBackchannel();
+      clearHoldTimer();
+      heldSegment = null;
       if (currentAbort) {
         try { currentAbort.abort(); } catch { /* ignore */ }
         currentAbort = null;
@@ -394,11 +719,52 @@ export function attachVoiceGateway({
         const frame = Buffer.isBuffer(data) ? data : Buffer.from(data);
         const r = vad.push(frame);
         if (r.event === 'speech-start') {
+          bargedThisSegment = false;
+          userSpeaking = true;
+          scheduleBackchannel();
+          // 它正在出声、用户却开口了 —— 这就是抢话，必须**立刻**停。
+          //
+          // 之前只在收到 {type:'barge-in'} 时才停，而前端从来不发这条消息
+          // （console/src/lib/voice-client.ts 里只有手动「打断」按钮），
+          // 于是页面上承诺的"它说话时你开口就会被打断"根本没生效：
+          // 用户一边说，它一边继续把整句放完。
+          //
+          // 业界做法也是这一条（Pipecat 的 InterruptionFrame：约一个音频写入
+          // 周期内静音；LiveKit：interruption 用 VAD 的 speech-start 触发）。
+          if (cfg.bargeIn && state === 'speaking') {
+            if (!bargedThisSegment) {
+              bargedThisSegment = true;
+              stats.bargeIns += 1;
+            }
+            stopOutput('barge-in');
+          }
           setState('listening');
           send(ws, { type: 'speech-start', level: vad.level });
         } else if (r.event === 'speech-end' && r.segment) {
-          send(ws, { type: 'speech-end', ms: pcmDurationMs(r.segment.length, cfg.sampleRate, 1) });
-          handleSegment(r.segment).catch((error) => {
+          userSpeaking = false;
+          clearBackchannel();
+          const segMs = pcmDurationMs(r.segment.length, cfg.sampleRate, 1);
+          // 判"够不够一句"要看真语音，不能看 buffer 长度：
+          // 出段里带着 pre-roll 和 keep-tail 的静音，一声 300ms 的咳嗽
+          // 拼出来能有 900ms，按 buffer 算会把它当成一句完整的话。
+          const speechMs = Number.isFinite(r.voicedMs) ? r.voicedMs : segMs;
+          send(ws, { type: 'speech-end', ms: segMs, speechMs });
+
+          // EOT 暂存：上一句被判"没说完"搁着，这句就是它的下半句 —— 拼起来重新识别。
+          let segment = r.segment;
+          let depth = 0;
+          if (heldSegment) {
+            clearHoldTimer();
+            segment = Buffer.concat([heldSegment.pcm, segment]);
+            depth = heldSegment.depth;
+            heldSegment = null;
+          }
+
+          // 只有"够长的一句"才是抢话**候选**（0.5s 对齐 LiveKit 的
+          // interruption.min_duration）。是不是真抢话要等识别完再看：
+          // 认出"嗯/好/对"这种接话词就不作废上一轮 —— 见 handleSegment 1.5。
+          const preempt = cfg.bargeIn && busy && speechMs >= cfg.bargeInMinMs;
+          handleSegment(segment, { depth, preempt }).catch((error) => {
             log(`[语音] 处理语音段时出错：${error?.message ?? error}`);
             fail(`处理语音时出错：${error?.message ?? error}`);
           });
@@ -429,6 +795,7 @@ export function attachVoiceGateway({
         case 'start': {
           startedAt = Date.now();
           setState('listening');
+          prewarmClips();
           armIdleTimer();
           break;
         }
@@ -493,7 +860,7 @@ export function attachVoiceGateway({
     });
   }
 
-  return { close, stats: () => ({ ...stats, sessions: sessions.size }), wss };
+  return { close, stats: () => ({ ...stats, timing: { ...stats.timing }, sessions: sessions.size }), wss };
 }
 
 /** 默认识别：走现有的 transcribeSpeech（WAV 已经在 FORMAT_MIME 里）。 */
@@ -503,8 +870,10 @@ async function defaultTranscribe({ buffer, format }) {
 }
 
 /** 默认合成：走现有的 synthesizeSpeech。 */
-async function defaultSynthesize({ text }) {
+async function defaultSynthesize({ text, instruction = null }) {
+  // 默认出口仍是千问；要角色本音请由 app.js 注入 synthesize（见 voice-call-tts.js）。
+  // 这里接住 instruction 就够了 —— tone 是给 GSV 的，千问不吃这个字段。
   const { synthesizeSpeech } = await import('./qwen-audio.js');
-  const result = await synthesizeSpeech({ text });
+  const result = await synthesizeSpeech({ text, instruction: instruction ?? undefined });
   return result?.buffer ?? Buffer.alloc(0);
 }

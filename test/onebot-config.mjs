@@ -3,7 +3,7 @@ import assert from 'node:assert';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { ensureOnebotConfigs, HTTP_SERVER_NAME, WS_SERVER_NAME } from '../src/napcat-onebot-config.js';
+import { ensureOnebotConfigs, pruneBackups, HTTP_SERVER_NAME, WS_SERVER_NAME } from '../src/napcat-onebot-config.js';
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'qqagent-onebotcfg-'));
 const configDir = path.join(root, 'config');
@@ -59,6 +59,33 @@ fs.writeFileSync(path.join(configDir, 'onebot11_888.json'), '{ 这不是合法 J
 r = ensureOnebotConfigs(root, { httpPort: 3200, wsPort: 3201, log, stamp: 'T6' });
 assert.ok(r.changes.some((c) => c.file === 'onebot11_888.json' && c.action === 'skip-unparsable'), '坏文件应跳过');
 assert.strictEqual(fs.readFileSync(path.join(configDir, 'onebot11_888.json'), 'utf8'), '{ 这不是合法 JSON', '坏文件内容不得被改');
+
+// ⑦ 备份瘦身：每次启动都会跑这套幂等检查，历史 .bak- 不清就会无限增长
+//    （本机实测 snowluma/config 累积到 3126 份 / 14MB，目录遍历跟着变慢）。
+//    纪律：只留最近 N 份，绝不碰正身，绝不碰不是我们命名规则的文件。
+{
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'qqagent-onebotprune-'));
+  const cfgDir = path.join(dir, 'config');
+  fs.mkdirSync(cfgDir, { recursive: true });
+  const body = JSON.stringify({ network: { httpServers: [{ name: HTTP_SERVER_NAME, enable: true, port: 9 }], websocketServers: [{ name: WS_SERVER_NAME, enable: true, port: 9 }] } });
+  fs.writeFileSync(path.join(cfgDir, 'onebot11_1.json'), body, 'utf8');
+  for (const s of ['2026-10-01T01-00-00', '2026-11-01T01-00-00', '2026-11-09T08-35-49', '2026-11-10T11-09-34', '2026-11-10T12-00-00']) {
+    fs.writeFileSync(path.join(cfgDir, 'onebot11_1.json.bak-' + s), body, 'utf8');
+  }
+  fs.writeFileSync(path.join(cfgDir, 'notes.txt'), 'x', 'utf8');
+  fs.writeFileSync(path.join(cfgDir, 'weird-bak-file'), 'x', 'utf8');
+
+  const removed = pruneBackups(cfgDir, { keep: 2 });
+  assert.strictEqual(removed, 3, '应删掉多余的 3 份备份');
+  const left = fs.readdirSync(cfgDir).filter((n) => n.includes('.bak-')).sort();
+  assert.deepStrictEqual(left, ['onebot11_1.json.bak-2026-11-10T11-09-34', 'onebot11_1.json.bak-2026-11-10T12-00-00'], '只留最近 2 份');
+  assert.ok(fs.existsSync(path.join(cfgDir, 'onebot11_1.json')), '正身绝不能被删');
+  assert.ok(fs.existsSync(path.join(cfgDir, 'notes.txt')), '无关文件绝不能被删');
+  assert.ok(fs.existsSync(path.join(cfgDir, 'weird-bak-file')), '不是 .bak-<时间戳> 命名的文件不能删');
+  assert.strictEqual(pruneBackups(cfgDir, { keep: 2 }), 0, '已经够少时不再删（幂等）');
+  assert.strictEqual(pruneBackups(path.join(os.tmpdir(), 'qqagent-nope-' + Date.now()), { keep: 2 }), 0, '目录不存在不能炸');
+  fs.rmSync(dir, { recursive: true, force: true });
+}
 
 fs.rmSync(root, { recursive: true, force: true });
 console.log('✓ NapCat OneBot 配置自动补/修：全部断言通过');

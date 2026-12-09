@@ -1,46 +1,59 @@
-import { useState, type ReactNode } from 'react';
+import { Suspense, lazy, useCallback, useDeferredValue, useEffect, useState } from 'react';
+import type { ReactNode } from 'react';
 import type { AppStatus } from '@/types';
 import { AppSidebar } from '@/components/app-sidebar';
-import { ConsoleHeader } from '@/components/console-header';
 import { AppSidebarMobile } from '@/components/app-sidebar-mobile';
-import { useAppStatus } from '@/hooks/use-app-status';
-import { useHashRoute } from '@/lib/router';
-import { SessionsPage } from '@/features/sessions/sessions-page';
-import { ArchivePage } from '@/features/archive/archive-page';
-import { SnowLumaPage } from '@/features/snowluma/snowluma-page';
-import { CapabilitiesPage } from '@/features/settings/capabilities/capabilities-page';
-import { ModelApiPage } from '@/features/settings/model-api/model-api-page';
-import { PersonaPage } from '@/features/settings/persona/persona-page';
-import { AllowlistPage } from '@/features/settings/allowlist/allowlist-page';
-import { ChatSettingsPage } from '@/features/settings/chat/chat-settings-page';
-import { VoiceSettingsPage } from '@/features/settings/voice/voice-settings-page';
-import { DesktopSettingsPage } from '@/features/settings/desktop/desktop-settings-page';
-import { OneBotSettingsPage } from '@/features/settings/onebot/onebot-settings-page';
-import { MemesPage } from '@/features/memes/memes-page';
-import { HealthPage } from '@/features/health/health-page';
-import { ExpressionsPage } from '@/features/expressions/expressions-page';
-import { VoiceCallPage } from '@/features/voice/voice-call-page';
-import { QqCallPage } from '@/features/call/qq-call-page';
-import { SettingsPlaceholderPage } from '@/features/settings/settings-placeholder-page';
+import { CommandPalette } from '@/components/command-palette';
+import { ConsoleHeader } from '@/components/console-header';
+import { HubTabs } from '@/components/hub-tabs';
+import { PageFallback } from '@/components/page-fallback';
 import { RouteErrorBoundary } from '@/components/route-error-boundary';
+import { useAppStatus } from '@/hooks/use-app-status';
+import { useMediaQuery } from '@/hooks/use-media-query';
+import { subscribeDesktopTrayActions } from '@/lib/desktop';
+import { chatTabs, personaTabs, titleForPath, voiceTabs } from '@/lib/navigation';
+import { useHashRoute } from '@/lib/router';
+import { cn } from '@/lib/utils';
+import { useNavigationGuard } from '@/providers/navigation-guard-provider';
+import { useGlobalPrivacy } from '@/providers/privacy-provider';
 
-const routeTitles: Record<string, string> = {
-  '/archive': '存档',
-  '/health': '运行体检',
-  '/qq-call': 'QQ 通话',
-  '/voice': '语音通话',
-  '/snowluma': 'SnowLuma',
-  '/settings/model': '模型 API',
-  '/settings/capabilities': '能力总览',
-  '/settings/persona': '人设',
-  '/settings/allowlist': '聊天白名单',
-  '/settings/chat': '聊天设置',
-  '/settings/voice': '语音音色',
-  '/settings/desktop': '桌面端',
-  '/settings/onebot': 'OneBot',
-  '/settings/memes': '群梗库',
-  '/settings/expressions': '表达库',
-};
+const HomePage = lazy(() =>
+  import('@/features/home/home-page').then((m) => ({ default: m.HomePage })),
+);
+const VoiceCallPage = lazy(() =>
+  import('@/features/voice/voice-call-page').then((m) => ({ default: m.VoiceCallPage })),
+);
+const QqCallPage = lazy(() =>
+  import('@/features/call/qq-call-page').then((m) => ({ default: m.QqCallPage })),
+);
+const VoiceSettingsPage = lazy(() =>
+  import('@/features/settings/voice/voice-settings-page').then((m) => ({
+    default: m.VoiceSettingsPage,
+  })),
+);
+const PersonaPage = lazy(() =>
+  import('@/features/settings/persona/persona-page').then((m) => ({ default: m.PersonaPage })),
+);
+const MemesPage = lazy(() =>
+  import('@/features/memes/memes-page').then((m) => ({ default: m.MemesPage })),
+);
+const ExpressionsPage = lazy(() =>
+  import('@/features/expressions/expressions-page').then((m) => ({
+    default: m.ExpressionsPage,
+  })),
+);
+const CorpusPage = lazy(() =>
+  import('@/features/corpus/corpus-page').then((m) => ({ default: m.CorpusPage })),
+);
+const ArchivePage = lazy(() =>
+  import('@/features/archive/archive-page').then((m) => ({ default: m.ArchivePage })),
+);
+const SessionsPage = lazy(() =>
+  import('@/features/sessions/sessions-page').then((m) => ({ default: m.SessionsPage })),
+);
+const SettingsHubPage = lazy(() =>
+  import('@/features/settings/settings-hub-page').then((m) => ({ default: m.SettingsHubPage })),
+);
 
 function RouteView({
   path,
@@ -51,63 +64,153 @@ function RouteView({
   status: AppStatus | null;
   onRefreshStatus: () => void;
 }) {
-  // 每个路由单独包一层错误边界：某页渲染崩溃只倒这一块，
-  // 侧边栏还在，用户能点走 —— 而不是整个控制台白屏。
-  const label = Object.entries(routeTitles).find(([prefix]) => path.startsWith(prefix))?.[1];
-  const guarded = (node: ReactNode) => (
-    <RouteErrorBoundary label={label ?? '此页面'}>{node}</RouteErrorBoundary>
+  const { title } = titleForPath(path);
+
+  let node: ReactNode;
+  if (path === '/' || path === '/home') {
+    node = <HomePage status={status} onRefreshStatus={onRefreshStatus} />;
+  } else if (path.startsWith('/voice')) {
+    const inner = path.startsWith('/voice/qq-call') ? (
+      <QqCallPage />
+    ) : path.startsWith('/voice/studio') ? (
+      <VoiceSettingsPage />
+    ) : (
+      <VoiceCallPage />
+    );
+    node = (
+      <div className="flex h-full min-h-0 flex-col">
+        <HubTabs tabs={voiceTabs} path={path} />
+        <div className="min-h-0 flex-1 overflow-hidden">
+          <RouteErrorBoundary label={title}>
+            <Suspense fallback={<PageFallback label={title} />}>{inner}</Suspense>
+          </RouteErrorBoundary>
+        </div>
+      </div>
+    );
+  } else if (path.startsWith('/persona')) {
+    const inner = path.startsWith('/persona/memes') ? (
+      <MemesPage />
+    ) : path.startsWith('/persona/expressions') ? (
+      <ExpressionsPage />
+    ) : path.startsWith('/persona/corpus') ? (
+      <CorpusPage />
+    ) : (
+      <PersonaPage />
+    );
+    node = (
+      <div className="flex h-full min-h-0 flex-col">
+        <HubTabs tabs={personaTabs} path={path} />
+        <div className="min-h-0 flex-1 overflow-hidden">
+          <RouteErrorBoundary label={title}>
+            <Suspense fallback={<PageFallback label={title} />}>{inner}</Suspense>
+          </RouteErrorBoundary>
+        </div>
+      </div>
+    );
+  } else if (path.startsWith('/chats')) {
+    const inner = path.startsWith('/chats/runs') ? <SessionsPage /> : <ArchivePage />;
+    node = (
+      <div className="flex h-full min-h-0 flex-col">
+        <HubTabs tabs={chatTabs} path={path} />
+        <div className="min-h-0 flex-1 overflow-hidden">
+          <RouteErrorBoundary label={title}>
+            <Suspense fallback={<PageFallback label={title} />}>{inner}</Suspense>
+          </RouteErrorBoundary>
+        </div>
+      </div>
+    );
+  } else if (path.startsWith('/settings')) {
+    node = <SettingsHubPage path={path} status={status} onRefreshStatus={onRefreshStatus} />;
+  } else {
+    node = <HomePage status={status} onRefreshStatus={onRefreshStatus} />;
+  }
+
+  return (
+    <RouteErrorBoundary label={title}>
+      <Suspense fallback={<PageFallback label={title} />}>{node}</Suspense>
+    </RouteErrorBoundary>
   );
-  if (path.startsWith('/archive')) return guarded(<ArchivePage />);
-  if (path.startsWith('/health')) return guarded(<HealthPage />);
-  // 顺序有讲究：/qq-call 必须排在 /voice 之前吗？不用 —— 两者前缀不重叠，
-  // 但都必须排在 /settings 之前。/qq-call 是「真的 QQ 客户端里接电话」，
-  // /voice 是「在控制台里跟它打电话」，是完全不同的两件事，别合并。
-  if (path.startsWith('/qq-call')) return guarded(<QqCallPage />);
-  // 通话页必须排在 /settings 之前，且路径不能叫 /settings/voice ——
-  // 那个是「语音音色」设置页，两者是不同东西。
-  if (path.startsWith('/voice')) return guarded(<VoiceCallPage />);
-  if (path.startsWith('/snowluma'))
-    return guarded(<SnowLumaPage status={status} onRefreshStatus={onRefreshStatus} />);
-  if (path.startsWith('/settings/model')) return guarded(<ModelApiPage />);
-  if (path.startsWith('/settings/capabilities')) return guarded(<CapabilitiesPage />);
-  if (path.startsWith('/settings/persona')) return guarded(<PersonaPage />);
-  if (path.startsWith('/settings/allowlist')) return guarded(<AllowlistPage />);
-  if (path.startsWith('/settings/chat')) return guarded(<ChatSettingsPage />);
-  if (path.startsWith('/settings/voice')) return guarded(<VoiceSettingsPage />);
-  if (path.startsWith('/settings/desktop')) return guarded(<DesktopSettingsPage />);
-  if (path.startsWith('/settings/onebot')) return guarded(<OneBotSettingsPage />);
-  if (path.startsWith('/settings/memes')) return guarded(<MemesPage />);
-  if (path.startsWith('/settings/expressions')) return guarded(<ExpressionsPage />);
-  if (path.startsWith('/settings')) return guarded(<SettingsPlaceholderPage path={path} />);
-  return guarded(<SessionsPage />);
 }
 
 export default function App() {
   const { path } = useHashRoute();
+  const deferredPath = useDeferredValue(path);
   const { status, loading, error, refresh } = useAppStatus();
+  const { requestNavigation } = useNavigationGuard();
+  const { toggle: togglePrivacy } = useGlobalPrivacy();
+
   const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [pauseOpen, setPauseOpen] = useState(false);
+  const [restartOpen, setRestartOpen] = useState(false);
+
+  // 桌面端半屏（768px–1099px）自动收起侧栏成 68px 图标轨，宽屏（>=1100px）展开为 228px。
+  const isWideDesktop = useMediaQuery('(min-width: 1100px)');
+  const [manualCollapse, setManualCollapse] = useState<boolean | null>(null);
+  const sidebarCollapsed = manualCollapse ?? !isWideDesktop;
+
+  const toggleSidebarCollapse = useCallback(() => {
+    setManualCollapse((prev) => {
+      const current = prev ?? !isWideDesktop;
+      return !current;
+    });
+  }, [isWideDesktop]);
+
+  // 监听 Electron 系统托盘快捷动作
+  useEffect(() => {
+    return subscribeDesktopTrayActions((action) => {
+      if (action === 'open-voice') requestNavigation('/voice');
+      else if (action === 'toggle-privacy') togglePrivacy();
+      else if (action === 'open-home') requestNavigation('/');
+      else if (action === 'open-settings') requestNavigation('/settings/qq');
+    });
+  }, [requestNavigation, togglePrivacy]);
+
+  const openSidebar = useCallback(() => setSidebarOpen(true), []);
+  const openPalette = useCallback(() => setPaletteOpen(true), []);
+  const refreshStatus = useCallback(() => void refresh(), [refresh]);
+
+  const handlePaletteTogglePause = useCallback(() => {
+    setPauseOpen(true);
+  }, []);
 
   return (
     <div className="flex h-dvh overflow-hidden bg-background">
-      <aside className="fixed inset-y-0 left-0 z-40 hidden w-[248px] border-r border-border lg:block">
-        <AppSidebar path={path} status={status} />
+      <aside
+        className={cn(
+          'fixed inset-y-0 left-0 z-40 hidden border-r border-border/80 transition-[width] duration-200 md:block',
+          sidebarCollapsed ? 'w-[68px]' : 'w-[228px]',
+        )}
+      >
+        <AppSidebar
+          path={path}
+          status={status}
+          collapsed={sidebarCollapsed}
+          onToggleCollapse={toggleSidebarCollapse}
+        />
       </aside>
 
-      <div className="flex min-w-0 flex-1 flex-col lg:pl-[248px]">
+      <div
+        className={cn(
+          'flex min-w-0 flex-1 flex-col transition-[padding] duration-200',
+          sidebarCollapsed ? 'md:pl-[68px]' : 'md:pl-[228px]',
+        )}
+      >
         <ConsoleHeader
           path={path}
           status={status}
           statusLoading={loading}
           statusError={error}
-          onOpenSidebar={() => setSidebarOpen(true)}
-          onRefreshStatus={() => void refresh()}
+          onOpenSidebar={openSidebar}
+          onOpenCommandPalette={openPalette}
+          onRefreshStatus={refreshStatus}
+          restartOpen={restartOpen}
+          onRestartOpenChange={setRestartOpen}
+          pauseOpen={pauseOpen}
+          onPauseOpenChange={setPauseOpen}
         />
         <main className="min-h-0 flex-1 overflow-hidden">
-          <RouteView
-            path={path}
-            status={status}
-            onRefreshStatus={() => void refresh()}
-          />
+          <RouteView path={deferredPath} status={status} onRefreshStatus={refreshStatus} />
         </main>
       </div>
 
@@ -116,6 +219,15 @@ export default function App() {
         onOpenChange={setSidebarOpen}
         path={path}
         status={status}
+      />
+
+      <CommandPalette
+        open={paletteOpen}
+        onOpenChange={setPaletteOpen}
+        paused={status?.paused ?? false}
+        onTogglePause={handlePaletteTogglePause}
+        onRefreshStatus={refreshStatus}
+        onRequestRestart={() => setRestartOpen(true)}
       />
     </div>
   );

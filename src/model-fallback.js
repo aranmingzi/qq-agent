@@ -176,3 +176,51 @@ export async function chatCompletionWithFallback({ chain = [], messages, tools =
 
   throw lastError || new Error('所有模型端点都失败了');
 }
+
+/**
+ * 流式版本：和非流式不同，降级只允许发生在"第一个字吐出来之前"。
+ * 理由：已经念给用户听的半句收不回来，换端点重来会变成复读。
+ */
+export async function chatCompletionStreamWithFallback({ chain = [], messages, temperature = null, signal = null, maxTokens = null, thinking = null, onDelta = null, onFallback = null } = {}) {
+  if (!chain.length) throw new Error('没有可用的模型端点（降级链为空）');
+
+  let lastError = null;
+  const attempts = [];
+
+  for (let i = 0; i < chain.length; i++) {
+    const endpoint = chain[i];
+    const { chatCompletionStream } = await import('./llm.js');
+    let received = false;
+    const wrappedDelta = typeof onDelta === 'function'
+      ? (piece) => { received = true; onDelta(piece); }
+      : null;
+    try {
+      const result = await chatCompletionStream({
+        messages,
+        temperature,
+        signal,
+        maxTokens,
+        thinking,
+        baseUrl: endpoint.baseUrl,
+        apiKey: endpoint.apiKey,
+        model: endpoint.model,
+        onDelta: wrappedDelta
+      });
+      attempts.push({ endpoint: endpoint.displayName, model: endpoint.model, ok: true });
+      if (i > 0 && typeof onFallback === 'function') {
+        onFallback({ from: chain[0], to: endpoint, attemptIndex: i });
+      }
+      return { ...result, usedEndpoint: endpoint, attempts };
+    } catch (error) {
+      const msg = String(error?.message ?? error);
+      attempts.push({ endpoint: endpoint.displayName, model: endpoint.model, ok: false, error: msg });
+      lastError = error;
+      if (error?.name === 'AbortError') throw error;
+      // 已经说出声了：宁可这轮就此打断，也不能在同一通电话里从头再念一遍
+      if (received) throw error;
+      if (!isRetryableError(msg)) throw error;
+    }
+  }
+
+  throw lastError || new Error('所有模型端点都失败了');
+}

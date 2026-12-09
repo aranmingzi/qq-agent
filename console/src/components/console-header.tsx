@@ -1,37 +1,37 @@
-import { useEffect, useState } from 'react';
+import { memo, useEffect, useState } from 'react';
 import {
-  Check,
   ChevronDown,
   Cpu,
-  Database,
-  ExternalLink,
+  Eye,
+  EyeOff,
   Menu,
-  MoreHorizontal,
   Pause,
   Play,
   Power,
   RefreshCw,
+  Search,
+  ShieldAlert,
   Wifi,
   WifiOff,
 } from 'lucide-react';
-import type { AppStatus } from '@/types';
+import type { AppStatus, CacheStats } from '@/types';
 import { api } from '@/lib/api';
-import { formatNumber, formatTokens } from '@/lib/format';
-import { isIntegratedConsole, openLegacyConsole } from '@/lib/integration';
+import { hasWinTitleBarOverlay } from '@/lib/desktop';
+import { formatNumber, formatPercent, formatTokens } from '@/lib/format';
 import { titleForPath } from '@/lib/navigation';
 import { cn } from '@/lib/utils';
 import { useConsoleMode } from '@/providers/console-mode-provider';
+import { useNavigationGuard } from '@/providers/navigation-guard-provider';
+import { useGlobalPrivacy } from '@/providers/privacy-provider';
+import { useRealtime } from '@/providers/realtime-provider';
 import { useToast } from '@/providers/toast-provider';
 import { Button } from '@/components/ui/button';
-import { Badge } from '@/components/ui/badge';
-import { ThemeToggle } from '@/components/theme-toggle';
 import { Tooltip } from '@/components/ui/tooltip';
 import { ConfirmDialog } from '@/components/ui/dialog';
 import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
-  DropdownMenuLabel,
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
@@ -42,24 +42,38 @@ interface ConsoleHeaderProps {
   statusLoading: boolean;
   statusError: string | null;
   onOpenSidebar: () => void;
+  onOpenCommandPalette: () => void;
   onRefreshStatus: () => void;
+  restartOpen: boolean;
+  onRestartOpenChange: (open: boolean) => void;
+  pauseOpen: boolean;
+  onPauseOpenChange: (open: boolean) => void;
 }
 
-export function ConsoleHeader({
+function ConsoleHeaderInner({
   path,
   status,
   statusLoading,
   statusError,
   onOpenSidebar,
+  onOpenCommandPalette,
   onRefreshStatus,
+  restartOpen,
+  onRestartOpenChange,
+  pauseOpen,
+  onPauseOpenChange,
 }: ConsoleHeaderProps) {
-  const { mode, changing, changeMode } = useConsoleMode();
+  const { mode, changeMode } = useConsoleMode();
+  const { enabled: privacyEnabled, toggle: togglePrivacy, maskName, maskId } = useGlobalPrivacy();
+  const { connectionState } = useRealtime();
+  const { requestNavigation } = useNavigationGuard();
   const toast = useToast();
+
   const [paused, setPaused] = useState(status?.paused ?? false);
-  const [pauseOpen, setPauseOpen] = useState(false);
-  const [restartOpen, setRestartOpen] = useState(false);
   const [pending, setPending] = useState(false);
   const { title, section } = titleForPath(path);
+  const TitleTag = path === '/' || path.startsWith('/chats') ? 'h1' : 'p';
+  const winOverlay = hasWinTitleBarOverlay();
 
   useEffect(() => {
     setPaused(status?.paused ?? false);
@@ -69,15 +83,37 @@ export function ConsoleHeader({
   const accountOnline = status?.onebot.account.online;
   const account = status?.onebot.self;
   const usage = status?.usage;
-  const model = status?.orchestrator.model || '未选择';
+  const model = status?.orchestrator.model || '未配置模型';
+
+  // 7 天缓存命中率仅在空闲后轻量加载，收进状态胶囊弹层中查看
+  const [cache, setCache] = useState<CacheStats | null>(null);
+  useEffect(() => {
+    if (mode !== 'live') return;
+    let alive = true;
+    const run = () => {
+      api
+        .cacheStats(7)
+        .then((stats) => {
+          if (alive) setCache(stats);
+        })
+        .catch(() => {});
+    };
+    const idle = window.requestIdleCallback?.(run, { timeout: 4000 });
+    const timer = idle === undefined ? window.setTimeout(run, 1500) : null;
+    return () => {
+      alive = false;
+      if (idle !== undefined) window.cancelIdleCallback?.(idle);
+      if (timer !== null) window.clearTimeout(timer);
+    };
+  }, [mode]);
 
   const togglePause = async () => {
     if (mode === 'demo') {
       setPaused((value) => !value);
-      setPauseOpen(false);
+      onPauseOpenChange(false);
       toast({
-        title: paused ? '演示模式：已继续' : '演示模式：已暂停',
-        description: '仅切换本地演示状态，未调用 QQ Agent 后端。',
+        title: paused ? '演示模式：已恢复' : '演示模式：已暂停',
+        description: '仅切换本地演示状态，未调用真实后端。',
         variant: 'info',
       });
       return;
@@ -87,10 +123,10 @@ export function ConsoleHeader({
     try {
       await api.pause(!paused);
       setPaused((value) => !value);
-      setPauseOpen(false);
+      onPauseOpenChange(false);
       toast({
-        title: paused ? '已继续处理消息' : '已暂停机器人',
-        description: paused ? '新的消息会恢复正常处理。' : '正在运行的任务不受影响。',
+        title: paused ? '已恢复自动回复' : '已让 TA 暂停休息',
+        description: paused ? '新消息将恢复正常处理。' : '正在运行的任务不受影响，可随时一键恢复。',
         variant: 'success',
       });
       onRefreshStatus();
@@ -106,11 +142,11 @@ export function ConsoleHeader({
   };
 
   const restart = async () => {
-    setRestartOpen(false);
+    onRestartOpenChange(false);
     if (mode === 'demo') {
       toast({
         title: '演示模式不执行重启',
-        description: '连接本地服务后，重启会重新拉起 SnowLuma 与 OneBot。',
+        description: '切回本地服务后即可执行重启。',
         variant: 'info',
       });
       return;
@@ -119,8 +155,8 @@ export function ConsoleHeader({
     try {
       await api.restart();
       toast({
-        title: '已发送重启请求',
-        description: '服务可能短暂不可用，控制台会自动重试。',
+        title: '正在重启 QQ Agent',
+        description: '连接会短暂断开几秒，随后自动恢复。',
         variant: 'success',
       });
     } catch (error) {
@@ -134,274 +170,266 @@ export function ConsoleHeader({
     }
   };
 
+  const statusTone = statusError
+    ? 'danger'
+    : paused
+      ? 'warning'
+      : connected && accountOnline !== false
+        ? 'success'
+        : 'warning';
+
+  const statusLabel = statusError
+    ? '服务异常'
+    : paused
+      ? '已暂停'
+      : connected && accountOnline !== false
+        ? '运行正常'
+        : connected
+          ? 'QQ 离线'
+          : '未连 QQ';
+
   return (
     <>
-      <header className="z-30 flex h-16 shrink-0 items-center gap-3 border-b border-border bg-background/90 px-4 backdrop-blur-md lg:px-6">
+      <header
+        className={cn(
+          'app-drag-region z-30 flex h-[52px] shrink-0 items-center gap-2.5 border-b border-border/80 bg-background px-4 lg:px-5',
+          winOverlay && 'pr-[148px]',
+        )}
+      >
         <Button
           variant="ghost"
           size="icon"
-          className="lg:hidden"
+          className="app-no-drag md:hidden"
           onClick={onOpenSidebar}
           aria-label="打开导航"
         >
           <Menu />
         </Button>
 
-        <div className="min-w-0 shrink">
-          <p className="text-[10px] font-medium uppercase tracking-[0.12em] text-muted/80">
-            {section}
-          </p>
-          <h1 className="truncate text-[15px] font-semibold leading-5 tracking-[-0.01em] text-foreground">
+        <div className="flex min-w-0 items-baseline gap-2">
+          <TitleTag className="truncate text-[14.5px] font-semibold tracking-[-0.01em] text-foreground">
             {title}
-          </h1>
+          </TitleTag>
+          <span className="hidden truncate text-[11.5px] text-muted/85 sm:inline">{section}</span>
         </div>
 
-        <div className="ml-auto flex min-w-0 items-center gap-1.5 sm:gap-2">
-          {/* QQ 账号 */}
-          {account ? (
-            <Tooltip
-              content={`QQ ${account.userId} · ${accountOnline === false ? '账号离线' : '账号在线'}`}
-            >
-              <div className="hidden items-center gap-2 rounded-lg px-1.5 py-1 lg:flex">
-                <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-primary-soft text-[11px] font-semibold text-primary ring-1 ring-primary/10">
-                  {account.nickname.slice(0, 1)}
-                </span>
-                <span className="hidden max-w-[84px] truncate text-[12px] font-medium text-foreground xl:block">
-                  {account.nickname}
-                </span>
-              </div>
-            </Tooltip>
-          ) : (
-            <div className="hidden items-center gap-2 px-1.5 lg:flex">
-              <span className="h-7 w-7 animate-pulse rounded-full bg-border" />
-              <span className="hidden h-3 w-12 animate-pulse rounded bg-border xl:block" />
-            </div>
-          )}
-
-          <span className="hidden h-5 w-px bg-border sm:block" />
-
-          {/* 连接状态 */}
-          <Tooltip
-            content={
-              statusError
-                ? `状态读取失败：${statusError}`
-                : connected
-                  ? `OneBot 已连接${account?.nickname ? ` · ${account.nickname}` : ''}${
-                      accountOnline === false ? '，但 QQ 账号已离线' : ''
-                    }`
-                  : 'OneBot 未连接，请到 SnowLuma 页签检查网关'
-            }
+        <div className="app-no-drag ml-auto flex min-w-0 items-center gap-1.5 sm:gap-2">
+          {/* Ctrl+K 快捷命令入口 */}
+          <button
+            type="button"
+            onClick={onOpenCommandPalette}
+            className="focus-ring hidden h-8 items-center gap-2 rounded-lg border border-border/80 bg-surface/80 px-2.5 text-[12px] text-muted transition-colors hover:border-border-strong hover:bg-surface hover:text-foreground lg:flex"
+            aria-label="打开快捷跳转面板"
           >
-            <button
-              type="button"
-              onClick={onRefreshStatus}
-              className="focus-ring flex h-8 items-center gap-1.5 rounded-lg px-1.5 text-[12px] text-muted transition-colors hover:bg-surface-muted hover:text-foreground"
-              aria-label="刷新连接状态"
-            >
-              {statusLoading ? (
-                <RefreshCw className="h-3.5 w-3.5 animate-spin" />
-              ) : connected && accountOnline !== false ? (
-                <Wifi className="h-3.5 w-3.5 text-success" />
-              ) : (
-                <WifiOff className={cn('h-3.5 w-3.5', statusError ? 'text-danger' : 'text-warning')} />
-              )}
-              <span className="hidden sm:inline">
-                {statusError ? '状态异常' : connected ? '已连接' : '未连接'}
-              </span>
-              <span
-                className={cn(
-                  'h-1.5 w-1.5 rounded-full sm:hidden',
-                  statusError ? 'bg-danger' : connected ? 'bg-success' : 'bg-warning',
-                )}
-                aria-hidden="true"
-              />
-            </button>
-          </Tooltip>
+            <Search className="h-3.5 w-3.5" />
+            <span>快速跳转…</span>
+            <kbd className="rounded border border-border bg-surface-muted px-1 py-0.5 font-mono text-[10px] leading-none text-muted">
+              Ctrl K
+            </kbd>
+          </button>
 
-          {/* 模型 */}
-          <Tooltip content={`当前模型：${model}`}>
-            <div className="hidden h-8 items-center gap-1.5 rounded-lg px-1.5 text-[12px] md:flex">
-              <Cpu className="h-3.5 w-3.5 text-muted" />
-              <span className="hidden text-muted xl:inline">模型</span>
-              <span className="max-w-[120px] truncate font-mono text-[11.5px] text-foreground">
-                {model}
-              </span>
-            </div>
-          </Tooltip>
-
-          {/* Token 用量 */}
-          <Tooltip
-            content={
-              usage ? (
-                <span className="block leading-5">
-                  <span className="block font-medium text-foreground">今日用量</span>
-                  <span className="block">运行 {formatNumber(usage.runs)} 次</span>
-                  <span className="block">
-                    输入 {formatNumber(usage.promptTokens)} tokens
-                  </span>
-                  <span className="block">
-                    输出 {formatNumber(usage.completionTokens)} tokens
-                  </span>
-                  <span className="block">
-                    合计 {formatNumber(usage.totalTokens)} tokens
-                  </span>
-                </span>
-              ) : (
-                '用量数据未加载'
-              )
-            }
-          >
-            <div className="hidden h-8 items-center gap-1.5 rounded-lg px-1.5 text-[12px] xl:flex">
-              <span className="text-muted">今日</span>
-              <span className="tabular-nums text-foreground">
-                {usage ? `${formatNumber(usage.runs)} 次` : '—'}
-              </span>
-              <span className="text-border-strong">·</span>
-              <span className="tabular-nums text-foreground">
-                {usage ? `${formatTokens(usage.totalTokens)} tokens` : '—'}
-              </span>
-            </div>
-          </Tooltip>
-
-          {paused ? (
-            <Badge variant="warning" className="hidden md:inline-flex">
-              已暂停
-            </Badge>
-          ) : null}
-
-          <span className="hidden h-5 w-px bg-border sm:block" />
-
-          {/* 数据源 */}
+          {/* 精简运行状态胶囊（点击展开完整详情与维护操作） */}
           <DropdownMenu>
-            <Tooltip content={mode === 'demo' ? '当前使用演示数据' : '当前连接本地 QQ Agent'}>
-              <DropdownMenuTrigger asChild>
-                <button
-                  type="button"
-                  className="focus-ring flex h-8 items-center gap-1.5 rounded-lg border border-border bg-surface px-2 text-[11.5px] font-medium text-foreground shadow-sm transition-colors hover:bg-surface-muted"
-                  aria-label={`切换数据源，当前${mode === 'demo' ? '演示数据' : '本地服务'}`}
-                >
+            <DropdownMenuTrigger asChild>
+              <button
+                type="button"
+                className="focus-ring flex h-8 items-center gap-1.5 rounded-lg border border-border/80 bg-surface px-2.5 text-[12px] font-medium text-foreground shadow-card transition-colors hover:border-border-strong hover:bg-surface-muted/70"
+                aria-label="查看运行状态与快捷控制"
+              >
+                {statusLoading ? (
+                  <RefreshCw className="h-3.5 w-3.5 animate-spin text-muted" />
+                ) : (
                   <span
                     className={cn(
-                      'h-1.5 w-1.5 rounded-full',
-                      mode === 'demo' ? 'bg-warning' : 'bg-success',
+                      'h-2 w-2 rounded-full',
+                      statusTone === 'success'
+                        ? 'bg-success'
+                        : statusTone === 'danger'
+                          ? 'bg-danger'
+                          : 'bg-warning',
                     )}
                     aria-hidden="true"
                   />
-                  <Database className="h-3.5 w-3.5 text-muted" />
-                  <span className="hidden lg:inline">
-                    {mode === 'demo' ? '演示数据' : '本地服务'}
-                  </span>
-                  <ChevronDown className="h-3 w-3 text-muted" />
-                </button>
-              </DropdownMenuTrigger>
-            </Tooltip>
-            <DropdownMenuContent align="end" className="w-72">
-              <DropdownMenuLabel>数据源</DropdownMenuLabel>
-              <DropdownMenuItem
-                onSelect={() => void changeMode('demo')}
-                disabled={changing}
-                className="items-start"
-              >
-                <span className="mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-md bg-warning-soft text-warning">
-                  <Database className="h-3.5 w-3.5" />
-                </span>
-                <span className="min-w-0 flex-1">
-                  <span className="flex items-center gap-2 text-[12.5px] font-medium">
-                    演示数据
-                    {mode === 'demo' ? <Check className="h-3.5 w-3.5 text-primary" /> : null}
-                  </span>
-                  <span className="mt-0.5 block text-[11px] leading-4 text-muted">
-                    固定快照，操作只更新本地状态，不写入后端。
-                  </span>
-                </span>
-              </DropdownMenuItem>
-              <DropdownMenuSeparator />
-              <DropdownMenuItem
-                onSelect={() => void changeMode('live')}
-                disabled={changing}
-                className="items-start"
-              >
-                <span className="mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-md bg-success-soft text-success">
-                  <Wifi className="h-3.5 w-3.5" />
-                </span>
-                <span className="min-w-0 flex-1">
-                  <span className="flex items-center gap-2 text-[12.5px] font-medium">
-                    连接本地服务
-                    {mode === 'live' ? <Check className="h-3.5 w-3.5 text-primary" /> : null}
-                  </span>
-                  <span className="mt-0.5 block text-[11px] leading-4 text-muted">
-                    读取 127.0.0.1:3210。保存、暂停、重置会写入真实运行状态。
-                  </span>
-                </span>
-              </DropdownMenuItem>
-              <DropdownMenuSeparator />
-              <p className="px-2.5 py-2 text-[10.5px] leading-4 text-muted">
-                密钥始终以掩码展示；演示模式不会发起登录、保存或模型调用。
-              </p>
-            </DropdownMenuContent>
-          </DropdownMenu>
-
-          <ThemeToggle />
-
-          <Button
-            variant={paused ? 'subtle' : 'ghost'}
-            size="sm"
-            onClick={() => (paused ? void togglePause() : setPauseOpen(true))}
-            disabled={pending}
-            aria-label={paused ? '继续机器人' : '暂停机器人'}
-            className={cn(paused ? 'gap-1.5' : 'gap-1.5')}
-          >
-            {pending ? (
-              <RefreshCw className="animate-spin" />
-            ) : paused ? (
-              <Play />
-            ) : (
-              <Pause />
-            )}
-            <span className="hidden lg:inline">{paused ? '继续' : '暂停'}</span>
-          </Button>
-
-          <DropdownMenu>
-            <DropdownMenuTrigger asChild>
-              <Button variant="ghost" size="icon" aria-label="更多操作">
-                <MoreHorizontal />
-              </Button>
+                )}
+                <span className="hidden sm:inline">{statusLabel}</span>
+                <ChevronDown className="h-3 w-3 text-muted" />
+              </button>
             </DropdownMenuTrigger>
-            <DropdownMenuContent align="end" className="w-44">
-              <DropdownMenuLabel>控制台</DropdownMenuLabel>
+            <DropdownMenuContent align="end" className="w-72 p-2">
+              <div className="rounded-lg bg-surface-muted/70 p-2.5 text-[12px]">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-medium text-foreground">
+                    {account ? maskName(account.nickname, 'account') : '尚未登录 QQ'}
+                  </span>
+                  <span
+                    className={cn(
+                      'inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-medium',
+                      connected && accountOnline !== false
+                        ? 'bg-success-soft text-success'
+                        : 'bg-warning-soft text-warning',
+                    )}
+                  >
+                    {connected && accountOnline !== false ? (
+                      <Wifi className="h-3 w-3" />
+                    ) : (
+                      <WifiOff className="h-3 w-3" />
+                    )}
+                    {connected && accountOnline !== false ? '已在线' : '未连接'}
+                  </span>
+                </div>
+                {account ? (
+                  <p className="mt-0.5 font-mono text-[11px] text-muted">
+                    QQ {maskId(account.userId)}
+                  </p>
+                ) : null}
+
+                <div className="mt-2.5 space-y-1.5 border-t border-border/70 pt-2 text-[11.5px]">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="flex items-center gap-1.5 text-muted">
+                      <Cpu className="h-3 w-3" />
+                      当前模型
+                    </span>
+                    <span className="max-w-[150px] truncate font-mono text-foreground">{model}</span>
+                  </div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-muted">今日回复</span>
+                    <span className="tabular-nums text-foreground">
+                      {usage ? `${formatNumber(usage.runs)} 次 · ${formatTokens(usage.totalTokens)}` : '—'}
+                    </span>
+                  </div>
+                  {cache ? (
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-muted">近 7 天缓存命中</span>
+                      <span className="tabular-nums text-success">
+                        {formatPercent(cache.overall.hitRate)}
+                      </span>
+                    </div>
+                  ) : null}
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-muted">实时通道</span>
+                    <span className="text-foreground">
+                      {connectionState === 'connected'
+                        ? '实时事件已连接'
+                        : connectionState === 'demo'
+                          ? '本地演示快照'
+                          : '轮询兜底中'}
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              <DropdownMenuSeparator className="my-1.5" />
+
               <DropdownMenuItem onSelect={onRefreshStatus}>
                 <RefreshCw className="h-3.5 w-3.5 text-muted" />
-                刷新状态
+                立即刷新状态
               </DropdownMenuItem>
-              <DropdownMenuItem onSelect={() => setRestartOpen(true)}>
+              <DropdownMenuItem onSelect={() => requestNavigation('/settings/health')}>
+                <ShieldAlert className="h-3.5 w-3.5 text-muted" />
+                运行体检与诊断
+              </DropdownMenuItem>
+              <DropdownMenuItem onSelect={() => onRestartOpenChange(true)}>
                 <Power className="h-3.5 w-3.5 text-muted" />
-                重启机器人
+                重启 QQ Agent
               </DropdownMenuItem>
-              {isIntegratedConsole() ? (
-                <>
-                  <DropdownMenuSeparator />
-                  <DropdownMenuItem onSelect={openLegacyConsole}>
-                    <ExternalLink className="h-3.5 w-3.5 text-muted" />
-                    旧版控制台（兼容）
-                  </DropdownMenuItem>
-                </>
-              ) : null}
             </DropdownMenuContent>
           </DropdownMenu>
+
+          {/* 全局一键隐私 / 录屏模式 */}
+          <Tooltip
+            content={
+              privacyEnabled
+                ? '隐私 / 录屏模式已开启（Ctrl+Shift+P 点击关闭）'
+                : '开启隐私 / 录屏模式：一键脱敏群名、QQ 号与聊天内容（Ctrl+Shift+P）'
+            }
+          >
+            <Button
+              variant={privacyEnabled ? 'subtle' : 'ghost'}
+              size="sm"
+              onClick={togglePrivacy}
+              aria-pressed={privacyEnabled}
+              aria-label={privacyEnabled ? '关闭隐私模式' : '开启隐私模式'}
+              className={cn(
+                'h-8 gap-1.5 px-2.5',
+                privacyEnabled &&
+                  'border border-accent/30 bg-accent-soft text-accent hover:bg-accent-soft/80',
+              )}
+            >
+              {privacyEnabled ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+              <span className="hidden xl:inline">{privacyEnabled ? '隐私中' : '隐私'}</span>
+            </Button>
+          </Tooltip>
+
+          {/* 暂停 / 恢复 主控按钮 */}
+          <Button
+            variant={paused ? 'primary' : 'outline'}
+            size="sm"
+            onClick={() => (paused ? void togglePause() : onPauseOpenChange(true))}
+            disabled={pending}
+            aria-label={paused ? '恢复机器人' : '暂停机器人'}
+            className="h-8 gap-1.5 px-2.5"
+          >
+            {pending ? (
+              <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+            ) : paused ? (
+              <Play className="h-3.5 w-3.5" />
+            ) : (
+              <Pause className="h-3.5 w-3.5" />
+            )}
+            <span className="hidden sm:inline">{paused ? '恢复' : '暂停'}</span>
+          </Button>
         </div>
       </header>
 
+      {/* 隐私模式或演示模式激活时的极细柔和横条，确保状态一目了然且不抢主内容 */}
+      {privacyEnabled || mode === 'demo' ? (
+        <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border/70 bg-accent-soft/75 px-4 py-1.5 text-[11.5px] text-foreground lg:px-5">
+          <div className="flex items-center gap-2">
+            {privacyEnabled ? (
+              <span className="inline-flex items-center gap-1.5 font-medium text-accent">
+                <EyeOff className="h-3.5 w-3.5" />
+                隐私 / 录屏模式已开启：群名、昵称、QQ 号与聊天内容已自动脱敏
+              </span>
+            ) : null}
+            {privacyEnabled && mode === 'demo' ? <span className="text-muted">·</span> : null}
+            {mode === 'demo' ? (
+              <span className="text-muted">当前为演示数据模式（不会改动真实配置）</span>
+            ) : null}
+          </div>
+          <div className="flex items-center gap-2">
+            {mode === 'demo' ? (
+              <button
+                type="button"
+                onClick={() => void changeMode('live')}
+                className="font-medium text-foreground underline underline-offset-2 hover:text-accent"
+              >
+                切回本地服务
+              </button>
+            ) : null}
+            {privacyEnabled ? (
+              <button
+                type="button"
+                onClick={togglePrivacy}
+                className="font-medium text-accent underline underline-offset-2 hover:text-accent-strong"
+              >
+                退出隐私模式
+              </button>
+            ) : null}
+          </div>
+        </div>
+      ) : null}
+
       <ConfirmDialog
         open={pauseOpen}
-        onOpenChange={setPauseOpen}
-        title="暂停机器人？"
+        onOpenChange={onPauseOpenChange}
+        title="让 TA 暂时休息？"
         description={
           <>
-            暂停后不再处理新的 QQ 消息，正在运行的任务不受影响。恢复后会自动继续。
-            {mode === 'demo' ? '（演示模式，仅切换本地状态）' : ''}
+            暂停后不会再处理新的 QQ 消息，正在进行中的回复和点歌任务不受影响，随时可以一键恢复。
+            {mode === 'demo' ? '（当前为演示模式，仅切换本地状态）' : ''}
           </>
         }
-        confirmLabel="暂停"
+        confirmLabel="暂停回复"
         tone="danger"
         loading={pending}
         onConfirm={togglePause}
@@ -409,10 +437,10 @@ export function ConsoleHeader({
 
       <ConfirmDialog
         open={restartOpen}
-        onOpenChange={setRestartOpen}
-        title="重启机器人？"
-        description="会重新拉起 SnowLuma 与 OneBot，正在处理的消息可能中断。控制台会短暂失去连接。"
-        confirmLabel="重启"
+        onOpenChange={onRestartOpenChange}
+        title="重启 QQ Agent？"
+        description="会重新拉起本地服务与 QQ 连接，正在处理的消息可能中断，控制台会在几秒后自动恢复连接。"
+        confirmLabel="立即重启"
         tone="danger"
         loading={pending}
         onConfirm={restart}
@@ -420,3 +448,5 @@ export function ConsoleHeader({
     </>
   );
 }
+
+export const ConsoleHeader = memo(ConsoleHeaderInner);

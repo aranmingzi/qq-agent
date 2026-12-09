@@ -7,6 +7,7 @@ const buttonVariants = cva(
   {
     variants: {
       variant: {
+        // 墨色主按钮：浅色=墨/纸底，深色=粉笔/墨底（令牌反转，此处零改动）
         primary:
           'bg-primary-strong text-primary-foreground shadow-sm hover:bg-primary-strong/90 active:bg-primary-strong/95',
         secondary:
@@ -14,12 +15,13 @@ const buttonVariants = cva(
         outline:
           'border border-border bg-transparent text-foreground hover:border-border-strong hover:bg-surface-muted',
         ghost: 'text-muted hover:bg-surface-muted hover:text-foreground',
-        subtle: 'bg-primary-soft text-primary hover:bg-primary-soft/80',
+        subtle: 'bg-primary-soft text-foreground hover:bg-primary-soft/80',
         danger: 'bg-danger text-white shadow-sm hover:bg-danger/90',
+        link: 'h-auto rounded-none p-0 text-primary underline-offset-4 hover:underline',
         'danger-ghost':
           'border border-danger/25 bg-transparent text-danger hover:border-danger/40 hover:bg-danger-soft',
-        link: 'h-auto rounded-none p-0 text-primary underline-offset-4 hover:underline',
       },
+      // 默认 secondary（描边纸面按钮）：墨色 primary 是强调动作，不是默认动作。
       size: {
         sm: 'h-8 px-3 text-[12.5px] [&_svg]:h-3.5 [&_svg]:w-3.5',
         md: 'h-9 px-3.5 [&_svg]:h-4 [&_svg]:w-4',

@@ -92,9 +92,13 @@ const userPrompt = buildUserPrompt({
   proactive: false
 });
 
-for (const section of ['【当前时间】', '【会话标识】', '【角色设定', '【此刻状态】', '【过去状态】', '【本次唤醒】', '【参与度参考】', '【记忆】', '【表情包】', '【引导说明】']) {
+// roleInSystem 默认 true（config.js）：角色设定进 system 前缀缓存区，user 里不再出现。
+// 该断言随默认值迁移：默认关时应断言 user 含【角色设定】、system 不含；默认开则相反。
+for (const section of ['【当前时间】', '【会话标识】', '【此刻状态】', '【过去状态】', '【本次唤醒】', '【参与度参考】', '【记忆】', '【表情包】', '【引导说明】']) {
   assert.ok(userPrompt.includes(section), `用户提示缺少段落：${section}`);
 }
+assert.ok(!userPrompt.includes('【角色设定'), 'roleInSystem=true 时角色设定应在 system 而不是 user');
+assert.ok(buildSystemPrompt().includes('【角色设定'), 'roleInSystem=true 时 system 应包含角色设定');
 for (const banned of ['沉睡前观察', 'qq_', '[SILENT]']) {
   assert.ok(!userPrompt.includes(banned), `用户提示不应包含：${banned}`);
 }
@@ -384,7 +388,10 @@ assert.ok(decideWake({ kind: 'group', entries: [{ text: '随便说说' }], cfg: 
 
 
 // ── 技能 SOP 按需装载（唱歌 0.20% / 视频链接 2.21%，其余 97.7% 的轮次不该出现）──
-const SOP_MARK = '没有调就不唱';
+// 标记要选唱歌段里唯一且不会随文案微调而消失的一句。
+// 2026-11-16：唱歌规矩从「没有调就不唱」改成「素材系统自己上网找，找不到才要」，
+// 旧标记已不存在 —— 改用第 12 条「说停就真停」，它讲的是能力边界，不会因为改语气被删。
+const SOP_MARK = '说停就真停';
 const sysPlain = buildSystemBundle({});
 const sysSong = buildSystemBundle({ packs: new Set(['song']) });
 const sysWeb = buildSystemBundle({ packs: new Set(['webRead']) });
@@ -401,6 +408,13 @@ assert.ok(
 
 // ⚠️ 最关键的一条：mediaSOP 必须**排在最后**，且它出现与否不改变前面的任何字节。
 //    system 是前缀缓存的命中区，可变段放在中间会把后面全部打落缓存。
+//
+//    2026-10-31 补记：这条断言以前是**靠 push 顺序意外成立**的 ——
+//    `buildSystemBundle` 里 `sections.push({ name: 'mediaSOP' })` 写在最后一行，
+//    但 `SYSTEM_ORDER` 里压根没有这个名字，于是它排到最后纯属巧合、
+//    配额走 `quotaOf` 的 4000 兜底，而 `applyBudget` 的 `unregistered` 只是 warn 一句。
+//    现在 `SYSTEM_ORDER` 末尾正式登记了 `mediaSOP`、`SYSTEM_BUDGET` 给了 2100，
+//    这条断言才真的由契约保证。盯着这条线的是 `test/lint-contracts.mjs` 的 C1。
 const names = (b) => b.sections.map((x) => x.name);
 assert.strictEqual(names(sysSong)[names(sysSong).length - 1], 'mediaSOP', 'mediaSOP 必须是最后一段');
 assert.strictEqual(names(sysWeb)[names(sysWeb).length - 1], 'mediaSOP', 'mediaSOP 必须是最后一段');

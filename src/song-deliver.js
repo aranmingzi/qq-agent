@@ -6,8 +6,8 @@
 //
 // 交付口径（2026-10-19 改）：
 //   **默认发语音条**。群里点开就能听，不用下载；这才是"唱歌"这个场景的真实消费方式。
-//   · ≤55 秒：一条语音条；
-//   · 55~165 秒：按 55 秒切成 2~3 条连发（QQ 单条语音上限 60 秒）；
+//   · ≤60 秒：一条语音条（翻唱默认就是 60 秒）；
+//   · 60~180 秒：均匀切成 2~3 条连发（QQ 单条语音上限 60 秒）；
 //   · 更长、或群友明确要「完整版 / 文件 / 下载 / 高音质」：发音频文件。
 //   文件版保留原采样率，语音条才转 16k —— 想听无损的要文件。
 
@@ -15,11 +15,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { getConfig, DATA_DIR } from './config.js';
 import { toVoice16k } from './sing-song.js';
-import { resolveFfmpeg, runProc } from './media-tools.js';
+import { resolveFfmpeg, runProcToFile } from './media-tools.js';
 
 const VOICE_DIR = path.join(DATA_DIR, 'voice');
-const MAX_VOICE_SEC = 55;      // QQ 语音条上限 60s，留 5s 余量
-const MAX_VOICE_PARTS = 3;     // 最多连发 3 条（约 165 秒），再多就该发文件了
+// QQ 单条语音上限 60 秒。翻唱默认就是 60 秒（cover-scope.js 的 SHORT_SEC），
+// 所以这里必须放到 60，否则默认值每次都会被切成 55+5 两条。
+// 贴着上限发不出去时，下面有「均匀切两条」的兜底，不会整单失败。
+const MAX_VOICE_SEC = 60;
+const MAX_VOICE_PARTS = 3;     // 最多连发 3 条（约 180 秒），再多就该发文件了
 
 /** 只保留最近 200 个、且删除 3 天前的（避免 data/voice 无限增长）。 */
 export function pruneVoiceDir(dir = VOICE_DIR) {
@@ -64,26 +67,119 @@ export async function splitForVoice(file, { segmentSec = MAX_VOICE_SEC, maxParts
   const dir = path.join(VOICE_DIR, `seg-${stamp}`);
   try {
     fs.mkdirSync(dir, { recursive: true });
-    const r = await runProc(ff, [
+    // ★ segment 复用器只能写文件（写不了 pipe），而引擎自带的 ffmpeg 4.2.1 在这台机器上
+    //   写不进 data/voice（Permission denied，2026-11-17 实测；Node 与系统 ffmpeg 9 都正常）。
+    //   所以两步走：① ffmpeg 解码+重采样+淡入 → stdout（管道，Node 落一个 wav）；
+    //   ② 用纯 JS 按 wav 帧边界切开 —— 16k/16bit/单声道正好 32000 字节/秒，
+    //      帧对齐天然成立，接缝处不会有「啪」声。
+    const tmp = path.join(dir, '_full.wav');
+    const r = await runProcToFile(ff, [
       '-y', '-v', 'error', '-i', file,
-      '-ar', '16000', '-ac', '1', '-sample_fmt', 's16',
+      '-ar', '24000', '-ac', '1', '-sample_fmt', 's16',
       '-af', 'afade=t=in:st=0:d=0.02',
-      '-f', 'segment', '-segment_time', String(Math.max(10, segmentSec)),
-      '-reset_timestamps', '1',
-      path.join(dir, 'part-%02d.wav')
-    ], { timeoutMs: 120000 });
+      '-f', 'wav', 'pipe:1',
+    ], tmp, { timeoutMs: 120000 });
     if (r.code !== 0) return { files: [], error: String(r.stderr || '切分失败').slice(0, 160) };
 
-    const names = fs.readdirSync(dir).filter((f) => /^part-\d+\.wav$/.test(f)).sort();
-    if (!names.length) return { files: [], error: '切分结果为空' };
-    if (names.length > maxParts) {
+    const full = fs.readFileSync(tmp);
+    try { fs.unlinkSync(tmp); } catch { /* ignore */ }
+    const parts = splitWavByFrames(full, { segmentSec, dir });
+    if (!parts.length) { cleanupDir(dir); return { files: [], error: '切分结果为空' }; }
+    if (parts.length > maxParts) {
       cleanupDir(dir);
       return { files: [], error: 'too-long' };
     }
-    return { files: names.map((f) => path.join(dir, f)) };
+    return { files: parts };
   } catch (error) {
     return { files: [], error: String(error?.message ?? error).slice(0, 160) };
   }
+}
+
+/**
+ * 把一段 16k/16bit/单声道 wav 按 segmentSec 切成多个 wav 文件（纯 JS，不经 ffmpeg）。
+ *
+ * 为什么要自己切：ffmpeg 的 segment 复用器只写文件，而本机 ffmpeg 写不进 data/voice。
+ * 16k/16bit/单声道 = 32000 字节/秒，按这个步长切，任何切点都落在完整的采样帧上，
+ * 不会产生半帧导致的爆音。每个分片重写标准 44 字节 RIFF 头。
+ *
+ * @returns {string[]} 分片路径（按顺序）
+ */
+function splitWavByFrames(buf, { segmentSec = 60, dir } = {}) {
+  const out = [];
+  if (!Buffer.isBuffer(buf) || buf.length < 45) return out;
+  if (buf.toString('ascii', 0, 4) !== 'RIFF' || buf.toString('ascii', 8, 12) !== 'WAVE') return out;
+  let fmt = null;
+  let dataOff = -1;
+  let dataLen = 0;
+  for (let p = 12; p + 8 <= buf.length;) {
+    const id = buf.toString('ascii', p, p + 4);
+    const size = buf.readUInt32LE(p + 4);
+    const body = p + 8;
+    if (id === 'fmt ') {
+      fmt = {
+        audioFormat: buf.readUInt16LE(body),
+        channels: buf.readUInt16LE(body + 2),
+        sampleRate: buf.readUInt32LE(body + 4),
+        bitsPerSample: buf.readUInt16LE(body + 14),
+      };
+    } else if (id === 'data') {
+      dataOff = body;
+      dataLen = Math.min(size, buf.length - body);
+      break;
+    }
+    p = body + size + (size % 2);
+  }
+  if (!fmt || dataOff < 0 || !dataLen) return out;
+  const { channels, sampleRate, bitsPerSample, audioFormat } = fmt;
+  if (audioFormat !== 1 || bitsPerSample !== 16) return out;
+  const blockAlign = channels * (bitsPerSample / 8);
+  const bytesPerSec = sampleRate * blockAlign;
+  if (!bytesPerSec) return out;
+  const step = Math.max(blockAlign, Math.floor(segmentSec * sampleRate) * blockAlign);
+  const fadeFrames = Math.max(1, Math.round(sampleRate * 0.015)); // 15ms 切点余弦淡入淡出，消除分片咔哒声
+  let idx = 0;
+  for (let off = 0; off < dataLen; off += step) {
+    const len = Math.min(step, dataLen - off);
+    const chunk = Buffer.alloc(44 + len);
+    chunk.write('RIFF', 0, 'ascii');
+    chunk.writeUInt32LE(36 + len, 4);
+    chunk.write('WAVE', 8, 'ascii');
+    chunk.write('fmt ', 12, 'ascii');
+    chunk.writeUInt32LE(16, 16);
+    chunk.writeUInt16LE(1, 20);
+    chunk.writeUInt16LE(channels, 22);
+    chunk.writeUInt32LE(sampleRate, 24);
+    chunk.writeUInt32LE(bytesPerSec, 28);
+    chunk.writeUInt16LE(blockAlign, 32);
+    chunk.writeUInt16LE(bitsPerSample, 34);
+    chunk.write('data', 36, 'ascii');
+    chunk.writeUInt32LE(len, 40);
+    buf.copy(chunk, 44, dataOff + off, dataOff + off + len);
+    // 对每段首尾施 15ms 余弦淡入淡出（非第 0 段首、所有段尾），避免硬切在非零波形处产生爆音
+    const frames = Math.floor(len / blockAlign);
+    const fIn = idx > 0 ? Math.min(fadeFrames, Math.floor(frames / 4)) : 0;
+    const fOut = Math.min(fadeFrames, Math.floor(frames / 4));
+    for (let i = 0; i < fIn; i += 1) {
+      const g = Math.sin((Math.PI / 2) * (i / fIn));
+      for (let c = 0; c < channels; c += 1) {
+        const at = 44 + (i * channels + c) * 2;
+        chunk.writeInt16LE(Math.round(chunk.readInt16LE(at) * g), at);
+      }
+    }
+    for (let i = 0; i < fOut; i += 1) {
+      const g = Math.sin((Math.PI / 2) * (i / fOut));
+      const frameIdx = frames - 1 - i;
+      for (let c = 0; c < channels; c += 1) {
+        const at = 44 + (frameIdx * channels + c) * 2;
+        chunk.writeInt16LE(Math.round(chunk.readInt16LE(at) * g), at);
+      }
+    }
+    const name = path.join(dir, `part-${String(idx).padStart(2, '0')}.wav`);
+    fs.writeFileSync(name, chunk);
+    out.push(name);
+    idx += 1;
+  }
+  return out;
 }
 
 function cleanupDir(dir) {
@@ -143,35 +239,52 @@ export async function deliverSing(sender, chatKey, {
     };
   }
 
-  // ① ≤55 秒：一条语音条（先转 16k 单声道，QQ 只吃这个）
+  // ① ≤60 秒：一条语音条（转 24k 单声道对齐 NapCat ntsilk_s16le）
+  let voiceError = null;
   if (sec > 0 && sec <= MAX_VOICE_SEC) {
-    const small = toVoice16k(fs.readFileSync(file));
+    const small = await toVoice16k(fs.readFileSync(file));
     const useB64 = getConfig()?.audio?.sendAsBase64 === true;
-    const p16 = file.replace(/\.wav$/, '.16k.wav');
-    let source = p16;
+    const p24 = file.replace(/\.wav$/, '.24k.wav');
+    let source = p24;
     if (useB64) source = 'base64://' + small.toString('base64');
-    else fs.writeFileSync(p16, small);
-    const ids = await sendVoiceParts(sender, chatKey, [source], { label, replyToMessageId });
-    if (!useB64) { try { fs.unlinkSync(p16); } catch { /* ignore */ } }
-    return { mode: 'voice', messageId: ids[0] ?? null, parts: 1, label, note: '语音条已发。' };
+    else fs.writeFileSync(p24, small);
+    try {
+      const ids = await sendVoiceParts(sender, chatKey, [source], { label, replyToMessageId });
+      return { mode: 'voice', messageId: ids[0] ?? null, parts: 1, label, note: '语音条已发。' };
+    } catch (e) {
+      // 60 秒正好贴着 QQ 上限，个别协议端会直接判「语音太长」拒掉。
+      // 整单判死太亏（群里表现成「翻唱失败」，其实歌已经唱好了），
+      // 退回「均匀切两条」再发一次 —— 下面 ② 分支就是干这个的。
+      voiceError = e;
+    } finally {
+      if (!useB64) { try { fs.unlinkSync(p24); } catch { /* ignore */ } }
+    }
   }
 
-  // ② 55~165 秒：切段连发
-  const split = await splitForVoice(file, { segmentSec: MAX_VOICE_SEC, maxParts: MAX_VOICE_PARTS });
+  // ② 60~180 秒：均匀切段连发 —— 不按固定 60 秒硬切。
+  // 60 秒的歌硬切就是 55+5（第二句只剩 5 秒），均匀切才是 30+30。
+  const parts = sec > 0
+    ? Math.max(2, Math.min(MAX_VOICE_PARTS, Math.ceil(sec / MAX_VOICE_SEC)))
+    : MAX_VOICE_PARTS;
+  const segmentSec = sec > 0 ? sec / parts : MAX_VOICE_SEC;
+  const split = await splitForVoice(file, { segmentSec, maxParts: MAX_VOICE_PARTS });
   if (split.files.length) {
-    const ids = await sendVoiceParts(sender, chatKey, split.files, { label, replyToMessageId });
-    cleanupFiles(split.files);
-    return {
-      mode: 'voice', messageId: ids[0] ?? null, parts: split.files.length, label,
-      note: `这段 ${Math.round(sec)} 秒，切成 ${split.files.length} 条语音条发过去了。`
-    };
+    try {
+      const ids = await sendVoiceParts(sender, chatKey, split.files, { label, replyToMessageId });
+      return {
+        mode: 'voice', messageId: ids[0] ?? null, parts: split.files.length, label,
+        note: `这段 ${Math.round(sec)} 秒，切成 ${split.files.length} 条语音条发过去了。`
+      };
+    } finally {
+      cleanupFiles(split.files);
+    }
   }
 
   // ③ 切不开 → 老实发文件，别塞一条半截的语音
   const sent = await sender.sendFile(chatKey, file, fileName);
   return {
     mode: 'file', messageId: sent?.message_id ?? null, parts: 1, label,
-    note: `语音条切分失败（${split.error || '未知原因'}），已按文件发送。`
+    note: `语音条切分失败（${split.error || String(voiceError?.message || '未知原因')}），已按文件发送。`
   };
 }
 
@@ -182,12 +295,15 @@ export async function deliverSing(sender, chatKey, {
  * 要的是"立刻听到"，不是"下载一个 wav"。所以改成和清唱同一套口径：
  * 默认语音条（转 16k 单声道），要完整/高音质才发文件。
  */
-export async function deliverCover(sender, chatKey, { file, seconds = 0, name = '翻唱', full = false, replyToMessageId = null } = {}) {
+export async function deliverCover(sender, chatKey, {
+  file, seconds = 0, name = '翻唱', full = false, replyToMessageId = null, singer = '',
+} = {}) {
   return deliverSing(sender, chatKey, {
     file,
     seconds,
     engine: 'cover',
-    singer: '胡桃',
+    // singer 以前写死「胡桃」，换了音色标签还是胡桃。留空才兜底。
+    singer: singer || '胡桃',
     melodyName: name,
     full,
     replyToMessageId

@@ -6,7 +6,7 @@ const moodMeta = (label: string) => {
   if (label === '很兴奋') {
     return {
       icon: Sparkles,
-      className: 'border-primary/20 bg-primary-soft text-primary',
+      className: 'border-foreground/20 bg-primary-soft text-foreground',
     };
   }
   if (label === '开心') {

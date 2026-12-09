@@ -340,6 +340,21 @@ await ok('MentionWait：过期自动清、可手动清', () => {
   assert.equal(w.get('group:2'), null);
 });
 
+await ok('动作集：情绪上头时对话档位多给一条（缺省不参与）', () => {
+  // 不传 moodArousal → 与旧版逐位一致（direct 基准 4）
+  const base = planActions({ kind: 'group', tier: 'direct', hour: 15, moodScore: 80, rng: () => 0.99 });
+  assert.equal(base.budgets.bubbles, 4, '缺省 moodArousal 保持旧行为');
+  // 兴奋（arousal > 0.72）→ direct +1 → 5
+  const excited = planActions({ kind: 'group', tier: 'direct', hour: 15, moodScore: 80, moodArousal: 0.9, rng: () => 0.99 });
+  assert.equal(excited.budgets.bubbles, 5, '兴奋的对话档位多给一条');
+  // 低落（arousal < 0.35）→ 不加（下限仍 1）
+  const low = planActions({ kind: 'group', tier: 'direct', hour: 15, moodScore: 30, moodArousal: 0.2, rng: () => 0.99 });
+  assert.equal(low.budgets.bubbles, 4, '低落不主动加气泡');
+  // interject 不因兴奋升级成刷屏
+  const interject = planActions({ kind: 'group', tier: 'interject', hour: 15, moodScore: 90, moodArousal: 0.95, rng: () => 0.99 });
+  assert.equal(interject.budgets.bubbles, 2, '插嘴档不因兴奋涨到刷屏');
+});
+
 await ok('闸门：等待期内弱触发不唤醒，@ 立刻穿透', () => {
   const config = { gate: { enabled: true, probability: 1 } };
   const wait = { until: Date.now() + 60000 };
@@ -394,6 +409,29 @@ await ok('probability 模式：分只做小幅调制，p=0 仍然不唤醒', () 
   assert.equal(zero.wake, false);
   assert.equal(zero.probability, 0);
   assert.ok(typeof zero.score === 'number');
+});
+
+await ok('情绪调制：低落降概率、兴奋升概率、缺省/关闭不参与', () => {
+  const cfg = { gate: { enabled: true, probability: 0.4 } };
+  const rngHigh = () => 0.99;
+  // 缺省 mood → 旧行为（p 只被内容分调制）
+  const none = decideWake({ kind: 'group', entries: [{ text: '在的', senderId: '1' }], cfg, rng: rngHigh });
+  assert.equal(none.emotionMod, false);
+  assert.equal(none.emotionMul, 1);
+  // 低落（arousal 0.2）→ ×0.85
+  const low = decideWake({ kind: 'group', entries: [{ text: '在的', senderId: '1' }], cfg, rng: rngHigh, mood: { score: 25, arousal: 0.2 } });
+  assert.equal(low.emotionMod, true);
+  assert.equal(low.emotionMul, 0.85);
+  assert.ok(low.probability < none.probability, '低落应降低概率');
+  // 兴奋（arousal 0.9）→ ×1.10
+  const excited = decideWake({ kind: 'group', entries: [{ text: '在的', senderId: '1' }], cfg, rng: rngHigh, mood: { score: 85, arousal: 0.9 } });
+  assert.equal(excited.emotionMul, 1.10);
+  assert.ok(excited.probability > none.probability, '兴奋应提高概率');
+  // emotionMod:false 整体关掉
+  const off = decideWake({ kind: 'group', entries: [{ text: '在的', senderId: '1' }], cfg: { gate: { enabled: true, probability: 0.4, emotionMod: false } }, rng: rngHigh, mood: { score: 85, arousal: 0.9 } });
+  assert.equal(off.emotionMod, false);
+  assert.equal(off.emotionMul, 1);
+  assert.equal(off.probability, none.probability, '关闭后与不传 mood 完全一致');
 });
 
 console.log('── 8. 风控自检（P3-2）──');

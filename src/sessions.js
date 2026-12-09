@@ -174,9 +174,12 @@ export class SessionRegistry {
     data.cachedTokens = (Number(data.cachedTokens) || 0) + (Number(s.usage.cachedTokens) || 0);
     data.byRate = mergeByRate(data.byRate, s.usage.byRate);
     data.runs += 1;
-    const tmp = path.join(DATA_DIR, 'usage-today.json.tmp');
-    fs.writeFileSync(tmp, JSON.stringify(data), 'utf8');
-    fs.renameSync(tmp, path.join(DATA_DIR, 'usage-today.json'));
+    // P0-3 修的并发 bug：这里原来是**固定名** `usage-today.json.tmp`。
+    // Electron 桌面版与控制台 `npm run server` 同时活着时，两个进程写同一个 tmp：
+    // A 写完 tmp，B 紧接着把它覆盖成自己的内容，然后 A 的 rename 把 **B 的内容**
+    // 搬到目标文件上 —— 两份账本谁都没写对，而且完全不报错。
+    // writeJsonAtomic 的 tmp 名带 pid + 递增序号 + 随机后缀，跨进程和同进程内都不会撞。
+    writeJsonAtomic(path.join(DATA_DIR, 'usage-today.json'), data);
     this.#bumpUsageDay(s, dayKey);
   }
 
@@ -390,17 +393,8 @@ export class SessionRegistry {
 
   #persist(s) {
     try {
-      fs.mkdirSync(SESSIONS_DIR, { recursive: true });
-      const tmp = `${sessionFile(s.id)}.${process.pid}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify(s, null, 1), 'utf8');
-      const target = sessionFile(s.id);
-      try {
-        fs.renameSync(tmp, target);
-      } catch (error) {
-        if (!['EPERM', 'EBUSY', 'EACCES'].includes(error?.code)) throw error;
-        try { fs.rmSync(target, { force: true }); } catch { /* retry below */ }
-        fs.renameSync(tmp, target);
-      }
+      // P0-3：改用唯一实现。
+      writeJsonAtomic(sessionFile(s.id), s, { pretty: 1 });
       if (s.status !== 'running') this.#bumpTodayUsage(s);
     } catch (error) {
       console.error('[sessions] 持久化失败:', error?.message ?? error);

@@ -18,6 +18,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DATA_DIR } from './config.js';
 import { normalizeFaceText } from './qq-face.js';
+import { writeJsonAtomic } from './atomic-write.js';
 
 const MESSAGES_DIR = path.join(DATA_DIR, 'messages');
 // 归档目录（2026-10-26）：maxPerChat 裁剪前先落盘，否则"翻旧账"只能翻到最近 2000 条。
@@ -96,18 +97,8 @@ function loadChat(chatKey) {
 }
 
 function saveChat(state) {
-  fs.mkdirSync(MESSAGES_DIR, { recursive: true });
-  const tmp = `${chatFile(state.chatKey)}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(state, null, 1), 'utf8');
-  const target = chatFile(state.chatKey);
-  try {
-    fs.renameSync(tmp, target);
-  } catch (error) {
-    if (!['EPERM', 'EBUSY', 'EACCES'].includes(error?.code)) throw error;
-    // Windows 杀毒/索引器可能短暂占用目标文件；删除后重命名可避免偶发丢写。
-    try { fs.rmSync(target, { force: true }); } catch { /* 下一行会给出真实错误 */ }
-    fs.renameSync(tmp, target);
-  }
+  // P0-3：改用唯一实现（消息存档是全项目写最频繁的一份状态）。
+  writeJsonAtomic(chatFile(state.chatKey), state, { pretty: 1 });
 }
 
 export class ChatStore {
@@ -189,12 +180,18 @@ export class ChatStore {
     return entry;
   }
 
-  /** 记录机器人自己发出的消息（已读）。 */
-  appendSelf(chatKey, { text, ts }) {
+  /**
+   * 记录机器人自己发出的消息（已读）。
+   *
+   * mid 是 OneBot 回包里的 message_id —— **必须存**：撤回、贴表情、引用自己说过的话
+   * 全都靠它。以前这里写死 null，于是「刚说的那句能不能撤回」在本地永远查不到，
+   * 只能凭模型手里的 #数字 瞎猜。
+   */
+  appendSelf(chatKey, { text, ts, mid = null }) {
     const st = this.#state(chatKey);
     const entry = {
       id: st.nextLocalId++,
-      mid: null,
+      mid: mid === null || mid === undefined || String(mid).trim() === '' ? null : String(mid),
       ts: ts || Date.now(),
       senderId: 'self',
       senderName: '我',

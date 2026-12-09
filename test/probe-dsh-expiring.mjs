@@ -9,9 +9,9 @@ import fs from 'node:fs';
 import { chatCompletion } from '../src/llm.js';
 import { buildToolDefs, toOpenAiTools } from '../src/tools.js';
 
-const GW_KEY = fs.readFileSync('C:/Users/user/.dsh/openai-gateway/api-key', 'utf8').trim();
+const GW_KEY = fs.readFileSync('C:/Users/<user>/.dsh/openai-gateway/api-key', 'utf8').trim();
 const GW_BASE = 'http://127.0.0.1:8326/v1';
-const MAIN = { base: 'https://tokenrhythm.studio/v1', key: 'sk_tr_mp_lGY3q7d8xJhRR6ePU_Zg0uB5xZLdnCOmVhNPXn2g', model: 'deepseek-v4.1-flash-1017' };
+const MAIN = { base: 'https://tokenrhythm.studio/v1', key: process.env.MAIN_API_KEY || '', model: 'deepseek-v4.1-flash-1017' };
 
 const CANDIDATES = JSON.parse(process.argv[2] || '[]');
 
@@ -93,5 +93,5 @@ for (const c of CANDIDATES) {
   await runOne({ model: m, base: GW_BASE, key: GW_KEY, label: m });
 }
 
-fs.writeFileSync('C:/Users/user/WorkBuddy/QQagent的完善与开发/免费模型网关-2026-10-25/probe-临期池-生产路径.json', JSON.stringify(rows, null, 1));
+fs.writeFileSync('C:/Users/<user>/WorkBuddy/QQagent的完善与开发/免费模型网关-2026-10-25/probe-临期池-生产路径.json', JSON.stringify(rows, null, 1));
 console.log('\n写盘：probe-临期池-生产路径.json');

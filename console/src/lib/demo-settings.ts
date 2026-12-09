@@ -33,12 +33,13 @@ export const demoAppConfig: AppConfig = {
     botName: '小鲸鱼',
     selfNickname: '小鲸鱼',
     participation: 'medium',
+    masterQQ: '',
     roleText:
       '你是「小鲸鱼」，一个混在 QQ 群里的群友。说话像真人，短句为主，爱接梗但不刷屏；被点名时认真回答，不主动说教。',
     customRules: '',
   },
   allow: {
-    groups: ['20000001', '20000002'],
+    groups: ['10000003', '10000004'],
     private: ['10000001'],
   },
   deny: { groups: [], private: [] },
@@ -58,7 +59,8 @@ export const demoAppConfig: AppConfig = {
   store: { pastStateLimit: 48, pastStateMaxChars: 4000, maxMessagesPerChat: 2000 },
   server: { port: 3210, autoStart: false, closeToTray: true },
   snowluma: {
-    dir: 'C:\\QQagent\\snowluma',
+    dir: 'C:\\QQAgent\\snowluma',
+    qqPath: '',
     autoLaunch: true,
     wsUrl: 'ws://127.0.0.1:3001',
     httpUrl: 'http://127.0.0.1:3000',

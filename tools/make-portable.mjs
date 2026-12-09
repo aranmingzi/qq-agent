@@ -36,6 +36,12 @@ const OUT = path.resolve(argOf('--out', path.join(ROOT, 'dist-portable', 'QQagen
 const CORE_DIRS = [
   'src', 'ui', 'ui-console', 'ui-mobile', 'electron',
   'tools', 'scripts', 'test', 'assets', 'docs', 'skills',
+  // seed-vc 只有几十 KB 的**服务脚本**（seedvc_service.py / seedvc_cli.py），
+  // 权重和 venv 在 seed-vc-app 里（属于 AI_DIRS / --with-ai）。
+  // 放进 CORE_DIRS 的原因：这两个脚本必须随版本更新 —— 补丁载荷 = versions/<v>/app，
+  // 不进核心目录就会「换了台机器/重装了引擎 → 找不到 seedvc_service.py」。
+  // 运行时由 src/engine-bootstrap.js 把它们同步到 <安装根>/engines/seed-vc/。
+  'seed-vc',
   'snowluma', 'node_modules',
 ];
 const CORE_FILES = ['package.json', 'package-lock.json', 'README.md', 'LICENSE', '.gitignore'];
@@ -91,6 +97,10 @@ function coreFilter(src) {
   const top = rel.split('/')[0];
   if (rel === top && SKIP_ROOT.has(top)) return false;          // 只砍根级同名目录
   if (rel.startsWith('node_modules/.cache')) return false;
+  // seed-vc/ 只带脚本：state/ 是运行态（vc-target.json、pid、日志），
+  // checkpoint 与 venv 在 seed-vc-app 里，不该被核心包顺手捎上。
+  if (/^seed-vc\/(state|__pycache__)(\/|$)/.test(rel)) return false;
+  if (/^seed-vc\/.*\.(pyc|log)$/i.test(rel)) return false;
 
   if (rel === 'snowluma' || rel.startsWith('snowluma/')) return napcatFilter(rel, base, src);
   return true;

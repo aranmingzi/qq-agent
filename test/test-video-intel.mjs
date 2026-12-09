@@ -17,7 +17,8 @@ const {
   findVideoUrl, normalizeVideoUrl, parseBiliRef, mmss,
   aggregateDanmaku, chapterText, pickSubtitleTrack, vttToText, json3ToText,
   buildDigest, videoConfig, isQuietHour, canAutoWatch, noteAutoWatch,
-  fetchIntel, watchVideo, videoSupportSummary, readVideoCache
+  fetchIntel, watchVideo, videoSupportSummary, readVideoCache,
+  storyboardPlan, normalizeZoomRange
 } = await import('../src/video-intel.js');
 
 console.log('\n[视频] 找链接');
@@ -35,9 +36,11 @@ ok('裸 BV 号（群里最常见的分享形态）', () => {
   assert.equal(r?.bare, true);
   assert.equal(r?.url, 'https://www.bilibili.com/video/BV1GJ411x7h7');
 });
-ok('中文标点贴着链接也不会被吞进去', () => {
+ok('中文标点和卡片右括号贴着链接也不会被吞进去', () => {
   const r = findVideoUrl('看看这个：https://www.bilibili.com/video/BV1GJ411x7h7，超好笑');
   assert.equal(r?.url, 'https://www.bilibili.com/video/BV1GJ411x7h7');
+  const r2 = findVideoUrl('[卡片消息：哔哩哔哩 — 标题 链接=https://b23.tv/vhOXTtc]');
+  assert.equal(r2?.url, 'https://b23.tv/vhOXTtc');
 });
 ok('YouTube / 抖音', () => {
   assert.equal(findVideoUrl('https://www.youtube.com/watch?v=abc')?.url, 'https://www.youtube.com/watch?v=abc');
@@ -265,6 +268,92 @@ ok('一句话说明里同时提到 B站和字幕的限制', () => {
 ok('缓存文件读不出来是空对象而不是崩', () => {
   const c = readVideoCache();
   assert.equal(typeof c, 'object');
+});
+
+console.log('\n[视频] 分镜图规划（storyboardPlan）');
+ok('时长未知给单格兜底', () => {
+  const p = storyboardPlan(0);
+  assert.equal(p.length, 1);
+  assert.equal(p[0].cells.length, 1);
+  assert.deepEqual(p[0].cells[0], { from: 0, to: 0 });
+});
+ok('短视频一张图装得下', () => {
+  const p = storyboardPlan(136, { cells: 16, secondsPerCell: 60 });
+  assert.equal(p.length, 1);
+  assert.equal(p[0].cells.length, 3);
+  assert.equal(p[0].cells[0].from, 136 * 0.03);
+  assert.ok(Math.abs(p[0].cells.at(-1).to - 136 * 0.97) <= 1);
+});
+ok('格子之间无缝隙（覆盖完整）', () => {
+  for (const dur of [300, 600, 900, 3600, 7200]) {
+    const p = storyboardPlan(dur, { cells: 8, maxSheets: 4 });
+    const flat = p.flatMap((s) => s.cells);
+    for (let i = 1; i < flat.length; i++) {
+      assert.ok(Math.abs(flat[i].from - flat[i - 1].to) <= 1, `dur=${dur} 格 ${i} 有缝隙`);
+    }
+    assert.ok(flat[0].from <= dur * 0.05, `dur=${dur} 首格没躲片头`);
+    assert.ok(flat.at(-1).to >= dur * 0.9, `dur=${dur} 尾格没盖到片尾`);
+  }
+});
+ok('maxSheets 硬约束（长视频不无限铺格）', () => {
+  const p = storyboardPlan(7200, { cells: 16, secondsPerCell: 60, maxSheets: 4 });
+  assert.equal(p.length, 4);
+  for (const s of p) assert.ok(s.cells.length <= 16);
+});
+ok('尾张太瘪时补齐到整张（9+1 变 9+9 的修正）', () => {
+  const p = storyboardPlan(600, { cells: 8, maxSheets: 4, secondsPerCell: 60 });
+  assert.equal(p.length, 2);
+  assert.equal(p[0].cells.length + p[1].cells.length, 18);
+});
+
+console.log('\n[视频] zoom 秒段归一化（normalizeZoomRange）');
+ok('正常区间', () => {
+  const r = normalizeZoomRange(10, 40);
+  assert.equal(r.ok, true);
+  assert.equal(r.from, 10);
+  assert.equal(r.to, 40);
+  assert.equal(r.truncated, false);
+});
+ok('超过 60 秒截断到 60 秒', () => {
+  const r = normalizeZoomRange(100, 300);
+  assert.equal(r.ok, true);
+  assert.equal(r.to - r.from, 60);
+  assert.equal(r.truncated, true);
+});
+ok('to<=from、非数字都拒；负起点钳到 0（用户说"从头看"）', () => {
+  assert.equal(normalizeZoomRange(30, 30).ok, false);
+  assert.equal(normalizeZoomRange(40, 10).ok, false);
+  assert.equal(normalizeZoomRange('a', 20).ok, false);
+  assert.equal(normalizeZoomRange(NaN, 10).ok, false);
+  const neg = normalizeZoomRange(-5, 10);
+  assert.equal(neg.ok, true);
+  assert.equal(neg.from, 0);
+});
+ok('知道时长时起点越界拒掉', () => {
+  assert.equal(normalizeZoomRange(300, 320, 120).ok, false);
+  assert.equal(normalizeZoomRange(60, 90, 120).ok, true);
+});
+ok('区间过窄时至少保留 1 秒', () => {
+  const r = normalizeZoomRange(10, 10.2);
+  assert.equal(r.ok, true);
+  assert.ok(r.to > r.from);
+});
+
+console.log('\n[视频] 摘要里的画面段（分镜图与 zoom 标签）');
+ok('分镜图 label 带张数', () => {
+  const d = buildDigest({ title: 'T', materials: ['标题'], frames: { text: '画面描述', sheets: 2 } }, { maxChars: 6000 });
+  assert.match(d, /分镜图 2 张/);
+});
+ok('zoom label 带秒段', () => {
+  const d = buildDigest({ title: 'T', materials: ['标题'], frames: { text: '放大描述', count: 6, zoom: { from: 60, to: 75 } } }, { maxChars: 6000 });
+  assert.match(d, /画面放大/);
+  assert.match(d, /1:00/);
+});
+ok('分镜图张数越多画面段预算越大（400 + 1000×sheets）', () => {
+  const one = buildDigest({ title: 'T', materials: ['标题'], frames: { text: 'x'.repeat(3000), sheets: 1 } }, { maxChars: 6000 });
+  const four = buildDigest({ title: 'T', materials: ['标题'], frames: { text: 'x'.repeat(3000), sheets: 4 } }, { maxChars: 6000 });
+  const capOf = (d) => (d.match(/x/g) || []).length;
+  assert.ok(capOf(four) > capOf(one), `4 张的预算该比 1 张大：${capOf(four)} vs ${capOf(one)}`);
 });
 
 // ── 联网部分（VIDEO_LIVE=1 才跑）──────────────────────────────────────

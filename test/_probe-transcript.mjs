@@ -1,0 +1,12 @@
+import { transcribeVideo, transcriptSupportSummary, speechCharsPerMinute, planChunks } from '../src/video-transcript.js';
+const url = process.argv[2];
+const dur = Number(process.argv[3] || 0);
+console.log('说明:', transcriptSupportSummary());
+console.log('切法:', JSON.stringify(planChunks(dur, { chunkSec: 75, maxChunks: 40 }).length), '片');
+const t0 = Date.now();
+const r = await transcribeVideo(url, { duration: dur, log: (m) => console.log('LOG', m) });
+console.log('ok:', r.ok, '| error:', r.error, '| chunks:', r.chunks, '| 字数:', r.text.length, '| 密度:', r.density.toFixed(1));
+console.log('missing:', r.missing.join(' | '));
+console.log('洗掉:', r.dropped.join('、'));
+console.log('耗时:', ((Date.now() - t0) / 1000).toFixed(1) + 's');
+console.log('=== 时间轴 ===\n' + r.timeline.slice(0, 2000));

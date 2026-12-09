@@ -8,9 +8,10 @@ import os from 'node:os';
 import path from 'node:path';
 
 import {
-  EMOTIONS, DEFAULTS, VibeStore, collectSignals, decayBlend, detectSay,
+  EMOTIONS, DEFAULTS, VibeStore, blendAxes, emotionAxes, collectSignals, decayBlend, detectSay,
   driftLayers, gapTier, humanGap, isFaceOnly, ledgerFacts, lowMoodDetail, lowMoodOf,
-  renderVibe, settingsOf, vibeKey, LOW_MOOD_STRONG, LOW_MOOD_WEAK
+  renderVibe, settingsOf, vibeKey, LOW_MOOD_STRONG, LOW_MOOD_WEAK,
+  decaySocial, socialDrift, renderSocial
 } from '../src/vibe.js';
 
 const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qqagent-vibe-'));
@@ -237,6 +238,85 @@ try {
   assert.strictEqual(settingsOf({ 乱写: 1 }).乱写, undefined, '不认识的键不该混进设置');
   assert.strictEqual(settingsOf({ halfLifeMin: 0 }).halfLifeMin, 0, '用户显式写的值要尊重');
   ok('配置容错：缺省值、关开关、脏键、显式 0 都处理了');
+
+  // ── 10. 二维坐标（valence × arousal）───────────────────────────────────────
+  for (const [name, e] of Object.entries(EMOTIONS)) {
+    assert.ok(e.axes && Number.isFinite(e.axes.valence) && Number.isFinite(e.axes.arousal), `${name} 缺二维坐标 axes`);
+    assert.ok(e.axes.valence >= -1 && e.axes.valence <= 1, `${name} valence 越界`);
+    assert.ok(e.axes.arousal >= 0 && e.axes.arousal <= 1, `${name} arousal 越界`);
+  }
+  ok('14 种情绪都带合法二维坐标（valence -1..1 / arousal 0..1）');
+
+  assert.deepStrictEqual(emotionAxes('开心'), { valence: 0.8, arousal: 0.6 });
+  assert.deepStrictEqual(emotionAxes('失落'), { valence: -0.6, arousal: 0.3 });
+  assert.deepStrictEqual(emotionAxes('不存在'), { valence: 0, arousal: 0 }, '未知名返回平静原点');
+  ok('单情绪坐标可取，未知名兜底平静原点');
+
+  assert.strictEqual(blendAxes([]), null, '空情绪返回 null');
+  assert.strictEqual(blendAxes([{ emotion: '委屈', intensity: 0.05 }], DEFAULTS), null, '低于显示阈值不硬造坐标');
+  assert.strictEqual(blendAxes([{ emotion: '心愿', intensity: 1 }], DEFAULTS), null, '全是脏情绪名返回 null');
+
+  const excited = blendAxes([{ emotion: '开心', intensity: 0.5 }, { emotion: '兴奋', intensity: 0.5 }], DEFAULTS);
+  const down = blendAxes([{ emotion: '失落', intensity: 0.5 }, { emotion: '累', intensity: 0.5 }], DEFAULTS);
+  assert.ok(excited && excited.arousal > down.arousal, '兴奋混合的唤醒度应高于低落混合');
+  assert.ok(excited.valence > 0 && down.valence < 0, '愉悦度方向：兴奋为正、低落为负');
+  assert.ok(excited.energy > 0.8 && down.energy < 0.7, '能量 = 合成向量长度，兴奋高、低落低');
+
+  const single = blendAxes([{ emotion: '开心', intensity: 0.3 }], DEFAULTS);
+  assert.ok(Math.abs(single.valence - 0.8) < 1e-9 && Math.abs(single.arousal - 0.6) < 1e-9, '单情绪=其坐标');
+  ok('blendAxes：空/脏/阈值以下返回 null，混合情绪能合成连续坐标');
+
+  // ── 11. 精力 / 社交意愿（第三维，默认关）────────────────────────────────
+  // 这段锁的是"默认一个字都不许多说"：开关没打开时，新维度对提示词的影响必须为零，
+  // 否则升级完所有群的行为都会变，而配置里什么都没写。
+  assert.strictEqual(settingsOf({}).sociability, false, '默认必须是关的');
+  assert.strictEqual(settingsOf({ sociability: true }).sociability, true, '显式开要认');
+  assert.strictEqual(renderSocial({ energy: 0.9, sociability: 0.1 }, DEFAULTS), '', '关着的时候一个字都不返回');
+  assert.strictEqual(renderSocial({ energy: 0.9, sociability: 0.1 }, null), '', '设置缺失也不能瞎说');
+  ok('精力/社交意愿默认关：开关没开时对提示词零影响');
+
+  // 偏离 0.5 不够 0.15 就别说 —— "正常"说出来等于噪音。
+  const onSet = settingsOf({ sociability: true });
+  assert.strictEqual(renderSocial({ energy: 0.55, sociability: 0.45 }, onSet), '', '在正常区间内不该有这一段');
+  const lowMoodSocial = renderSocial({ energy: 0.3, sociability: 0.2 }, onSet);
+  assert.ok(lowMoodSocial.includes('不太想接话') && lowMoodSocial.includes('有点乏'), '低精力低意愿要说出来');
+  assert.ok(!lowMoodSocial.includes('想聊') && !lowMoodSocial.includes('精神头足'), '不能同时说想聊');
+  const highSocial = renderSocial({ energy: 0.9, sociability: 0.9 }, onSet);
+  assert.ok(highSocial.includes('想聊') && highSocial.includes('精神头足'), '高精力高意愿要说出来');
+  assert.ok(highSocial.includes('别趁机刷屏') && highSocial.includes('别抢别人的话'), '两档都要带"别"的分寸');
+  ok('只在高/低两档说话，且每档都带一条"别"');
+
+  // 衰减回归 0.5，不是回归 0 —— 睡一觉就缓过来了，不会永久乏。
+  const decayed = decaySocial({ energy: 0.0, sociability: 1.0 }, NOW - 90 * 60000, NOW);
+  assert.ok(Math.abs(decayed.energy - 0.25) < 1e-6, `精力半衰期 90 分钟：0 → 0.25（实际 ${decayed.energy}）`);
+  assert.ok(Math.abs(decayed.sociability - 0.75) < 1e-6, `社交意愿 1 → 0.75（实际 ${decayed.sociability}）`);
+  const fresh = decaySocial({ energy: 0.2, sociability: 0.8 }, NOW, NOW);
+  assert.deepStrictEqual(fresh, { energy: 0.2, sociability: 0.8 }, '没到时间不该动');
+  const dirty = decaySocial({ energy: 'x', sociability: null }, NOW, NOW);
+  assert.deepStrictEqual(dirty, { energy: 0.5, sociability: 0.5 }, '脏数据落回中性');
+  ok('衰减回归 0.5（不是回归 0）：乏劲儿会缓过来，脏数据落中性');
+
+  assert.deepStrictEqual(socialDrift(null), { energy: 0, sociability: 0 }, '没有信号就不动');
+  const burst = socialDrift({ hisBurst: 4 });
+  assert.ok(burst.energy > 0 && burst.sociability > 0, '他连发几条：精神和意愿都涨');
+  const quiet = socialDrift({ shortEligible: true, hisShort: 3, lowMood: '累死' });
+  assert.ok(quiet.energy < 0 && quiet.sociability < 0, '他回得短又状态差：不想接话');
+  assert.ok(Math.abs(quiet.sociability) > Math.abs(quiet.energy), '掉接话意愿比掉精力更狠');
+  ok('socialDrift：连发涨、敷衍+低落降，且降的是意愿而不是精神');
+
+  // 存储层：两个半衰期各记各的时间。情绪刷新不能把"乏"清零。
+  const fileS = path.join(tempDir, 'vibe-social.json');
+  const stS = new VibeStore(fileS);
+  stS.observeSocial('g|1', { energy: -0.4, sociability: -0.3 }, { now: NOW, settings: onSet });
+  const afterSocial = stS.get('g|1', NOW, onSet);
+  assert.ok(afterSocial.social.energy < 0.5 && afterSocial.social.sociability < 0.5, '增量要落盘');
+  stS.observe('g|1', [{ emotion: '开心', intensity: 0.4 }], '他夸你', { now: NOW, settings: onSet });
+  const afterMood = stS.get('g|1', NOW, onSet);
+  assert.ok(afterMood.social.energy < 0.5, '更新情绪不能把精力清零');
+  assert.ok(afterMood.blend.length === 1 && afterMood.blend[0].emotion === '开心', '情绪照常写入');
+  const offState = stS.observeSocial('g|2', { energy: -1 }, { now: NOW, settings: DEFAULTS });
+  assert.deepStrictEqual(offState, { energy: 0.5, sociability: 0.5 }, '关着的时候不落盘、返回中性');
+  ok('存储层：情绪与精力分开计时，关着时不写盘');
 
   console.log(`\n人设回路自检通过：${n} 组断言`);
 } finally {

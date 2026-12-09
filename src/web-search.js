@@ -66,6 +66,46 @@ export async function webSearch(query) {
   return bingSearch(clean);
 }
 
+/**
+ * 统一搜索入口（按 config.webSearch.provider 选后端）。
+ *
+ * 为什么要把这段从 tools.js 搬进来：多平台查人查梗（platform-search.js）的兜底也要
+ * 走同一个 provider 策略 —— 不然 Bing 路径和 AnySearch 路径会各写一份，配额/回退规则迟早跑偏。
+ *
+ * @param {string} query
+ * @param {{maxResults?:number}} o
+ * @returns {Promise<{query:string, results:object[], engine?:string}>}
+ * @throws  {Error} AnySearch 独占模式下没有结果时抛错（带 code='ANYSEARCH_EMPTY'，好让工具层原文回话）
+ */
+export async function searchWeb(query, { maxResults = 8 } = {}) {
+  const q = sanitizeQuery(query);
+  if (!q) throw new Error('查询词为空');
+  const provider = String(getConfig().webSearch?.provider || 'auto').toLowerCase();
+
+  // bing：直接走 Bing 网页抓取
+  if (provider === 'bing') {
+    const r = await bingSearch(q);
+    return { ...r, engine: 'bing' };
+  }
+  // anysearch：只用 AnySearch（失败则如实报错，不回退）
+  if (provider === 'anysearch') {
+    const any = await anysearchSearch(q, { maxResults });
+    if (any && any.results.length) return any;
+    const e = new Error('AnySearch 没有返回结果（可能 key 未配置或额度用尽）。可在设置 → 模型 API → 联网搜索里切换搜索引擎。');
+    e.code = 'ANYSEARCH_EMPTY';
+    throw e;
+  }
+  // auto（默认）：有 key 优先 AnySearch，失败自动回退 Bing
+  try {
+    const any = await anysearchSearch(q, { maxResults });
+    if (any && any.results.length) return any;
+  } catch {
+    // AnySearch 失败（429/超时等）→ 回退 Bing
+  }
+  const r = await bingSearch(q);
+  return { ...r, engine: 'bing' };
+}
+
 /** 抓取网页正文（走 safe-fetch 的 SSRF 全防护）。 */
 export async function webFetch(url) {
   const result = await safeFetch(url);

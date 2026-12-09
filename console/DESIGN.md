@@ -2,7 +2,7 @@
 
 ## 0. 背景与边界
 
-现有 QQ Agent 后台的 UI 在 `C:\QQagent\ui`，是原生 HTML/CSS/JS（`app.js` + `schema.js` + `style.css`），数据与行为来自 `src/app.js` 暴露的 `/api/*`。本次按任务要求使用 React + TypeScript + Tailwind + Radix + Lucide 重构，因此新建了独立的 `qqagent-console`，**没有修改原 Electron 应用或原生 UI**。
+现有 QQ Agent 后台的 UI 在 `C:\QQAgent\ui`，是原生 HTML/CSS/JS（`app.js` + `schema.js` + `style.css`），数据与行为来自 `src/app.js` 暴露的 `/api/*`。本次按任务要求使用 React + TypeScript + Tailwind + Radix + Lucide 重构，因此新建了独立的 `qqagent-console`，**没有修改原 Electron 应用或原生 UI**。
 
 - 保留的后端契约：`/api/status`、`/api/sessions`、`/api/sessions/:id`、`/api/moods`、`/api/moods/reset`、`/api/config`、`/api/presets`、`/api/presets/apply`、`/api/chats`、`/api/capabilities`、`/api/snowluma/*`、`/api/pause`、`/api/restart` 等。
 - 页面、组件、Token 与状态均在 React 侧重建；没有改后端、没有改数据库、没有改权限规则。

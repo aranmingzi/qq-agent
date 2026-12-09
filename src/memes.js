@@ -88,6 +88,17 @@ export function searchMemes(keyword, { file = DEFAULT_FILE, limit = 5 } = {}) {
   return { query, results, found: results.length > 0 };
 }
 
+/**
+ * 列出**已确认**的群梗，供"当前对话里出现了哪些词"的机械匹配用（jargon.js）。
+ *
+ * ⚠️ 和 searchMemes 一样只读正式库 —— 候选池永不出现在这里，这是本文件的立身之本。
+ * limit=0 表示不限（调用方自己控制截断）。
+ */
+export function listMemes({ file = DEFAULT_FILE, limit = 0 } = {}) {
+  const all = loadEntries(file).map(cleanEntry).filter((e) => e.key);
+  return limit > 0 ? all.slice(0, Math.max(1, Number(limit) || 1)) : all;
+}
+
 // ── 候选池 ───────────────────────────────────────────────────────────────
 
 function loadPending(file) {

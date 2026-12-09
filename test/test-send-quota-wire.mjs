@@ -47,7 +47,7 @@ async function ok(name, fn) {
   console.log('  ✓', name);
 }
 
-const GROUP = 'group:20000005';
+const GROUP = 'group:10000007';
 const FULL = { unlimited: false, window: 'minute', limit: 4, used: 4, remaining: 0, resetInMs: 30000 };
 const FREE = { unlimited: false, window: 'minute', limit: 4, used: 1, remaining: 3, resetInMs: 0 };
 const NONE = { unlimited: true, window: null, limit: 0, used: 0, remaining: Infinity, resetInMs: 0 };

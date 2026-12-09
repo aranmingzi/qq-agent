@@ -33,9 +33,9 @@ console.log(`真实表情库：${entries.length} 条`);
 
 function bundle(kind, packs) {
   return buildUserBundle({
-    chatKey: kind === 'group' ? 'group:20000001' : 'private:10000001',
+    chatKey: kind === 'group' ? 'group:10000003' : 'private:10000001',
     kind,
-    chatId: kind === 'group' ? '20000001' : '10000001',
+    chatId: kind === 'group' ? '10000003' : '10000001',
     chatName: '测试群',
     store: fake.store,
     memory: fake.memory,

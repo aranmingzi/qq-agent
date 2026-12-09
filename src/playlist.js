@@ -20,6 +20,7 @@ import { getConfig, DATA_DIR } from './config.js';
 import { nameScore } from './song-router.js';
 import { scanCaches, defaultCacheRoots } from './bilibili-cache.js';
 import { probeMedia } from './media-tools.js';
+import { writeJsonAtomic } from './atomic-write.js';
 
 export const PLAYLIST_DIR = path.join(DATA_DIR, 'playlist');
 const LIB_FILE = path.join(PLAYLIST_DIR, 'library.json');
@@ -195,12 +196,9 @@ function readJson(file) {
   try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return null; }
 }
 
-function writeJsonAtomic(file, data) {
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  const tmp = `${file}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(data, null, 2), 'utf8');
-  fs.renameSync(tmp, file);
-}
+// P0-3：这里的本地 writeJsonAtomic 是**第三份**手写实现（json-store 一份、这份一份、
+// 另有 11 个文件各自内联），已删除，改用 src/atomic-write.js 的唯一实现。
+// 它原来是三份里唯一一份"连 rename 失败都不重试"的 —— Windows 上偶发丢写的概率最高。
 
 function loadOverrides() {
   const raw = readJson(OVR_FILE);

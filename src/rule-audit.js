@@ -77,12 +77,18 @@ export const RULES = [
   },
   {
     id: 'paren-aside',
-    probe: '不写括号动作或旁白',
-    name: '括号动作/旁白',
-    section: 'humanVoice',
-    quote: '【不写括号动作或旁白】不要写"（伸了个懒腰）"',
+    // 2026-11-08 下沉：这条**已经不在提示词里**了。原来 humanVoice 写着"不写（笑）（叹气）
+    // 这类括号动作"，实测拦不住（模型照写），现在改成出站闸门 src/paren-action.js 直接摘。
+    // probe 留空是刻意的：locateRules 会如实报"不在这次构建的提示词里"——
+    // 那正是"已下沉到代码"的正确状态。detect/target/sample 全部保留：
+    // 这一列从此量的是**闸门的兜底率**（正常情况下应该是 0%），
+    // 一旦抬头就说明闸门的判据漏了某种括号形态。
+    probe: '',
+    name: '括号动作/旁白（出站闸门）',
+    section: 'paren-action.js',
+    quote: 'src/paren-action.js stripParenActions()：出站前摘掉（笑）（叹气）这类括号动作',
     unit: 'bubble',
-    target: 1,
+    target: 0,
     detect: (t) => {
       const re = /[（(]([^）)]{1,16})[）)]/g;
       let m;
@@ -92,6 +98,7 @@ export const RULES = [
       }
       return false;
     },
+    // 样本仍用"带动作的原文"——闸门跑过之后这种气泡不该存在，坏样本必须被抓到。
     sample: { bad: '（伸了个懒腰）困了', good: '困了(≧▽≦)' }
   },
   {

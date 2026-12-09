@@ -1,5 +1,5 @@
 {
-  "at": "2026-10-19T16:40:15.184Z",
+  "at": "2026-11-05T13:29:28.727Z",
   "base": "http://127.0.0.1:3210",
   "checks": [
     {
@@ -15,7 +15,7 @@
     {
       "name": "读取真实会话列表",
       "ok": true,
-      "detail": "80"
+      "detail": "65"
     },
     {
       "name": "控制台无未处理的前端异常",
@@ -40,7 +40,7 @@
     {
       "name": "旧版 CSS/JS 走 /legacy/ 路由",
       "ok": true,
-      "detail": "http://127.0.0.1:3210/legacy/style.css?v=mvcf3hqr | http://127.0.0.1:3210/legacy/app.js?v=mvfek6fr"
+      "detail": "http://127.0.0.1:3210/legacy/style.css?v=mvcf3gbk | http://127.0.0.1:3210/legacy/app.js?v=mvnuqn28"
     }
   ]
 }

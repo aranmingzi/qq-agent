@@ -27,7 +27,11 @@ ok('① 每条规则都有 id / 名称 / 口径 / 目标 / 原文探针 / 样本
   for (const r of RULES) {
     assert.ok(r.id && !ids.has(r.id), `id 重复或缺失：${r.id}`);
     ids.add(r.id);
-    for (const k of ['name', 'unit', 'quote', 'probe']) assert.ok(r[k], `${r.id} 缺 ${k}`);
+    for (const k of ['name', 'unit', 'quote']) assert.ok(r[k], `${r.id} 缺 ${k}`);
+    // probe 允许空串（2026-11-08）：那是"这条规则已下沉到代码、不在提示词里"的明确标记，
+    // locateRules 会如实报 null、看板显示"规则不在提示词里"。但字段本身必须存在 ——
+    // undefined（忘写）和 ''（刻意留空）是两回事。
+    assert.ok(typeof r.probe === 'string', `${r.id} 缺 probe 字段（可为空串，但不能没有）`);
     assert.ok(['bubble', 'run', 'run-all', 'sticker'].includes(r.unit), `${r.id} 口径非法：${r.unit}`);
     assert.ok(Number.isFinite(Number(r.target)), `${r.id} 缺 target`);
     assert.ok(r.sample, `${r.id} 没有样本 —— 它的 0% 不可信`);

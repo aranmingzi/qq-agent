@@ -72,6 +72,36 @@ function othersOf(entries) {
  * @returns {{id: string, name: string, addressed: boolean}|null}
  *          addressed=true 表示这条消息确实是在叫它；false 表示只是"最后说话的人"
  */
+/**
+ * 「主人直接跟你说话」的判据（2026-10-31 实机，group:10000003）。
+ *
+ * 事故：主人打字「我要学习，你告诉我启示的知识就行了」——没有 @、没有引用、
+ * 也没叫名字。于是 addressee 判 NONE，primarySpeaker 回退成 addressed:false，
+ * 提示词连着写「这一批里**没有人在跟你说话**」+「你现在的身份是**旁听者**」。
+ * 她一边被主人直接提问、一边被告知"没人跟你说话"，最后只丢了两句预告就收尾。
+ *
+ * 判据（三个都要）：①这批最后说话的人是主人；②没有任何一条是冲着**别人**说的
+ * （主人在跟第三方讲话时不算在跟你说话）；③要么这批只有他这一条，要么他那句
+ * 明显在对你开口（第二人称 / 问句 / "帮我""给我""告诉"这类祈使）。
+ */
+const MASTER_DIRECT_RE = /[你您]|[？?]|帮我|帮你|给我|跟我说|告诉我|教我|讲讲|说说|写一|查一|看一眼|弄一|搞一|做一|来一/;
+
+function masterDirectHit(list, masterQQ) {
+  const master = String(masterQQ ?? '').trim();
+  if (!QQ_RE.test(master)) return null;
+  const last = list[list.length - 1];
+  if (!last || senderIdOf(last) !== master) return null;
+  // 主人在跟别人说话（@ 了别人 / 引用别人的话）→ 不是在叫你
+  for (const m of list) {
+    let info = null;
+    try { info = addresseeOf(m, {}); } catch { info = null; }
+    if (info && info.target === TARGET.OTHER) return null;
+  }
+  const text = String(last.text ?? '');
+  if (list.length > 1 && !MASTER_DIRECT_RE.test(text)) return null;
+  return { id: master, name: String(last.senderName || '').trim(), addressed: true, masterDirect: true };
+}
+
 export function primarySpeaker(entries, opts = {}) {
   const { kind, chatId } = opts || {};
   const list = othersOf(entries);
@@ -104,8 +134,17 @@ export function primarySpeaker(entries, opts = {}) {
     }
   }
   if (addressed) return { ...addressed, addressed: true };
+  // 没有任何人 @/叫我：但如果是主人在直接对我说话，那就不是"旁听"。
+  // 只在调用方显式传了 masterQQ 时才生效 —— 不传 = 行为与以前完全一致。
+  const direct = masterDirectHit(list, opts.masterQQ);
+  if (direct) return direct;
   if (last) return { ...last, addressed: false };
   return null;
+}
+
+/** 对外：这一批是不是"主人在直接跟我说话"（没有 @、没有叫名字也算）。 */
+export function masterDirectToMe(entries, masterQQ) {
+  return masterDirectHit(othersOf(entries), masterQQ);
 }
 
 /**

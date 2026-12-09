@@ -25,6 +25,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+import { writeJsonAtomic as writeJsonAtomicCore } from './atomic-write.js';
 
 /** 隔离文件的后缀前缀。`data/memes.json.corrupt-20261021-235900` */
 export const CORRUPT_TAG = '.corrupt-';
@@ -123,19 +124,12 @@ export function readJsonSafe(file, fallback = null, opts = {}) {
  * 原子写：先写 .tmp 再 rename。
  * 目的不是"更快"，是"进程被杀时不会留下半个 JSON" —— 而半个 JSON 正是上面
  * 需要隔离的那种坏文件。所有走 readJsonSafe 的数据都应该用它写。
+ *
+ * 2026-10-31（P0-3）：实现搬到 `src/atomic-write.js`，这里只转调，**保持签名不变**
+ * （13 个调用点全走这个入口，改了签名等于同时改 13 处，收益为零风险不为零）。
+ * 搬走的原因：这份实现虽然是对的，但它是"手写 17 份里的第 1 份"，
+ * 而另外 16 份没有它这三样东西 —— 只有一份才谈得上"每条纪律都被遵守"。
  */
 export function writeJsonAtomic(file, data, { pretty = 2 } = {}) {
-  const tmp = `${file}.${process.pid}.tmp`;
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  const body = JSON.stringify(data, null, pretty);
-  fs.writeFileSync(tmp, `${body}\n`, 'utf8');
-  try {
-    fs.renameSync(tmp, file);
-  } catch (error) {
-    // Windows 上目标文件被占用（杀软扫描 / 另一个句柄）时 rename 会 EPERM。
-    // 删掉目标再 rename 一次 —— 这时上面的留档已经发生过了，不会丢证据。
-    if (!['EPERM', 'EBUSY', 'EACCES'].includes(error?.code)) throw error;
-    try { fs.rmSync(file, { force: true }); } catch { /* 再试一次 */ }
-    fs.renameSync(tmp, file);
-  }
+  return writeJsonAtomicCore(file, data, { pretty });
 }

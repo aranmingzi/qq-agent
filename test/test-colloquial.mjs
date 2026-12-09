@@ -1,6 +1,6 @@
 // 口语化模块单元测试：验证只做安全改写、不误改语义、不删关键信息
 
-import { colloquialize, toSpeechText } from '../src/colloquial.js';
+import { colloquialize, toSpeechText, cleanSpeechRaw } from '../src/colloquial.js';
 
 let pass = 0;
 let fail = 0;
@@ -34,6 +34,15 @@ const long = '她沉默了很久，最终还是没有说出口，因为她不知
 const outLong = toSpeechText(long);
 assert('加了停顿（省略号）', outLong.includes('…'));
 assert('比原文更像口语', outLong.includes('没说出口'));
+
+console.log('── 语音净化（Markdown / 舞台动作 / URL / Emoji）──');
+assert('去 Markdown 与舞台动作括号', (() => {
+  const s = cleanSpeechRaw('**好呀**（笑）[叹气] *挥手* 看看 https://example.com/a 😊');
+  return s.includes('好呀') && s.includes('看看')
+    && !s.includes('**') && !s.includes('笑') && !s.includes('叹气')
+    && !s.includes('挥手') && !s.includes('http') && !s.includes('😊');
+})());
+assert('toSpeechText 不会把 [face:12] 念出来', !toSpeechText('早上好呀[face:12]！').includes('face'));
 
 console.log('── 长度上限保护 ──');
 const veryLong = '这是一个非常长的句子，'.repeat(50);

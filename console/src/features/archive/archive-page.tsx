@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowDown,
   ArrowLeft,
   Archive,
   CheckCheck,
-  ExternalLink,
+  HelpCircle,
   Inbox,
   RefreshCw,
   Search,
@@ -17,14 +18,17 @@ import type { ChatMessage, ChatSummary } from '@/types';
 import { api } from '@/lib/api';
 import { demoChatMessages, demoChats, demoMoods } from '@/lib/demo-data';
 import { chatLabel, formatDateTime, formatNumber } from '@/lib/format';
-import { isIntegratedConsole, openLegacyConsole } from '@/lib/integration';
 import { cn, sleep } from '@/lib/utils';
 import { useConsoleMode } from '@/providers/console-mode-provider';
+import { useGlobalPrivacy } from '@/providers/privacy-provider';
+import { useRealtimeEvent } from '@/providers/realtime-provider';
 import { useToast } from '@/providers/toast-provider';
 import { useMediaQuery } from '@/hooks/use-media-query';
 import { MoodBadge } from '@/components/mood-badge';
 import { EmptyState } from '@/components/empty-state';
 import { QqMessageText } from '@/components/qq-message-text';
+import { SensitiveText } from '@/components/sensitive-text';
+import { DecisionDrawer } from '@/features/chats/decision-drawer';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -54,6 +58,7 @@ function useArchive() {
   const [query, setQuery] = useState('');
   const [unreadOnly, setUnreadOnly] = useState(false);
   const autoSelected = useRef(false);
+  const messageReqId = useRef(0);
 
   const loadChats = useCallback(
     async (quiet = false) => {
@@ -101,9 +106,12 @@ function useArchive() {
   }, [chats, isDesktop, phase]);
 
   const loadMessages = useCallback(
-    async (chatKey: string) => {
-      setMessagePhase('loading');
-      setMessageError(null);
+    async (chatKey: string, quiet = false) => {
+      const reqId = ++messageReqId.current;
+      if (!quiet) {
+        setMessagePhase('loading');
+        setMessageError(null);
+      }
       try {
         let next: ChatMessage[];
         if (mode === 'demo') {
@@ -112,11 +120,16 @@ function useArchive() {
         } else {
           next = await api.chatMessages(chatKey, 200);
         }
+        if (reqId !== messageReqId.current) return;
         setMessages(next);
         setMessagePhase('ready');
+        setMessageError(null);
       } catch (cause) {
-        setMessagePhase('error');
-        setMessageError(cause instanceof Error ? cause.message : '消息加载失败');
+        if (reqId !== messageReqId.current) return;
+        if (!quiet) {
+          setMessagePhase('error');
+          setMessageError(cause instanceof Error ? cause.message : '消息加载失败');
+        }
       }
     },
     [mode],
@@ -124,8 +137,18 @@ function useArchive() {
 
   useEffect(() => {
     if (!selectedKey) return;
-    void loadMessages(selectedKey);
+    void loadMessages(selectedKey, false);
   }, [selectedKey, loadMessages]);
+
+  // 实时 SSE：有新消息或回复完成时静默同步当前聊天与列表（不闪骨架、不丢滚动位置）
+  useRealtimeEvent(['chat-update', 'session-end'], (payload) => {
+    if (mode !== 'live') return;
+    void loadChats(true);
+    const updatedKey = typeof payload.value === 'string' ? payload.value : '';
+    if (selectedKey && (!updatedKey || updatedKey === '*' || updatedKey === selectedKey)) {
+      void loadMessages(selectedKey, true);
+    }
+  });
 
   const filtered = useMemo(() => {
     const keyword = query.trim().toLowerCase();
@@ -152,11 +175,15 @@ function useArchive() {
     messages,
     messagePhase,
     messageError,
-    retryMessages: () => (selectedKey ? loadMessages(selectedKey) : Promise.resolve()),
+    retryMessages: (quiet = false) =>
+      selectedKey ? loadMessages(selectedKey, quiet) : Promise.resolve(),
     phase,
     error,
     refreshing,
-    reload: loadChats,
+    reload: (quiet = false) => {
+      if (selectedKey) void loadMessages(selectedKey, true);
+      return loadChats(quiet);
+    },
     query,
     setQuery,
     unreadOnly,
@@ -166,14 +193,90 @@ function useArchive() {
 
 export function ArchivePage() {
   const archive = useArchive();
+  const { enabled: privacyEnabled } = useGlobalPrivacy();
   const toast = useToast();
   const [pending, setPending] = useState<'wake' | 'read' | 'send' | ''>('');
   const [wakeOpen, setWakeOpen] = useState(false);
   const [readOpen, setReadOpen] = useState(false);
   const [sendOpen, setSendOpen] = useState(false);
   const [sendText, setSendText] = useState('');
+  const [decisionOpen, setDecisionOpen] = useState(false);
+  const scrollContainerRef = useRef<HTMLDivElement>(null);
+  const stickToBottomRef = useRef(true);
+  const smoothScrollingRef = useRef(false);
+  const smoothTimerRef = useRef<number | null>(null);
+  const [isAtBottom, setIsAtBottom] = useState(true);
 
   const current = archive.selectedChat;
+
+  const scrollToBottom = useCallback((behavior: ScrollBehavior = 'auto') => {
+    const node = scrollContainerRef.current;
+    if (!node) return;
+    if (smoothTimerRef.current !== null) {
+      window.clearTimeout(smoothTimerRef.current);
+      smoothTimerRef.current = null;
+    }
+    if (behavior === 'smooth') {
+      smoothScrollingRef.current = true;
+      node.scrollTo({ top: node.scrollHeight, behavior: 'smooth' });
+      smoothTimerRef.current = window.setTimeout(() => {
+        smoothScrollingRef.current = false;
+        smoothTimerRef.current = null;
+      }, 600);
+    } else {
+      smoothScrollingRef.current = false;
+      node.scrollTop = node.scrollHeight;
+    }
+    stickToBottomRef.current = true;
+    setIsAtBottom(true);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (smoothTimerRef.current !== null) window.clearTimeout(smoothTimerRef.current);
+    };
+  }, []);
+
+  // 切换会话时重置为贴底模式，直接展示最新消息
+  useEffect(() => {
+    smoothScrollingRef.current = false;
+    stickToBottomRef.current = true;
+    setIsAtBottom(true);
+  }, [archive.selectedKey]);
+
+  // 消息加载完成或新消息到达时，如果处于贴底状态则自动滚到底部显示最新消息
+  useLayoutEffect(() => {
+    if (archive.messagePhase !== 'ready' || !stickToBottomRef.current) return;
+    const node = scrollContainerRef.current;
+    if (!node) return;
+    node.scrollTop = node.scrollHeight;
+    const rafId = window.requestAnimationFrame(() => {
+      if (stickToBottomRef.current && scrollContainerRef.current) {
+        scrollContainerRef.current.scrollTop = scrollContainerRef.current.scrollHeight;
+      }
+    });
+    return () => window.cancelAnimationFrame(rafId);
+  }, [archive.selectedKey, archive.messagePhase, archive.messages]);
+
+  const handleMessageScroll = useCallback(() => {
+    const node = scrollContainerRef.current;
+    if (!node) return;
+    const distance = node.scrollHeight - node.scrollTop - node.clientHeight;
+    const nearBottom = distance <= 48;
+    if (smoothScrollingRef.current) {
+      if (nearBottom) {
+        smoothScrollingRef.current = false;
+        if (smoothTimerRef.current !== null) {
+          window.clearTimeout(smoothTimerRef.current);
+          smoothTimerRef.current = null;
+        }
+      } else {
+        return;
+      }
+    }
+    stickToBottomRef.current = nearBottom;
+    setIsAtBottom((prev) => (prev === nearBottom ? prev : nearBottom));
+  }, []);
 
   const runWake = async () => {
     if (!current) return;
@@ -257,7 +360,7 @@ export function ArchivePage() {
       });
       setSendOpen(false);
       setSendText('');
-      await archive.retryMessages();
+      stickToBottomRef.current = true;
       await archive.reload(true);
     } catch (error) {
       toast({
@@ -410,15 +513,19 @@ export function ArchivePage() {
                       )}
                     >
                       {active ? (
-                        <span className="absolute bottom-2.5 left-0 top-2.5 w-[3px] rounded-r-full bg-primary" />
+                        <span className="absolute bottom-2.5 left-0 top-2.5 w-[3px] rounded-r-full bg-accent" />
                       ) : null}
                       <div className="flex items-center justify-between gap-3">
                         <span className="flex min-w-0 items-center gap-2">
                           <span className="truncate text-[13.5px] font-semibold text-foreground">
-                            {chatLabel(chat.chatKey)}
+                            <SensitiveText
+                              value={chatLabel(chat.chatKey)}
+                              stableKey={chat.chatKey}
+                              kind={chat.chatKey.startsWith('group:') ? 'group' : 'friend'}
+                            />
                           </span>
                           {chat.unread > 0 ? (
-                            <span className="rounded-full bg-primary px-1.5 py-px text-[9.5px] font-medium text-white">
+                            <span className="rounded-full bg-accent px-1.5 py-px text-[9.5px] font-medium text-accent-foreground">
                               {chat.unread}
                             </span>
                           ) : null}
@@ -431,7 +538,11 @@ export function ArchivePage() {
                           chat.lastText ? 'text-muted' : 'italic text-muted/60',
                         )}
                       >
-                        {chat.lastText || '（空）'}
+                        {chat.lastText ? (
+                          <SensitiveText value={chat.lastText} mode="message" />
+                        ) : (
+                          '（空）'
+                        )}
                       </p>
                       <div className="mt-2 flex items-center gap-2 text-[10.5px] text-muted">
                         <span className="tabular-nums">{formatNumber(chat.total)} 条</span>
@@ -511,20 +622,32 @@ export function ArchivePage() {
                 <div className="min-w-0 flex-1">
                   <div className="flex flex-wrap items-center gap-2">
                     <h2 className="truncate text-[15px] font-semibold text-foreground">
-                      {chatLabel(archive.selectedChat?.chatKey ?? '')}
+                      <SensitiveText
+                        value={chatLabel(archive.selectedChat?.chatKey ?? '')}
+                        stableKey={archive.selectedChat?.chatKey}
+                        kind={archive.selectedChat?.chatKey.startsWith('group:') ? 'group' : 'friend'}
+                      />
                     </h2>
                     <MoodBadge mood={archive.selectedChat?.mood} />
-                    <Badge variant="outline">消息存档</Badge>
                     {(archive.selectedChat?.unread ?? 0) > 0 ? (
                       <Badge variant="warning">{archive.selectedChat?.unread} 条未读</Badge>
                     ) : null}
                   </div>
                   <p className="mt-0.5 text-[11px] text-muted">
                     共 {formatNumber(archive.selectedChat?.total ?? 0)} 条消息 · 本次加载{' '}
-                    {archive.messages.length} 条 · JSON 持久化
+                    {archive.messages.length} 条
                   </p>
                 </div>
                 <div className="flex shrink-0 flex-wrap items-center justify-end gap-1.5">
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => setDecisionOpen(true)}
+                    title="查看 TA 在这个群里刚才为什么回或没回"
+                  >
+                    <HelpCircle className="h-3.5 w-3.5 text-accent" />
+                    为什么回/没回
+                  </Button>
                   <Button
                     variant="secondary"
                     size="sm"
@@ -556,68 +679,93 @@ export function ArchivePage() {
               </div>
             </div>
 
-            <div className="scrollbar-thin min-h-0 flex-1 overflow-y-auto">
-              <div className="mx-auto w-full max-w-[820px] space-y-3 px-4 py-5 lg:px-8">
-                {archive.messages.length ? (
-                  archive.messages.map((message) => (
-                    <div
-                      key={message.mid || message.id}
-                      className={cn('flex', message.self ? 'justify-end' : 'justify-start')}
-                    >
+            <div className="relative min-h-0 flex-1">
+              <div
+                ref={scrollContainerRef}
+                onScroll={handleMessageScroll}
+                data-testid="archive-message-scroll"
+                className="scrollbar-thin h-full overflow-y-auto"
+              >
+                <div className="mx-auto w-full max-w-[820px] space-y-3 px-4 py-5 lg:px-8">
+                  {archive.messages.length ? (
+                    archive.messages.map((message) => (
                       <div
-                        className={cn(
-                          'max-w-[82%] rounded-lg border px-3.5 py-2.5',
-                          message.self
-                            ? 'border-primary/15 bg-primary-soft/60'
-                            : 'border-border bg-surface shadow-card',
-                        )}
+                        key={message.mid || message.id}
+                        className={cn('flex', message.self ? 'justify-end' : 'justify-start')}
                       >
-                        <div className="mb-1 flex items-center gap-2 text-[10px] text-muted">
-                          <span className="font-medium text-foreground/75">
-                            {message.senderName}
-                          </span>
-                          <time className="tabular-nums" dateTime={new Date(message.ts).toISOString()}>
-                            {formatDateTime(message.ts)}
-                          </time>
-                          {message.reply ? (
-                            <span className="rounded bg-surface-muted px-1">引用</span>
-                          ) : null}
+                        <div
+                          className={cn(
+                            'max-w-[82%] rounded-2xl border px-3.5 py-2.5',
+                            message.self
+                              ? 'rounded-tr-sm border-accent/20 bg-accent-soft/65'
+                              : 'rounded-tl-sm border-border bg-surface shadow-card',
+                          )}
+                        >
+                          <div className="mb-1 flex items-center gap-2 text-[10px] text-muted">
+                            <span className="font-medium text-foreground/75">
+                              <SensitiveText
+                                value={message.senderName}
+                                stableKey={message.senderId || message.senderName}
+                                kind={message.self ? 'account' : 'friend'}
+                              />
+                            </span>
+                            <time className="tabular-nums" dateTime={new Date(message.ts).toISOString()}>
+                              {formatDateTime(message.ts)}
+                            </time>
+                            {message.reply ? (
+                              <span className="rounded bg-surface-muted px-1">引用</span>
+                            ) : null}
+                          </div>
+                          {privacyEnabled ? (
+                            <SensitiveText
+                              value={message.text || '（非文本消息）'}
+                              mode="message"
+                              className="text-[12.5px] leading-6"
+                            />
+                          ) : (
+                            <QqMessageText
+                              className="whitespace-pre-wrap break-words text-[12.5px] leading-6 text-foreground"
+                              text={message.text || '（非文本消息）'}
+                            />
+                          )}
                         </div>
-                        <QqMessageText
-                          className="whitespace-pre-wrap break-words text-[12.5px] leading-6 text-foreground"
-                          text={message.text || '（非文本消息）'}
-                        />
                       </div>
-                    </div>
-                  ))
-                ) : (
-                  <EmptyState
-                    icon={Inbox}
-                    title="这个会话还没有消息"
-                    description="消息归档后会显示在这里。"
-                    compact
-                  />
-                )}
+                    ))
+                  ) : (
+                    <EmptyState
+                      icon={Inbox}
+                      title="这个会话还没有消息"
+                      description="消息归档后会显示在这里。"
+                      compact
+                    />
+                  )}
+                </div>
               </div>
+              {!isAtBottom && archive.messages.length > 0 ? (
+                <button
+                  type="button"
+                  onClick={() => scrollToBottom('smooth')}
+                  className="focus-ring absolute bottom-4 right-5 inline-flex items-center gap-1.5 rounded-full border border-border bg-surface/95 px-3 py-1.5 text-[11.5px] font-medium text-foreground shadow-floating backdrop-blur transition-colors hover:bg-surface-muted"
+                >
+                  <ArrowDown className="h-3.5 w-3.5 text-accent" />
+                  回到最新
+                </button>
+              ) : null}
             </div>
 
             <div className="flex shrink-0 items-center justify-center gap-1.5 border-t border-border px-4 py-2 text-[10.5px] text-muted">
               <ShieldCheck className="h-3 w-3" />
-              消息内容只读；唤醒 / 标记已读 / 测试发送都是显式写操作
-              {isIntegratedConsole() ? (
-                <button
-                  type="button"
-                  onClick={openLegacyConsole}
-                  className="focus-ring ml-2 inline-flex items-center gap-1 rounded text-primary hover:underline"
-                >
-                  <ExternalLink className="h-3 w-3" />
-                  旧版存档
-                </button>
-              ) : null}
+              消息流实时同步；唤醒、标记已读与测试发送均需确认后才会执行
             </div>
           </div>
         )}
       </section>
+
+      <DecisionDrawer
+        open={decisionOpen}
+        onOpenChange={setDecisionOpen}
+        chatKey={archive.selectedKey}
+      />
 
       <ConfirmDialog
         open={wakeOpen}

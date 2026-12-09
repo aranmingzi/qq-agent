@@ -10,13 +10,16 @@
 
 不需要装 Node、不需要命令行，双击安装即可：
 
-**[QQagent-Setup-1.0.0.exe](https://github.com/aranmingzi/qq-agent/releases/download/v1.0.0/QQagent-Setup-1.0.0.exe)**（120 MB）
+**[QQagent-Setup-1.3.21.exe](https://github.com/aranmingzi/qq-agent/releases/download/v1.3.21/QQagent-Setup-1.3.21.exe)**（约 120 MB）
 
 - 装到当前用户目录（`%LOCALAPPDATA%\Programs\QQAgent`），默认**不需要管理员权限**；
 - 装完桌面和开始菜单有图标，配置与聊天记录存在安装目录的 `data\`，卸载默认保留；
 - 没做代码签名，第一次运行 Windows 会提示「未知发布者」——点「更多信息 → 仍要运行」即可，校验值见 Release 里的 `SHA256SUMS.txt`；
-- 一键安装 / 首次扫码 / 更新回滚 / 卸载 / 排错，全在安装包附带的 [README.html](https://github.com/aranmingzi/qq-agent/releases/download/v1.0.0/README.html) 里；
-- 免安装版：[QQagent-1.0.0-win.zip](https://github.com/aranmingzi/qq-agent/releases/download/v1.0.0/QQagent-1.0.0-win.zip)（173 MiB，解压即用）。
+- 一键安装 / 首次扫码 / 更新回滚 / 卸载 / 排错，全在安装包附带的 [README.html](https://github.com/aranmingzi/qq-agent/releases/download/v1.3.21/README.html) 里；
+- 免安装版：[QQagent-1.3.21-win.zip](https://github.com/aranmingzi/qq-agent/releases/download/v1.3.21/QQagent-1.3.21-win.zip)（约 170 MiB，解压即用）；
+- **版本化安装**：装出来的目录是 `runtime\`（共享运行时，219 MB 只一份）+ `versions\<版本>\app\`（每版约 10 MB）+ `launcher\`（启动器）+ 指针 `current.json`。升级只动 `versions\`，失败连续两次自动退回上一版 —— 旧版覆盖式安装每升一版都要重写 220 MB，现在一版 10 MB；
+- 启动走 `launcher\QQAgent.vbs`：先探已运行的实例 → 解析指针 → 起进程 → 轮询 `/api/health` 到真就绪才开窗。窗口不会先弹出来再白屏；
+- 想知道"这个包到底是哪份代码"：安装目录的 `BUILD-INFO.txt` 写了 git commit / 构建时间 / 载荷文件数（脏工作区会明确标 `dirty`）；出问题跑 `versions\<版本>\app\scripts\diag.mjs` 出一份只读取证报告（九节：环境/配置/启动失败计数/端口/数据健康/备份池/日志尾/安装布局/载荷完整性，不写运行态、不抄凭据；安装根里没有 node 时用 `runtime\electron\QQ Agent.exe` 加 `ELECTRON_RUN_AS_NODE=1` 跑同一份脚本）。
 
 安装包与本仓库同源（`tools/make-installer.mjs` 从本仓库的 `git` HEAD 出包），装出来的就是这份代码。
 
@@ -176,7 +179,7 @@ npm start          # Electron 桌面端
 - **表情包**：`list_stickers`、`get_sticker_image`、`sticker_note`、`collect_sticker`
 - **上下文**：`get_recent_messages`、`get_active_members`、`get_message_detail`
 - **图片输入（视觉模型）**：`get_message_images` —— 下载消息里的图片并以 `image_url`（data URL）注入模型。兼容性处理：tool 消息只带文本，图片以紧跟的 user 消息补发（兼容所有 OpenAI 兼容端点）。模型不支持图片时在设置里关掉"视觉"，工具自动移除。
-- **联网搜索**：`web_search`（Bing 中文，无需 API key）+ `web_fetch`（抓网页正文，完整 SSRF 防护：DNS 校验、IP 固定防 rebinding、手动跟重定向、限量读取）
+- **联网搜索**：`web_search`（Bing 中文，无需 API key；带 `platform` 时先查 B站/微博站内原帖，查不到再用 `site:` 兜底）+ `hot_board`（微博/知乎/B站/抖音热榜）+ `web_fetch`（抓网页正文，完整 SSRF 防护：DNS 校验、IP 固定防 rebinding、手动跟重定向、限量读取）
 - **记忆**：`memory_append/query/remove`、`report_feedback`、`finish`
 
 ## 测试（不碰真实 QQ / 真实模型）

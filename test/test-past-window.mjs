@@ -28,7 +28,7 @@ const line = (t) => ({ line: t, protect: false });
 
 // ── 会话类型与预算 ──────────────────────────────────────────────────────
 ok('会话类型只认前缀（group_ / private: 两种写法都认）', () => {
-  assert.strictEqual(chatKindOf('group_20000005'), 'group');
+  assert.strictEqual(chatKindOf('group_10000007'), 'group');
   assert.strictEqual(chatKindOf('group:123'), 'group');
   assert.strictEqual(chatKindOf('private_10000001'), 'private');
   assert.strictEqual(chatKindOf('private:10000001'), 'private');
@@ -444,8 +444,8 @@ ok('describePastWindow 会说清"截短了多少、省了多少字"', () => {
 ok('isPrivateChat：两种分隔符都认（文件名下划线 / chatKey 冒号）', () => {
   assert.strictEqual(isPrivateChat('private:10000001'), true);
   assert.strictEqual(isPrivateChat('private_10000001'), true);
-  assert.strictEqual(isPrivateChat('group:20000005'), false);
-  assert.strictEqual(isPrivateChat('group_20000005'), false);
+  assert.strictEqual(isPrivateChat('group:10000007'), false);
+  assert.strictEqual(isPrivateChat('group_10000007'), false);
   assert.strictEqual(isPrivateChat(''), false);
   assert.strictEqual(isPrivateChat('weird'), false);
 });
@@ -453,7 +453,7 @@ ok('isPrivateChat：两种分隔符都认（文件名下划线 / chatKey 冒号�
 // 6 处硬编码统一为 isPrivateChat 时的等价性钉子：
 // 对**现有的真实 chatKey**（冒号）取值必须与旧写法一字不差，否则就是改出了行为变化。
 ok('isPrivateChat 对冒号 chatKey 与旧写法 startsWith 完全等价', () => {
-  for (const k of ['private:10000001', 'group:20000005', 'private:123456789:tutor', '']) {
+  for (const k of ['private:10000001', 'group:10000007', 'private:123456789:tutor', '']) {
     assert.strictEqual(isPrivateChat(k), String(k).startsWith('private:'), k);
   }
   // 旧写法在下划线形状上会漏判 —— 这正是统一的价值（HTTP 端点可传任意字符串）

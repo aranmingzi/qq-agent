@@ -38,7 +38,7 @@ async function ok(name, fn) {
   console.log('  ✓', name);
 }
 
-const GROUP = 'group:20000005';
+const GROUP = 'group:10000007';
 const platform = { selfId: '99999', async sendText() { return { message_id: 'm1' }; } };
 // 库里的图：isStickerSendable 要求有本地副本或 http(s) 地址，所以必须带 url。
 const IMG = [{ id: 's1', url: 'https://example.com/a.png' }];

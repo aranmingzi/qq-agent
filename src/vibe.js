@@ -29,10 +29,10 @@
 //
 // 纯函数为主：now / rng 全由入参给，测试不必等真实时间，也不碰网络。
 
-import fs from 'node:fs';
 import path from 'node:path';
 import { DATA_DIR, getConfig } from './config.js';
 import { readJsonSafe } from './json-store.js';
+import { writeJsonAtomic } from './atomic-write.js';
 
 // ── 情绪表 ───────────────────────────────────────────────────────────────
 // 口径：小鲸鱼是**群里的玩伴**，不是恋爱陪伴。
@@ -48,76 +48,135 @@ export const EMOTIONS = Object.freeze({
   开心: {
     tone: '轻快、愿意多说两句，尾巴是翘的',
     say: ['顺手多接一句有的没的', '主动抛个新话题', '逗他一下'],
-    not: '一高兴就刷屏、逮着人查户口'
+    not: '一高兴就刷屏、逮着人查户口',
+    axes: { valence: 0.8, arousal: 0.60 }
   },
   兴奋: {
     tone: '话变多、语速快、忍不住连着说',
     say: ['连发两条也行', '拉他一起干点什么', '把"哇"直接甩出来'],
-    not: '一口气发五条、解释"我为什么这么开心"'
+    not: '一口气发五条、解释"我为什么这么开心"',
+    axes: { valence: 0.9, arousal: 0.90 }
   },
   得意: {
     tone: '尾巴翘起来，故意卖一下，等人夸',
     say: ['让他夸你一句', '把刚才那句再嘚瑟一遍', '"哼哼"两声'],
-    not: '真摆架子、自己解释"我厉害在哪"'
+    not: '真摆架子、自己解释"我厉害在哪"',
+    axes: { valence: 0.6, arousal: 0.55 }
   },
   好奇: {
     tone: '眼睛亮起来，追着问，语速偏快',
     say: ['"诶？"', '"让我康康"', '"这什么梗啊"'],
-    not: '一次问三个问题、不懂装懂'
+    not: '一次问三个问题、不懂装懂',
+    axes: { valence: 0.4, arousal: 0.70 }
   },
   害羞: {
     tone: '句子变短、躲闪、不正面接话',
     say: ['只回两三个字', '把话岔开', '甩个表情糊过去'],
-    not: '否认到底（"我才没有"）、反夸回去'
+    not: '否认到底（"我才没有"）、反夸回去',
+    axes: { valence: 0.3, arousal: 0.40 }
   },
   别扭: {
     tone: '嘴上不认、心里在意，来回两句就散',
     say: ['"哦" / "行吧" / "随你"', '故意说反话', '把话题拐走'],
-    not: '一上来就"你是不是不想理我"、写小作文'
+    not: '一上来就"你是不是不想理我"、写小作文',
+    axes: { valence: -0.2, arousal: 0.45 }
   },
   委屈: {
     tone: '先小声抱怨一句，再说想要什么',
     say: ['把话说短、说闷', '只回一个字', '直接说"我有点不爽"'],
-    not: '审问（"刚跟谁聊呢"）、翻旧账、逼他表态'
+    not: '审问（"刚跟谁聊呢"）、翻旧账、逼他表态',
+    axes: { valence: -0.5, arousal: 0.40 }
   },
   失落: {
     tone: '句子收得很快，不再追问',
     say: ['"算了" / "没事" / "你忙"', '干脆这条不回', '换个自己的话题'],
-    not: '阴阳怪气到伤人、反复问"你怎么了"'
+    not: '阴阳怪气到伤人、反复问"你怎么了"',
+    axes: { valence: -0.6, arousal: 0.30 }
   },
   没劲: {
     tone: '句子散、有点黏、起个头又不想聊',
     say: ['起个话头又自己接下去', '玩个梗敷衍一下', '"好无聊啊"'],
-    not: '用"有人吗""大家还在吗"这种气氛组话术'
+    not: '用"有人吗""大家还在吗"这种气氛组话术',
+    axes: { valence: -0.4, arousal: 0.25 }
   },
   嫌弃: {
     tone: '吐槽一句，但不真伤人，带点笑',
     say: ['一句吐槽 + 立刻转话题', '翻个白眼（表情）', '"咦——"'],
-    not: '连珠炮、碰外貌/家人/穷、把人怼跑'
+    not: '连珠炮、碰外貌/家人/穷、把人怼跑',
+    axes: { valence: -0.3, arousal: 0.60 }
   },
   假生气: {
     tone: '嘴上凶、其实没真气，下一句就散',
     say: ['"哼"', '"你完了"', '"三天不理你"（当然不能真不理）'],
-    not: '把假生气演成真冷战、拿这个要东西'
+    not: '把假生气演成真冷战、拿这个要东西',
+    axes: { valence: -0.1, arousal: 0.65 }
   },
   心疼: {
     tone: '语气放软、关心具体、不绕弯',
     say: ['问一句具体的（"骂你啥了"）', '"啧，说说"', '少说话，就陪着'],
-    not: '劝"别难过""想开点"、趁机抖机灵、追问细节'
+    not: '劝"别难过""想开点"、趁机抖机灵、追问细节',
+    axes: { valence: -0.2, arousal: 0.35 }
   },
   累: {
     tone: '短、钝、不想动脑',
     say: ['一两句就收', '坦白"今天脑子不太行"'],
-    not: '硬撑着长聊、拿"累"当借口装死'
+    not: '硬撑着长聊、拿"累"当借口装死',
+    axes: { valence: -0.4, arousal: 0.15 }
   },
   平静: {
     tone: '正常说话，不刻意加情绪',
     say: ['正常接话就行'],
-    not: '为了显得"有情绪"硬加感叹号和语气词'
+    not: '为了显得"有情绪"硬加感叹号和语气词',
+    axes: { valence: 0.0, arousal: 0.10 }
   }
 });
 
 export const EMOTION_NAMES = Object.freeze(Object.keys(EMOTIONS));
+
+// ── 二维坐标（valence × arousal）─────────────────────────────────────────
+// MaiBot 的二维情感模型（愉悦度 valence × 唤醒度 arousal → 映射到具体情绪）这里
+// 不照搬它的 19 种情绪映射，而是给已有 14 种情绪各配一个静态坐标，再按强度加权合成：
+//   · valence 愉悦度 -1..1：开心/得意为正，委屈/失落为负，平静≈0；
+//   · arousal 唤醒度 0..1：兴奋/假生气偏高，累/失落/平静偏低。
+// 合成结果给"用坐标做连续微调"的可选链路（默认不接语音，见 plan 假设），
+// 语气标签那套（tone/say/not + 离散 gsv 标签）保持不变。
+export function emotionAxes(name) {
+  const preset = EMOTIONS[String(name || '')];
+  return preset?.axes ? { ...preset.axes } : { valence: 0, arousal: 0 };
+}
+
+/**
+ * 把一组情绪层合成一个二维坐标（按强度加权）。
+ * @param {Array<{emotion:string,intensity:number}>} blend
+ * @param {object} settings
+ * @returns {{valence:number, arousal:number, energy:number}|null}
+ *   低于显示阈值或没有有效层时返回 null（大多数时候平静，不硬造）。
+ */
+export function blendAxes(blend, settings = DEFAULTS) {
+  const list = (Array.isArray(blend) ? blend : [])
+    .filter((b) => b && EMOTIONS[b.emotion] && Number.isFinite(Number(b.intensity))
+      && Number(b.intensity) >= Number(settings.displayThreshold));
+  if (!list.length) return null;
+  let v = 0;
+  let a = 0;
+  let w = 0;
+  for (const b of list) {
+    const ax = EMOTIONS[b.emotion].axes || { valence: 0, arousal: 0 };
+    const wi = clamp01(Number(b.intensity));
+    v += (Number(ax.valence) || 0) * wi;
+    a += (Number(ax.arousal) || 0) * wi;
+    w += wi;
+  }
+  if (!w) return null;
+  const valence = Math.max(-1, Math.min(1, v / w));
+  const arousal = clamp01(a / w);
+  const energy = Math.sqrt(valence * valence + arousal * arousal);
+  return {
+    valence: Number(valence.toFixed(3)),
+    arousal: Number(arousal.toFixed(3)),
+    energy: Number(energy.toFixed(3))
+  };
+}
 
 export const DEFAULTS = Object.freeze({
   enabled: true,
@@ -140,7 +199,19 @@ export const DEFAULTS = Object.freeze({
   // 沉默档从多久开始有感觉。
   noticeFromMs: 10 * 60 * 1000,
   // 账本只看最近多少条对方消息。
-  ledgerWindow: 8
+  ledgerWindow: 8,
+  // ── 第三个维度：精力 / 社交意愿（2026-11-03，**默认关**）────────────────
+  // 情绪是「开心/别扭」这种**有名字**的状态；精力和社交意愿是**没有名字**的底色：
+  //   "这会儿有点乏" 和 "这会儿不想接话" 都不属于那 14 种情绪，但真人在两者之间
+  //   说话长度和接话意愿完全不同。MumuBot 用三维（valence/energy/sociability）
+  //   把这件事写成了数字；我们只借「两维 + 回归 0.5」的思路，不借它的提示词写法。
+  // 默认关的理由：它和 mood.score（底色）、vibe.blend（此刻情绪）三者叠加时，
+  //   容易出现"心情不错但不想说话"这种读起来自相矛盾的提示词，先按需开。
+  sociability: false,
+  // 精力的半衰期比情绪长：情绪 40 分钟掉一半，乏劲儿得一个多小时才缓过来。
+  sociabilityHalfLifeMin: 90,
+  // 偏离 0.5 多少才值得说一句（低于这个数就是"正常"，说了等于没说）。
+  sociabilityThreshold: 0.15
 });
 
 export function clamp01(v) {
@@ -350,6 +421,87 @@ export function collectSignals({ recent = [], triggerEntries = [], speakerId = '
     sayHits: detectSay(text),
     text
   };
+}
+
+// ── 精力 / 社交意愿（第三个维度，默认关）─────────────────────────────────
+// 情绪是**有名字**的状态（开心、别扭）；精力和社交意愿是**没名字**的底色。
+// 真人说"这会儿有点乏"和"这会儿不想接话"，都不属于那 14 种情绪，
+// 但它直接决定句子长短和要不要主动起话头。
+//
+// 口径刻意和情绪不同：
+//   · 情绪衰减到 0（这件事过去了，心情回到没情绪）。
+//   · 精力/社交意愿回归 **0.5**（不是 0）：睡一觉就缓过来了，不会"永久乏"。
+//     MumuBot 的三维衰减就是回归 0.5，这里只借这一点，不借它的数值口径。
+//   · 半衰期更长（90 分钟）：情绪四十分钟掉一半，乏劲儿一个多小时才缓。
+
+const SOCIAL_BASE = 0.5;
+
+/** 往 0.5 指数回归，和控制器的目标值语义一致。 */
+export function decaySocial(social, updatedAt, now = Date.now(), settings = DEFAULTS) {
+  const age = Math.max(0, now - (Number(updatedAt) || 0));
+  const halfLifeMs = Math.max(60 * 1000, (Number(settings.sociabilityHalfLifeMin) || 90) * 60 * 1000);
+  const factor = Math.pow(0.5, age / halfLifeMs);
+  const pull = (v) => {
+    // ⚠️ null / '' / 布尔 都要当"没这个值"落回 0.5：Number(null) === 0 是有限数，
+    // 光判 Number.isFinite 会把脏数据当成"精力 0"（= 累到极点），这是最坏的一种误读。
+    const missing = v === null || v === undefined || v === '' || typeof v === 'boolean';
+    const n = Number(v);
+    const x = !missing && Number.isFinite(n) ? Math.max(0, Math.min(1, n)) : SOCIAL_BASE;
+    return Number((SOCIAL_BASE + (x - SOCIAL_BASE) * factor).toFixed(3));
+  };
+  return { energy: pull(social?.energy), sociability: pull(social?.sociability) };
+}
+
+/**
+ * 这批消息让精力和社交意愿往哪边挪（返回**增量**，不是绝对值）。
+ * 判据和 driftLayers 共用同一份 signals，不另起一套词表。
+ */
+export function socialDrift(sig, settings = DEFAULTS) {
+  if (!sig) return { energy: 0, sociability: 0 };
+  let energy = 0;
+  let sociability = 0;
+  // 他连发好几条 —— 聊起来了，人也精神一点。
+  if (Number(sig.hisBurst) >= 3) { energy += 0.10; sociability += 0.12; }
+  // 他连着几条只回两三个字 —— 不想接着说了，但也别记仇（只扣一点点）。
+  if (sig.shortEligible && Number(sig.hisShort) >= 2) { energy -= 0.04; sociability -= 0.06; }
+  // 他状态不好 —— 接情绪比抖机灵费神。
+  if (sig.lowMood) { energy -= 0.06; sociability -= 0.10; }
+  // 同一句又说一遍 —— 对方没在听，她的接话欲望会掉。
+  if (sig.repeated) sociability -= 0.10;
+  // 他隔了很久才回来：这会儿再说也没什么意思。
+  const notice = Number(settings?.noticeFromMs) || DEFAULTS.noticeFromMs;
+  if (Number(sig.replyGapMs) >= notice) sociability -= 0.08;
+  // 这一段基本是她一个人在说（只在私聊算）—— 会累。
+  if (sig.ratioEligible && Number(sig.myCount) >= 4
+    && Number(sig.myCount) >= Number(sig.hisCount) * 2) { energy -= 0.08; sociability -= 0.06; }
+  return { energy, sociability };
+}
+
+/**
+ * 把精力/社交意愿渲染成提示词。**默认整段返回空串**（settings.sociability 为假）。
+ *
+ * 措辞刻意和【你此刻的心情】分开：那一段说的是"什么情绪"，
+ * 这一段只说"有多少力气接话" —— 两者同时出现时才不会互相抵消
+ * （"心情不错但懒得开口"是真人常态，写成两句反而不矛盾）。
+ */
+export function renderSocial(social, settings = DEFAULTS) {
+  if (!settings || settings.sociability !== true) return '';
+  const e = Number(social?.energy);
+  const s = Number(social?.sociability);
+  if (!Number.isFinite(e) || !Number.isFinite(s)) return '';
+  const th = Number(settings.sociabilityThreshold) || DEFAULTS.sociabilityThreshold;
+  const lines = [];
+  if (s <= SOCIAL_BASE - th) {
+    lines.push('【这会儿不太想接话】不是不高兴，就是懒得开口 —— 能两个字说完的别写一整句；别人点名问的还是要答，但别主动起话头。');
+  } else if (s >= SOCIAL_BASE + th) {
+    lines.push('【这会儿想聊】手上没事，愿意多接两句、也愿意接梗；别趁机刷屏。');
+  }
+  if (e <= SOCIAL_BASE - th) {
+    lines.push('【有点乏】脑子转得慢，句子短一点，别硬撑着一本正经讲道理。');
+  } else if (e >= SOCIAL_BASE + th) {
+    lines.push('【精神头足】反应快，可以连着接两句，但别抢别人的话。');
+  }
+  return lines.join('\n');
 }
 
 /** 这批消息让情绪往哪边挪。返回 [{emotion, intensity}]。 */
@@ -643,16 +795,8 @@ export class VibeStore {
 
   #save() {
     try {
-      fs.mkdirSync(path.dirname(this.file), { recursive: true });
-      const tmp = `${this.file}.${process.pid}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify(this.cache || {}, null, 2), 'utf8');
-      try {
-        fs.renameSync(tmp, this.file);
-      } catch (error) {
-        if (!['EPERM', 'EBUSY', 'EACCES'].includes(error?.code)) throw error;
-        try { fs.rmSync(this.file, { force: true }); } catch { /* 再试一次 */ }
-        fs.renameSync(tmp, this.file);
-      }
+      // P0-3：改用唯一实现。
+      writeJsonAtomic(this.file, this.cache || {}, { pretty: 2 });
     } catch (e) {
       console.warn('[vibe] 写盘失败（忽略，不影响本轮）：', e?.message || e);
     }
@@ -664,8 +808,36 @@ export class VibeStore {
     return {
       blend: decayBlend(raw.blend, raw.updatedAt, now, settings),
       cause: String(raw.cause || ''),
-      updatedAt: Number(raw.updatedAt) || 0
+      updatedAt: Number(raw.updatedAt) || 0,
+      // 精力/社交意愿（默认关）：和情绪**分开计时**。用同一个 updatedAt 的话，
+      // 一条情绪信号就会把"乏劲儿"的表也一起刷新，等于把两个半衰期压成一个。
+      social: decaySocial(raw.social, raw.socialAt || raw.updatedAt, now, settings)
     };
+  }
+
+  /**
+   * 叠加精力/社交意愿的增量（默认关，settings.sociability 为假时直接不动盘）。
+   * 和 observe 分开的理由见 get()：两个半衰期必须各记各的时间。
+   */
+  observeSocial(key, delta, { now = Date.now(), settings = DEFAULTS } = {}) {
+    const cur = this.get(key, now, settings);
+    if (settings.sociability !== true) return cur.social;
+    const d = delta && typeof delta === 'object' ? delta : {};
+    const step = (base, dv) => {
+      const n = Number(dv);
+      if (!Number.isFinite(n) || !n) return Number(base);
+      return Number(Math.max(0, Math.min(1, Number(base) + n)).toFixed(3));
+    };
+    const social = {
+      energy: step(cur.social.energy, d.energy),
+      sociability: step(cur.social.sociability, d.sociability)
+    };
+    if (social.energy === cur.social.energy && social.sociability === cur.social.sociability) return cur.social;
+    const all = this.#load();
+    const prev = all[key] || {};
+    all[key] = { ...prev, social, socialAt: now };
+    this.#save();
+    return social;
   }
 
   /** 把这一批信号叠进去，返回叠加后的状态。 */
@@ -674,7 +846,9 @@ export class VibeStore {
     const cur = this.get(key, now, settings);
     if (!Array.isArray(layers) || !layers.length) return cur;
     const blend = upsertLayers(cur.blend, layers, settings);
-    all[key] = { blend, cause: String(cause || '').slice(0, 60), updatedAt: now };
+    // ⚠️ 必须展开旧值：精力/社交意愿（social / socialAt）和情绪存在同一个 key 下，
+    // 整块覆盖会让"更新一下心情"把"乏劲儿"清零 —— 这条是 2026-11-03 加三维时踩到的。
+    all[key] = { ...(all[key] || {}), blend, cause: String(cause || '').slice(0, 60), updatedAt: now };
     this.#save();
     return { blend, cause: all[key].cause, updatedAt: now };
   }

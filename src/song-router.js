@@ -22,7 +22,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { ROOT } from './config.js';
+import { ENGINE_ROOT } from './config.js';
 import { PLAYLIST_DIR, searchTracks } from './playlist.js';
 
 const AUDIO_EXT = new Set(['.wav', '.mp3', '.flac', '.m4a', '.ogg', '.aac', '.ape']);
@@ -30,29 +30,49 @@ const AUDIO_EXT = new Set(['.wav', '.mp3', '.flac', '.m4a', '.ogg', '.aac', '.ap
 // 扫描顺序即优先级：songs/raw 是「正式曲库」，songs/ 根目录是随手放的，
 // background_music 里是历史分离产物（只剩伴奏，翻唱价值低，放最后兜底）。
 const SONG_DIRS = [
-  { dir: path.join(ROOT, 'songs', 'raw'), priority: 3 },
-  { dir: path.join(ROOT, 'songs'), priority: 2 },
-  { dir: path.join(ROOT, 'background_music'), priority: 1 },
+  { dir: path.join(ENGINE_ROOT, 'songs', 'raw'), priority: 3 },
+  { dir: path.join(ENGINE_ROOT, 'songs'), priority: 2 },
+  { dir: path.join(ENGINE_ROOT, 'background_music'), priority: 1 },
 ];
 
 // 这些是链路中间产物，不是「一首歌」。拿它们去翻唱只会得到一段破碎音频。
 const ARTIFACT_RE = /(-vocal\d*|-vocals?\b|-seg\d*|-hp\b|-chorus|-rvc\b|-f0\b|_st\d+|_路线A_|\binst\b|^test-|\.norm\b|-16k\b|^queue-)/i;
 
-const MELODY_DIR = path.join(ROOT, 'songs', 'melodies');
+const MELODY_DIR = path.join(ENGINE_ROOT, 'songs', 'melodies');
 
-/** 旋律库里已有的曲名（读 index.json，缺失时列目录）。 */
+/**
+ * 旋律库里已有的曲名。
+ *
+ * ★ 目录才是权威，index.json 只当补充。
+ *   以前的实现是「有 index.json 就只读它」，结果 index.json 从 2026-10-18 起就没人维护
+ *   （只剩反方向的钟/我的悲伤是水做的两条），后来扒出来的 侧脸/牵丝戏 全被漏掉 ——
+ *   `sing_lyrics` 的 melody 枚举只有 2 首，`findMelody()` 也匹配不到，白扒了谱。
+ *   所以现在反过来：列目录拿实际存在的谱，再并上 index.json 里确实有文件的条目。
+ */
 export function listMelodyNames() {
+  const names = [];
+  const seen = new Set();
+  const add = (n) => {
+    const s = String(n || '').trim();
+    if (!s || seen.has(s)) return;
+    if (!fs.existsSync(path.join(MELODY_DIR, s + '.json'))) return; // 有名字没文件 = 加了也没用
+    seen.add(s);
+    names.push(s);
+  };
   try {
+    if (fs.existsSync(MELODY_DIR)) {
+      for (const f of fs.readdirSync(MELODY_DIR)) {
+        if (f.endsWith('.json') && f !== 'index.json') add(f.replace(/\.json$/, ''));
+      }
+    }
     const idx = path.join(MELODY_DIR, 'index.json');
     if (fs.existsSync(idx)) {
-      return Object.keys(JSON.parse(fs.readFileSync(idx, 'utf8')));
+      for (const k of Object.keys(JSON.parse(fs.readFileSync(idx, 'utf8')))) add(k);
     }
-    return fs.readdirSync(MELODY_DIR)
-      .filter((f) => f.endsWith('.json') && f !== 'index.json')
-      .map((f) => f.replace(/\.json$/, ''));
   } catch {
-    return [];
+    /* 读不动就当空库，上层会回退算法旋律 */
   }
+  return names;
 }
 
 /**
@@ -177,7 +197,16 @@ export function nameScore(a, b) {
   if (!x || !y) return 0;
   if (x === y) return 1;
   if (x.includes(y) || y.includes(x)) {
-    return 0.78 + 0.12 * (Math.min(x.length, y.length) / Math.max(x.length, y.length));
+    // ★ 包含关系只在「差出来的那截是歌手名/修饰词」时才算数。
+    //   原实现无条件给 0.78 起，于是「完全不存在的一首测试歌XYZ」把「X Y Z（完）」整个含住，
+    //   拿 0.81 分当命中 —— 一首亲宝文化的儿歌被当成群友点的那首唱了出来（2026-11-16 实测）。
+    //   真歌手名很短（晴天 / 晴天周杰伦 差 3 字），假重合差得很长（差 11 字），
+    //   所以按「差出来的字数」卡：不超过 6 字、也不超过短名本身长度，才算同一个名字。
+    const min = Math.min(x.length, y.length);
+    const extra = Math.max(x.length, y.length) - min;
+    if (extra <= Math.max(6, min)) {
+      return 0.78 + 0.12 * (min / Math.max(x.length, y.length));
+    }
   }
   const bx = bigrams(x);
   const by = bigrams(y);
@@ -189,14 +218,62 @@ export function nameScore(a, b) {
 }
 
 /**
+ * 文件名「歌名 - 歌手」拆成两半。
+ * 曲库落盘一律按「歌名 - 歌手」命名（自己扒的、群友传的、B站 下的都是），
+ * 所以尾巴那一半永远是歌手位 —— 这是判断「一个词到底是歌名还是歌手」的唯一硬证据。
+ */
+function splitBase(base) {
+  const s = String(base || '')
+    .replace(/[（(][^）)]*[）)]/g, ' ')
+    .replace(/[《》「」【】]/g, ' ')
+    .trim();
+  const m = s.match(/^(.*?)\s*[-–—_|·]+\s*(\S.{0,40})$/);
+  if (!m) return { head: s, tail: '' };
+  return { head: m[1].trim(), tail: m[2].trim() };
+}
+
+/** 只留文字本身（去空格/连字符/标点，小写），用来判等。 */
+function looseKey(s) {
+  return String(s || '').replace(/[\s\-–—_|·、:：'"“”‘’]/g, '').toLowerCase();
+}
+
+/**
+ * 这个词在曲库里出现的位置：'song'（歌名位）/ 'artist'（歌手位）/ ''（曲库里没有）。
+ * 用途：「周杰伦 七里香」要判断哪个是歌名，靠的就是这个 —— 见 link-audio 的 splitSongName。
+ */
+export function libraryWordRole(word) {
+  const w = looseKey(word);
+  if (!w || w.length < 2) return '';
+  let song = false;
+  let artist = false;
+  for (const s of listLocalSongs()) {
+    const { head, tail } = splitBase(s.base);
+    if (looseKey(head) === w) song = true;
+    if (tail && looseKey(tail) === w) artist = true;
+    if (song && artist) break;
+  }
+  return song ? 'song' : artist ? 'artist' : '';
+}
+
+/**
  * 在本地曲库里找这首歌。
  * @returns {{path, base, score, durSec}|null} 相似度 ≥ 阈值才返回。
  */
 export function findLocalSong(title, { minScore = 0.55 } = {}) {
   if (!title) return null;
+  const q = looseKey(title);
+  // ★ 只在歌手位对上（「周杰伦」对上「晴天-周杰伦」的尾巴）不算这首歌。
+  //   以前这里给 0.85 分，于是「周杰伦 七里香」拿「周杰伦」去匹配，把《晴天》
+  //   当成七里香唱了出来（2026-11-16 实测）。查的词只当过歌手，就把分数打下来，
+  //   让它落回「曲库里没有这首」→ 走网上找。
+  const artistOnlyQuery = libraryWordRole(title) === 'artist';
   let best = null;
   for (const s of listLocalSongs()) {
-    const score = nameScore(title, s.base);
+    const { head } = splitBase(s.base);
+    let score = nameScore(title, s.base);
+    // 正好是曲库里的歌名（「晴天」对「晴天-周杰伦」）→ 直接给高分，不让后续模糊分压过去
+    if (q && looseKey(head) === q) score = Math.max(score, 0.96);
+    if (artistOnlyQuery) score *= 0.45;
     if (score >= minScore && (!best || score > best.score)) best = { ...s, score: Math.round(score * 100) / 100 };
   }
   return best;
@@ -273,6 +350,108 @@ export function findMelody(title, { minScore = 0.55 } = {}) {
   return best;
 }
 
+// 半音 → 音名（60 → 'C4'）。sing_engine.py 的 --key 吃这种写法（librosa.note_to_midi）。
+const NOTE_NAMES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
+function midiToName(m) {
+  const v = Math.round(Number(m));
+  if (!Number.isFinite(v)) return '';
+  return NOTE_NAMES[((v % 12) + 12) % 12] + (Math.floor(v / 12) - 1);
+}
+
+// 大调/小调的「该出现哪些音级」。用来从上谱面的音高分布反推调式。
+const SCALE_PCS = {
+  major: [0, 2, 4, 5, 7, 9, 11],
+  minor: [0, 2, 3, 5, 7, 8, 10],
+  pentatonic: [0, 2, 4, 7, 9],
+};
+
+/**
+ * 读一张谱面的元数据：bpm / 主音 / 调式 / 音域。
+ *
+ * ★ 为什么要它（P3 的第二件事）
+ *   `sing-song.js` 以前把 `key='B3' / bpm=92 / scale='major'` 写死在函数签名里，
+ *   跟点的是哪首歌完全无关 —— B3 主音对女声偏低，92BPM 对快歌慢半拍。
+ *   有谱面时 bpm 本来就由 json 决定（`sing_engine.load_melody` 读 `data['bpm']`），
+ *   但 `--key/--scale` 只在「谱面加载失败 → 回落 gen_melody()」时才生效 ——
+ *   那正是最容易听着不对的场景，所以这时更该用对这首曲子的调。
+ *
+ * @param {string} spec 旋律名（不带 .json）或 json 路径
+ * @returns {{name:string,bpm:number,keyName:string,rootPc:number,scale:string,
+ *            medianMidi:number,minMidi:number,maxMidi:number,noteCount:number,seconds:number}|null}
+ */
+export function melodyMeta(spec) {
+  const raw = String(spec || '').trim();
+  if (!raw) return null;
+  const cands = [raw];
+  if (!/\.json$/i.test(raw)) cands.push(path.join(MELODY_DIR, raw + '.json'));
+  let data = null;
+  for (const c of cands) {
+    try {
+      if (!fs.existsSync(c)) continue;
+      data = JSON.parse(fs.readFileSync(c, 'utf8'));
+      break;
+    } catch { /* 坏 json 当没有 */ }
+  }
+  if (!data) return null;
+  const bpm = Number(data.bpm) || 0;
+  const notes = Array.isArray(data.notes) ? data.notes : [];
+  const midis = [];
+  let seconds = 0;
+  const beatSec = bpm > 0 ? 60 / bpm : 0;
+  for (const it of notes) {
+    if (Array.isArray(it)) {
+      const m = Number(it[0]);
+      const dur = Number(it[1]) || 0;
+      if (Number.isFinite(m) && m > 0) midis.push(m);
+      seconds += dur;
+      continue;
+    }
+    if (!it || typeof it !== 'object') continue;
+    const m = Number(it.midi);
+    const db = Number(it.dur_beat) || 0;
+    if (it.rest || !Number.isFinite(m) || m <= 0) { seconds += db * beatSec; continue; }
+    midis.push(m);
+    seconds += db * beatSec;
+  }
+  if (!midis.length) return { name: data.name || raw, bpm, keyName: '', rootPc: -1, scale: '', medianMidi: 0, minMidi: 0, maxMidi: 0, noteCount: 0, seconds: Math.round(seconds * 10) / 10 };
+
+  const sorted = [...midis].sort((a, b) => a - b);
+  const median = sorted[Math.floor(sorted.length / 2)];
+  // 音级直方图 → 哪个调式模板覆盖的音级最多
+  const hist = new Array(12).fill(0);
+  for (const m of midis) hist[((Math.round(m) % 12) + 12) % 12] += 1;
+  let best = { scale: 'major', rootPc: 0, score: -1 };
+  for (const scale of ['major', 'minor', 'pentatonic']) {
+    const pcs = SCALE_PCS[scale];
+    for (let root = 0; root < 12; root += 1) {
+      let inside = 0;
+      let outside = 0;
+      for (let pc = 0; pc < 12; pc += 1) {
+        const rel = ((pc - root) % 12 + 12) % 12;
+        if (!hist[pc]) continue;
+        if (pcs.includes(rel)) inside += hist[pc]; else outside += hist[pc];
+      }
+      // 主音本身落在重拍上（出现多）加分：谱面第一音通常就是主音
+      const tonicBonus = hist[root] ? 0.15 * (hist[root] / midis.length) : 0;
+      const score = (inside - outside * 1.5) / midis.length + tonicBonus;
+      if (score > best.score) best = { scale, rootPc: root, score };
+    }
+  }
+  return {
+    name: data.name || raw,
+    bpm,
+    // 主音落到「中位音高附近」那个八度里，别把整首歌的 key 写在 C2/C6 那种位置
+    keyName: midiToName(best.rootPc + 12 * Math.round((median - best.rootPc) / 12)),
+    rootPc: best.rootPc,
+    scale: best.scale,
+    medianMidi: Math.round(median),
+    minMidi: Math.min(...midis),
+    maxMidi: Math.max(...midis),
+    noteCount: midis.length,
+    seconds: Math.round(seconds * 10) / 10,
+  };
+}
+
 /**
  * 决定这次点歌该怎么唱。
  *
@@ -317,7 +496,7 @@ export function planSongRequest({ title = '', src = '', lyrics = '', forceLyrics
         route: 'sing',
         title: wanted,
         melody: mel.name,
-        reason: `旋律库里有《${mel.name}》（匹配度 ${mel.score}），按原曲旋律唱，但没有原曲音频所以不是 RVC 换声`,
+        reason: `旋律库里有《${mel.name}》（匹配度 ${mel.score}），按原曲旋律唱，但没有原曲音频所以是「照谱唱」而不是「翻唱原曲」`,
         confidence: mel.score,
       };
     }

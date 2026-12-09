@@ -1,36 +1,36 @@
 {
-  "at": "2026-10-29T15:48:16.648Z",
+  "at": "2026-11-16T16:25:36.340Z",
   "base": "http://127.0.0.1:3210",
   "checks": [
     {
       "name": "人设页可打开",
       "ok": true,
-      "detail": "QQ Agent\nBETA\n\nAGENT CONSOLE\n\n工作台\n\n会话\n存档\n运行体检\nSnowLuma\n设置\n·\n\n智能体\n\n能力总览\n模型 API\n人设\n\n消息\n\n聊天白名单\n聊天设置\n群梗库\n表达库\n\n语音与连接\n\n语音通话\nQQ"
+      "detail": "QQ Agent\n\nAgent Console\n\n工作台\n\n会话\n存档\n运行体检\nSnowLuma\n设置\n·\n\n智能体\n\n能力总览\n模型 API\n人设\n\n消息\n\n聊天白名单\n聊天设置\n群梗库\n表达库\n贴吧语料库\n\n语音与连接\n\n语音通话\nQ"
     },
     {
       "name": "聊天白名单页可打开",
       "ok": true,
-      "detail": "QQ Agent\nBETA\n\nAGENT CONSOLE\n\n工作台\n\n会话\n存档\n运行体检\nSnowLuma\n设置\n·\n\n智能体\n\n能力总览\n模型 API\n人设\n\n消息\n\n聊天白名单\n聊天设置\n群梗库\n表达库\n\n语音与连接\n\n语音通话\nQQ"
+      "detail": "QQ Agent\n\nAgent Console\n\n工作台\n\n会话\n存档\n运行体检\nSnowLuma\n设置\n·\n\n智能体\n\n能力总览\n模型 API\n人设\n\n消息\n\n聊天白名单\n聊天设置\n群梗库\n表达库\n贴吧语料库\n\n语音与连接\n\n语音通话\nQ"
     },
     {
       "name": "聊天设置页可打开",
       "ok": true,
-      "detail": "QQ Agent\nBETA\n\nAGENT CONSOLE\n\n工作台\n\n会话\n存档\n运行体检\nSnowLuma\n设置\n·\n\n智能体\n\n能力总览\n模型 API\n人设\n\n消息\n\n聊天白名单\n聊天设置\n群梗库\n表达库\n\n语音与连接\n\n语音通话\nQQ"
+      "detail": "QQ Agent\n\nAgent Console\n\n工作台\n\n会话\n存档\n运行体检\nSnowLuma\n设置\n·\n\n智能体\n\n能力总览\n模型 API\n人设\n\n消息\n\n聊天白名单\n聊天设置\n群梗库\n表达库\n贴吧语料库\n\n语音与连接\n\n语音通话\nQ"
     },
     {
       "name": "语音音色页可打开",
       "ok": true,
-      "detail": "QQ Agent\nBETA\n\nAGENT CONSOLE\n\n工作台\n\n会话\n存档\n运行体检\nSnowLuma\n设置\n·\n\n智能体\n\n能力总览\n模型 API\n人设\n\n消息\n\n聊天白名单\n聊天设置\n群梗库\n表达库\n\n语音与连接\n\n语音通话\nQQ"
+      "detail": "QQ Agent\n\nAgent Console\n\n工作台\n\n会话\n存档\n运行体检\nSnowLuma\n设置\n·\n\n智能体\n\n能力总览\n模型 API\n人设\n\n消息\n\n聊天白名单\n聊天设置\n群梗库\n表达库\n贴吧语料库\n\n语音与连接\n\n语音通话\nQ"
     },
     {
       "name": "桌面端页可打开",
       "ok": true,
-      "detail": "QQ Agent\nBETA\n\nAGENT CONSOLE\n\n工作台\n\n会话\n存档\n运行体检\nSnowLuma\n设置\n·\n\n智能体\n\n能力总览\n模型 API\n人设\n\n消息\n\n聊天白名单\n聊天设置\n群梗库\n表达库\n\n语音与连接\n\n语音通话\nQQ"
+      "detail": "QQ Agent\n\nAgent Console\n\n工作台\n\n会话\n存档\n运行体检\nSnowLuma\n设置\n·\n\n智能体\n\n能力总览\n模型 API\n人设\n\n消息\n\n聊天白名单\n聊天设置\n群梗库\n表达库\n贴吧语料库\n\n语音与连接\n\n语音通话\nQ"
     },
     {
       "name": "OneBot页可打开",
       "ok": true,
-      "detail": "QQ Agent\nBETA\n\nAGENT CONSOLE\n\n工作台\n\n会话\n存档\n运行体检\nSnowLuma\n设置\n·\n\n智能体\n\n能力总览\n模型 API\n人设\n\n消息\n\n聊天白名单\n聊天设置\n群梗库\n表达库\n\n语音与连接\n\n语音通话\nQQ"
+      "detail": "QQ Agent\n\nAgent Console\n\n工作台\n\n会话\n存档\n运行体检\nSnowLuma\n设置\n·\n\n智能体\n\n能力总览\n模型 API\n人设\n\n消息\n\n聊天白名单\n聊天设置\n群梗库\n表达库\n贴吧语料库\n\n语音与连接\n\n语音通话\nQ"
     },
     {
       "name": "白名单默认隐藏真实群名与群号",

@@ -40,12 +40,20 @@ export const GSV_TAGS = Object.freeze(['开心', '生气', '难过', '吃惊', '
 /**
  * 韵律参数的安全区间。取的是"能听出差别但不至于爆音/破音"的保守范围：
  *   temperature 太低（<0.85）会咬字发死，太高（>1.10）会飘、会跳字；
- *   top_k 太小（<10）念错字的概率明显上升，太大（>20）等于没设；
+ *   top_k 太小（<10）念错字的概率明显上升；
  *   fragment_interval 是"句间停顿"，0.20 已经偏赶、0.40 已经偏慢。
+ *
+ * ★ topK 上界 20 → 100（2026-11-12）：这个上界原本只服务通用情绪表（topK 12~18），
+ *   但第三方整合包（流萤 V4）自带作者实测的 top-k 91/92/95/100 —— 上界 20 会把它们
+ *   全部夹成 20，等于声明的"适配参数"一条都落不了地。top_k 在 GPT-SoVITS 里是
+ *   **采样候选数**，不是"超过某个值就变差"的旋钮：91~100 是作者在自家权重上 A/B
+ *   出来的最佳区间（包内空目录名 top-k91/92/95/100），本机实机复测也证实 top_k 95
+ *   的音色方差最小（margin sd 0.0203，默认 15 是 0.0375）。
+ *   通用情绪表的最大值 18 远在旧上界内，放宽不影响任何现有角色。
  */
 export const PARAM_BOUNDS = Object.freeze({
   temperature: [0.85, 1.10],
-  topK: [10, 20],
+  topK: [10, 100],
   topP: [0.9, 1.0],
   fragmentInterval: [0.2, 0.4],
   repetitionPenalty: [1.25, 1.45]
@@ -195,6 +203,43 @@ function moodLean(moodScore) {
   if (n <= 39) return -1;
   if (n >= 71) return 1;
   return 0;
+}
+
+/**
+ * 情绪强度档位（2026-11-10）。
+ *
+ * 为什么需要它：`resolveTone` 早就有 strength，但**唯一的来源是配置里的全局
+ * `audio.toneStrength`** —— 也就是说"这句是委屈"和"这句是委屈到说不出话"在合成链路上
+ * 完全一样。同类项目里这一层是标准配置（Open-LLM-VTuber 的 live2d 表情有强度分级、
+ * AIRI 的 emotion 模块输出 valence/arousal 连续值），我们缺的只是"让模型能说一句
+ * 这句话有多重"。
+ *
+ * 三档就够，别做连续值：模型对 0.6/0.7/0.8 没有区分能力，给三档它才用得稳。
+ * 数值不是"更大声"，而是"离中性档更远"（strength 在 resolveTone 里做的是插值）。
+ */
+export const INTENSITY_SCALE = Object.freeze({
+  轻: 0.6,
+  中: 1,
+  重: 1.3,
+  light: 0.6,
+  normal: 1,
+  strong: 1.3
+});
+
+/**
+ * 把模型给的强度档位折成一个乘数。
+ * 认不出/没给 → 1（等于老行为，纯加法：不传 intensity 时行为一个字节都不变）。
+ * @param {string|number} label 轻/中/重（也认 light/normal/strong 和 0.6~1.3 的数字）
+ * @param {number} [fallback]
+ * @returns {number} 0.6~1.3
+ */
+export function intensityFactor(label, fallback = 1) {
+  if (typeof label === 'number' && Number.isFinite(label)) return clamp(label, 0.6, 1.3);
+  const key = String(label ?? '').trim();
+  if (!key) return fallback;
+  if (Object.prototype.hasOwnProperty.call(INTENSITY_SCALE, key)) return INTENSITY_SCALE[key];
+  const n = Number(key);
+  return Number.isFinite(n) ? clamp(n, 0.6, 1.3) : fallback;
 }
 
 /**

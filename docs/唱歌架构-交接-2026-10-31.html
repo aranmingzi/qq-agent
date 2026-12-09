@@ -1,0 +1,451 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>唱歌链路：架构与实现路径（交接文档）</title>
+<style>
+  :root {
+    --fg: #1a1a1a; --fg-soft: #4a4a4a; --muted: #6b7280;
+    --bg: #ffffff; --bg-soft: #f7f7f8; --border: #e3e4e8;
+    --accent: #2563eb; --code-bg: #f6f7f9;
+    --quote-bg: #fbfbfd; --quote-bar: #c9cbd2;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --fg: #e6e6e8; --fg-soft: #c2c3c8; --muted: #9aa0aa;
+      --bg: #16171a; --bg-soft: #1d1f23; --border: #2e3138;
+      --accent: #7aa2f7; --code-bg: #1b1d21;
+      --quote-bg: #1a1c20; --quote-bar: #3a3e46;
+    }
+  }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body {
+    margin: 0; background: var(--bg); color: var(--fg);
+    font: 16px/1.75 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+          "Hiragino Sans GB", "Microsoft YaHei", "Source Han Sans SC", sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+  .layout { display: flex; max-width: 1180px; margin: 0 auto; }
+
+  /* 侧边目录 */
+  .sidebar {
+    width: 260px; flex: 0 0 260px; position: sticky; top: 0; align-self: flex-start;
+    max-height: 100vh; overflow-y: auto; padding: 28px 12px 28px 20px;
+    border-right: 1px solid var(--border);
+    font-size: 13px;
+  }
+  .sidebar .sb-title {
+    font-size: 11px; letter-spacing: .08em; text-transform: uppercase;
+    color: var(--muted); margin: 0 0 12px 8px; font-weight: 600;
+  }
+  .sidebar a {
+    display: block; color: var(--fg-soft); text-decoration: none;
+    padding: 4px 8px; border-radius: 5px; line-height: 1.5;
+    border-left: 2px solid transparent;
+  }
+  .sidebar a:hover { background: var(--bg-soft); color: var(--accent); }
+  .sidebar a.toc-l1 { font-weight: 600; color: var(--fg); margin-top: 8px; }
+  .sidebar a.toc-l3 { font-size: 12px; color: var(--muted); }
+
+  /* 正文 */
+  main { flex: 1 1 auto; min-width: 0; padding: 40px 44px 100px; }
+  h1, h2, h3, h4 { line-height: 1.35; margin: 1.8em 0 .6em; font-weight: 650; }
+  h1 { font-size: 1.9em; margin-top: 0; padding-bottom: .35em; border-bottom: 2px solid var(--border); }
+  h2 { font-size: 1.42em; padding-bottom: .28em; border-bottom: 1px solid var(--border); }
+  h3 { font-size: 1.15em; color: var(--fg); }
+  h4 { font-size: 1em; color: var(--fg-soft); }
+  .anchor {
+    margin-left: .4em; color: var(--border); text-decoration: none;
+    font-weight: 400; opacity: 0; transition: opacity .15s;
+  }
+  h1:hover .anchor, h2:hover .anchor, h3:hover .anchor, h4:hover .anchor { opacity: 1; }
+  .anchor:hover { color: var(--accent); }
+
+  p { margin: .75em 0; }
+  strong { font-weight: 650; }
+  em { font-style: normal; color: var(--accent); }   /* 中文下斜体难读，改成着色 */
+  a { color: var(--accent); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  hr { border: 0; border-top: 1px solid var(--border); margin: 2.2em 0; }
+
+  ul, ol { padding-left: 1.5em; margin: .7em 0; }
+  li { margin: .3em 0; }
+  li > ul, li > ol { margin: .2em 0; }
+
+  blockquote {
+    margin: 1em 0; padding: .7em 1em; background: var(--quote-bg);
+    border-left: 3px solid var(--quote-bar); border-radius: 0 6px 6px 0;
+    color: var(--fg-soft);
+  }
+  blockquote p { margin: .3em 0; }
+
+  code {
+    font-family: "JetBrains Mono", "Cascadia Code", Consolas, "Courier New", monospace;
+    font-size: .88em; background: var(--code-bg); padding: .15em .38em;
+    border-radius: 4px; border: 1px solid var(--border);
+    word-break: break-word;
+  }
+  pre.code {
+    position: relative; background: var(--code-bg); border: 1px solid var(--border);
+    border-radius: 8px; padding: 14px 16px; overflow-x: auto; margin: 1em 0;
+    font-size: .86em; line-height: 1.6;
+  }
+  pre.code code {
+    background: none; border: 0; padding: 0; font-size: 1em; white-space: pre;
+  }
+  pre.code[data-lang]::before {
+    content: attr(data-lang);
+    position: absolute; top: 6px; right: 10px;
+    font-size: 10px; letter-spacing: .05em; text-transform: uppercase;
+    color: var(--muted); opacity: .7;
+  }
+
+  /* 表格：宽了就横向滚动，别把中文挤成竖排 */
+  .table-wrap { overflow-x: auto; margin: 1em 0; }
+  table { border-collapse: collapse; width: 100%; font-size: .92em; }
+  th, td {
+    border: 1px solid var(--border); padding: 8px 12px;
+    text-align: left; vertical-align: top;
+  }
+  th { background: var(--bg-soft); font-weight: 650; white-space: nowrap; }
+  tbody tr:nth-child(even) { background: color-mix(in srgb, var(--bg-soft) 55%, transparent); }
+
+  /* 窄屏：目录收起来 */
+  @media (max-width: 860px) {
+    .layout { display: block; }
+    .sidebar {
+      position: static; width: auto; flex: none; max-height: none;
+      border-right: 0; border-bottom: 1px solid var(--border);
+      padding: 18px 20px;
+    }
+    main { padding: 24px 20px 80px; }
+    h1 { font-size: 1.6em; }
+  }
+
+  /* 打印 / 另存 PDF */
+  @media print {
+    .sidebar, .anchor { display: none; }
+    main { padding: 0; max-width: none; }
+    pre.code, blockquote, table { break-inside: avoid; }
+    a { color: inherit; }
+  }
+</style>
+</head>
+<body>
+<div class="layout">
+  <nav class="sidebar">
+    <p class="sb-title">目录</p>
+    <a class="toc-l1" style="padding-left:14px" href="#唱歌链路-架构与实现路径-交接文档">唱歌链路：架构与实现路径（交接文档）</a>
+<a class="toc-l2" style="padding-left:28px" href="#0-先看这张图">0. 先看这张图</a>
+<a class="toc-l2" style="padding-left:28px" href="#1-为什么要分这么多层">1. 为什么要分这么多层</a>
+<a class="toc-l3" style="padding-left:42px" href="#1-1-最早-工具直接-await-引擎">1.1 最早：工具直接 await 引擎</a>
+<a class="toc-l3" style="padding-left:42px" href="#1-2-然后-模型自己猜该用哪个工具">1.2 然后：模型自己猜该用哪个工具</a>
+<a class="toc-l3" style="padding-left:42px" href="#1-3-再然后-同步路径和异步路径各写一套交付逻辑">1.3 再然后：同步路径和异步路径各写一套交付逻辑</a>
+<a class="toc-l2" style="padding-left:28px" href="#2-路由层-plansongrequest">2. 路由层：planSongRequest()</a>
+<a class="toc-l3" style="padding-left:42px" href="#2-1-决策树">2.1 决策树</a>
+<a class="toc-l3" style="padding-left:42px" href="#2-2-曲名匹配-三级降级">2.2 曲名匹配：三级降级</a>
+<a class="toc-l3" style="padding-left:42px" href="#2-3-曲库扫描顺序-优先级">2.3 曲库扫描顺序 = 优先级</a>
+<a class="toc-l2" style="padding-left:28px" href="#3-队列层-jobqueue">3. 队列层：JobQueue</a>
+<a class="toc-l3" style="padding-left:42px" href="#3-1-为什么不用-redis-bullmq">3.1 为什么不用 Redis / BullMQ</a>
+<a class="toc-l3" style="padding-left:42px" href="#3-2-为什么默认-concurrency-1">3.2 为什么默认 concurrency = 1</a>
+<a class="toc-l3" style="padding-left:42px" href="#3-3-队列能力清单">3.3 队列能力清单</a>
+<a class="toc-l3" style="padding-left:42px" href="#3-4-缓存键是-内容寻址">3.4 缓存键是「内容寻址」</a>
+<a class="toc-l3" style="padding-left:42px" href="#3-5-进度是-假曲线-但设计有讲究">3.5 进度是「假曲线」，但设计有讲究</a>
+<a class="toc-l3" style="padding-left:42px" href="#3-6-估时用实测中位数校准-不是固定公式">3.6 估时用实测中位数校准（不是固定公式）</a>
+<a class="toc-l2" style="padding-left:28px" href="#4-引擎-a-原曲翻唱-路线-a">4. 引擎 A：原曲翻唱（路线 A）</a>
+<a class="toc-l3" style="padding-left:42px" href="#4-1-五个阶段">4.1 五个阶段</a>
+<a class="toc-l3" style="padding-left:42px" href="#4-2-人声分离后端">4.2 人声分离后端</a>
+<a class="toc-l3" style="padding-left:42px" href="#4-3-显存协调-这条链最关键的部分">4.3 显存协调（这条链最关键的部分）</a>
+<a class="toc-l3" style="padding-left:42px" href="#4-4-两个必须转绝对路径的原因">4.4 两个必须转绝对路径的原因</a>
+<a class="toc-l3" style="padding-left:42px" href="#4-5-输入可以是链接">4.5 输入可以是链接</a>
+<a class="toc-l3" style="padding-left:42px" href="#4-6-酷狗加密文件就地解密">4.6 酷狗加密文件就地解密</a>
+<a class="toc-l3" style="padding-left:42px" href="#4-7-干声-vs-混音-文件名必须分开">4.7 干声 vs 混音：文件名必须分开</a>
+<a class="toc-l2" style="padding-left:28px" href="#5-引擎-b-歌词真唱-diffsinger">5. 引擎 B：歌词真唱（DiffSinger）</a>
+<a class="toc-l3" style="padding-left:42px" href="#5-1-内部流水线">5.1 内部流水线</a>
+<a class="toc-l3" style="padding-left:42px" href="#5-2-声库">5.2 声库</a>
+<a class="toc-l3" style="padding-left:42px" href="#5-3-gpu-cpu-自动回退">5.3 GPU → CPU 自动回退</a>
+<a class="toc-l3" style="padding-left:42px" href="#5-4-旋律来源三级">5.4 旋律来源三级</a>
+<a class="toc-l3" style="padding-left:42px" href="#5-5-传了旋律就不能传-bpm">5.5 传了旋律就不能传 --bpm</a>
+<a class="toc-l3" style="padding-left:42px" href="#5-6-降级链-每次都如实告知">5.6 降级链（每次都如实告知）</a>
+<a class="toc-l3" style="padding-left:42px" href="#5-7-为什么绝不能用-spawnsync">5.7 为什么绝不能用 spawnSync</a>
+<a class="toc-l2" style="padding-left:28px" href="#6-交付层-song-deliver-js">6. 交付层：song-deliver.js</a>
+<a class="toc-l3" style="padding-left:42px" href="#6-1-语音条-vs-文件">6.1 语音条 vs 文件</a>
+<a class="toc-l3" style="padding-left:42px" href="#6-2-切分实现">6.2 切分实现</a>
+<a class="toc-l3" style="padding-left:42px" href="#6-3-清理">6.3 清理</a>
+<a class="toc-l2" style="padding-left:28px" href="#7-一图的完整时序-以-唱反方向的钟-为例">7. 一图的完整时序（以「唱反方向的钟」为例）</a>
+<a class="toc-l2" style="padding-left:28px" href="#8-改代码前必读-坑清单">8. 改代码前必读：坑清单</a>
+<a class="toc-l2" style="padding-left:28px" href="#9-当前能力边界-别当成-bug">9. 当前能力边界（别当成 bug）</a>
+<a class="toc-l2" style="padding-left:28px" href="#10-关键文件索引">10. 关键文件索引</a>
+<a class="toc-l2" style="padding-left:28px" href="#11-延伸阅读">11. 延伸阅读</a>
+<a class="toc-l2" style="padding-left:28px" href="#12-本文与代码的一致性">12. 本文与代码的一致性</a>
+  </nav>
+  <main>
+<h1 id="唱歌链路-架构与实现路径-交接文档">唱歌链路：架构与实现路径（交接文档）<a class="anchor" href="#唱歌链路-架构与实现路径-交接文档" aria-label="锚点">#</a></h1>
+<blockquote>面向接手这个项目的人。读完你应该能回答：<strong>一句话从 QQ 群进来，到她唱出声，中间经过了什么、每一步为什么这么设计、改哪一段会踩什么坑。</strong><br><br>日期：2026-10-31 · 对应代码状态：见文末「本文与代码的一致性」</blockquote>
+<hr>
+<h2 id="0-先看这张图">0. 先看这张图<a class="anchor" href="#0-先看这张图" aria-label="锚点">#</a></h2>
+<pre class="code"><code>QQ 群消息「唱个反方向的钟」
+   │
+   ▼
+[1] 工具层   src/tools.js :: sing_lyrics / sing_cover / sing_convert
+   │          职责：参数校验、把「模型的语言」翻成「引擎的参数」
+   ▼
+[2] 路由层   src/song-router.js :: planSongRequest()
+   │          职责：决定「这首歌该怎么唱」——纯函数，不碰 GPU
+   ▼
+[3] 队列层   src/song-jobs.js + src/job-queue.js
+   │          职责：立刻回执、GPU 互斥、可取消、去重、缓存
+   ▼
+[4] 编排层   两条互斥的链（见 §4 / §5）
+   │  ├─ cover-song.js → route_a.py        （原曲翻唱）
+   │  └─ sing-song.js  → sing_engine.py    （歌词真唱）
+   ▼
+[5] 交付层   src/song-deliver.js
+   │          职责：判断发语音条还是发文件、超长自动切分
+   ▼
+QQ 群收到语音条 / 音频文件</code></pre>
+<p><strong>一句话总结</strong>：有原曲就翻唱（跟原唱的音准节奏），只有歌词就按谱真唱，都不行才念白换音色。全程异步，点完就能走。</p>
+<hr>
+<h2 id="1-为什么要分这么多层">1. 为什么要分这么多层<a class="anchor" href="#1-为什么要分这么多层" aria-label="锚点">#</a></h2>
+<p>这一层不是一开始就有的。演进顺序（也是理解设计动机的顺序）：</p>
+<h3 id="1-1-最早-工具直接-await-引擎">1.1 最早：工具直接 await 引擎<a class="anchor" href="#1-1-最早-工具直接-await-引擎" aria-label="锚点">#</a></h3>
+<p>问题很直接：<strong>QQ 群里等 3 分钟等同于失败</strong>。DiffSinger 渲染 20 字要 150 秒，翻唱 15 秒素材要 142 秒。模型被卡在那儿，群友以为机器人死了。</p>
+<p>→ 所以有了<strong>队列层</strong>（§3）。</p>
+<h3 id="1-2-然后-模型自己猜该用哪个工具">1.2 然后：模型自己猜该用哪个工具<a class="anchor" href="#1-2-然后-模型自己猜该用哪个工具" aria-label="锚点">#</a></h3>
+<p>有了 <code>sing_lyrics</code> 和 <code>sing_cover</code> 两个工具后，模型靠 description 猜。实际表现（写在 <code>song-router.js</code> 头注释里）：</p>
+<blockquote>群友说「唱反方向的钟」，明明 <code>songs/raw/</code> 里就有原曲，却走了 <code>sing_lyrics</code>，用算法编一个完全不像的调 —— 听众第一反应是「这根本不是这首歌」；<br>反过来，只有歌词的时候模型偶尔会去调 cover，找不到文件再失败。</blockquote>
+<p>判据其实<strong>非常确定</strong>，不该交给模型猜。</p>
+<p>→ 所以有了<strong>路由层</strong>（§2）。</p>
+<h3 id="1-3-再然后-同步路径和异步路径各写一套交付逻辑">1.3 再然后：同步路径和异步路径各写一套交付逻辑<a class="anchor" href="#1-3-再然后-同步路径和异步路径各写一套交付逻辑" aria-label="锚点">#</a></h3>
+<p>两条路各写一遍「判断发语音条还是文件」，出现漂移：</p>
+<blockquote>16k 换算假设不一致 → 时长判断错 → 该发语音条的发了文件</blockquote>
+<p>→ 所以<strong>交付逻辑被抽成 <code>song-deliver.js</code></strong>，两条路共用（§6）。</p>
+<p><strong>这三条是理解整个架构的主线：每加一层都对应一个真实踩过的坑。</strong></p>
+<hr>
+<h2 id="2-路由层-plansongrequest">2. 路由层：<code>planSongRequest()</code><a class="anchor" href="#2-路由层-plansongrequest" aria-label="锚点">#</a></h2>
+<p><strong>位置</strong>：<code>src/song-router.js:287</code><br><strong>性质</strong>：纯函数，只做决策不执行，不碰 GPU、不读大文件。</p>
+<h3 id="2-1-决策树">2.1 决策树<a class="anchor" href="#2-1-决策树" aria-label="锚点">#</a></h3>
+<pre class="code" data-lang="js"><code>planSongRequest({ title, src, lyrics, forceLyrics })</code></pre>
+<div class="table-wrap"><table><thead><tr><th>优先级</th><th>条件</th><th>route</th><th>理由</th></tr></thead><tbody><tr><td>1</td><td>明确给了 <code>src</code>（音频路径/链接）</td><td><code>cover</code></td><td>已指定音频，直接翻唱</td></tr><tr><td>2</td><td>报了歌名 + 本地曲库有原曲</td><td><code>cover</code></td><td>有原曲时翻唱比算法旋律准得多</td></tr><tr><td>3</td><td>报了歌名 + 旋律库有这首</td><td><code>sing</code>（带 melody）</td><td>按原曲旋律唱，但没原曲音频 ≠ RVC 换声</td></tr><tr><td>4</td><td>本地有原曲但 <code>forceLyrics</code></td><td><code>sing</code>（算法旋律）</td><td>用户明确要求按歌词唱</td></tr><tr><td>5</td><td>什么都没有</td><td><code>sing</code>（算法旋律）+ <code>needsMelody</code></td><td><strong>如实告知不是原曲</strong></td></tr></tbody></table></div>
+<p>第 5 条在工具层会变成<strong>拒绝开唱</strong>：</p>
+<blockquote>★★★【没有调就不唱】群友既不给音频也不肯哼，而曲库/旋律库里又没有这首歌时，本工具会直接返回 needsMelody=true 拒绝开唱 —— 算法现编的旋律在听众耳朵里就是乱唱。<br>收到 needsMelody 时：用一句话老实要素材（发文件或哼一段都行），【不许说「我唱了」「排上了」】。</blockquote>
+<p><strong>这是全链路最重要的一条纪律</strong>：宁可说「给我哼一段」，也不硬凑一个调。跑调的原曲旋律比算法旋律更难听（<code>melody-auto.js:19</code> 也是同一口径）。</p>
+<h3 id="2-2-曲名匹配-三级降级">2.2 曲名匹配：三级降级<a class="anchor" href="#2-2-曲名匹配-三级降级" aria-label="锚点">#</a></h3>
+<p>群友不会精确报文件名（「唱个反方向的钟」「来首《反方向的钟》dj版」）。所以：</p>
+<ol><li>剥掉书名号 / 标点 / 常见后缀 → 归一化</li><li><strong>完全相等</strong></li><li><strong>包含</strong>（双向）</li><li><strong>bigram 重合度</strong></li></ol>
+<p>为什么用 bigram 不用 Levenshtein：中文短名字下，bigram 更不容易被单字差异骗到（「反方向的钟」vs「反方向」）。</p>
+<h3 id="2-3-曲库扫描顺序-优先级">2.3 曲库扫描顺序 = 优先级<a class="anchor" href="#2-3-曲库扫描顺序-优先级" aria-label="锚点">#</a></h3>
+<p><code>song-router.js</code> 的 <code>SONG_DIRS</code>：</p>
+<pre class="code" data-lang="js"><code>{ dir: 'songs/raw',        priority: 3 }   // 正式曲库
+{ dir: 'songs',            priority: 2 }   // 随手放的
+{ dir: 'background_music', priority: 1 }   // 历史分离产物，只剩伴奏，兜底</code></pre>
+<p>同时有 <code>ARTIFACT_RE</code> 过滤中间产物：<code>-vocal</code>、<code>-seg</code>、<code>-rvc</code>、<code>_路线A_</code>、<code>-16k</code> 等。<br><strong>拿它们去翻唱只会得到一段破碎音频</strong> —— 这是实际踩过的。</p>
+<hr>
+<h2 id="3-队列层-jobqueue">3. 队列层：<code>JobQueue</code><a class="anchor" href="#3-队列层-jobqueue" aria-label="锚点">#</a></h2>
+<p><strong>位置</strong>：<code>src/job-queue.js</code>（通用）、<code>src/song-jobs.js</code>（业务编排）</p>
+<h3 id="3-1-为什么不用-redis-bullmq">3.1 为什么不用 Redis / BullMQ<a class="anchor" href="#3-1-为什么不用-redis-bullmq" aria-label="锚点">#</a></h3>
+<p><code>job-queue.js</code> 头注释写得很清楚（注：原文写的是「一张 4GB 显卡」，那是当时那台机器的配置；<strong>结论不依赖具体容量</strong>——只要是单机单卡，下面的取舍就成立）：</p>
+<blockquote>本项目只有一个 Node 进程、一张显卡，队列的刚需只有三条：GPU 互斥、点歌优先、重启不丢。进程内实现全覆盖。<br>将来要多机/多进程消费，只需替换 <code>add()</code>/<code>claim()</code>/<code>finish()</code> 三个方法。</blockquote>
+<p><strong>不做的理由</strong>：</p>
+<blockquote>异步系统的头号故障不是性能，是<strong>任务永远卡在 running</strong>。</blockquote>
+<p>所以实现里做了三重兜底：</p>
+<div class="table-wrap"><table><thead><tr><th>机制</th><th>参数</th><th>作用</th></tr></thead><tbody><tr><td>心跳</td><td><code>heartbeatAt</code></td><td>执行器定期续期</td></tr><tr><td>停滞判死</td><td><code>stallMs = 240s</code></td><td>超时无心跳 → 判失败，释放槽位</td></tr><tr><td>进程内 Promise 终态</td><td>—</td><td>正常结束一定会收敛</td></tr></tbody></table></div>
+<h3 id="3-2-为什么默认-concurrency-1">3.2 为什么默认 <code>concurrency = 1</code><a class="anchor" href="#3-2-为什么默认-concurrency-1" aria-label="锚点">#</a></h3>
+<p><code>app.js:800</code> 注释（原文提到「4GB 显存」，那是当时那台机器的容量；<strong>判据是&quot;显存是否够同时放下这几个模型&quot;，而不是某个固定数字</strong>）：</p>
+<blockquote>点歌队列：GPU 并发固定 1（Demucs / RVC / DiffSinger 在显存不足时不能并存）</blockquote>
+<p><strong>只要显存放不下 Demucs / RVC / DDSP / DiffSinger 同时常驻，就只能串行跑一个。</strong> 这不是「保守」，是物理限制。</p>
+<p>显存充裕的机器可以调大 <code>initSongJobs({ concurrency })</code>——<code>JobQueue</code> 本身支持并发 &gt;1，第 3.3 节的能力（去重、优先级、心跳）都不受影响。但要先实测确认几个引擎真的能同时驻留，别只看标称容量。</p>
+<blockquote>⚠️ 本文其余章节默认 <strong>concurrency=1</strong>。如果你改了并发，§4.3 和 §5.7 里那些「先停常驻服务释放显存」的协调代码可以简化——但<strong>不能直接删</strong>，它们同时兼任&quot;避免引擎互相抢到 OOM&quot;的职责。</blockquote>
+<h3 id="3-3-队列能力清单">3.3 队列能力清单<a class="anchor" href="#3-3-队列能力清单" aria-label="锚点">#</a></h3>
+<div class="table-wrap"><table><thead><tr><th>能力</th><th>实现</th><th>为什么需要</th></tr></thead><tbody><tr><td>去重</td><td><code>byKey</code> Map，在途同 key 合并</td><td>同一句歌词连点两次不该烧两遍 GPU</td></tr><tr><td>内容寻址缓存</td><td><code>cache</code> Map，<code>cacheTtlMs = 6h</code></td><td>命中直接复用，秒回</td></tr><tr><td>优先级</td><td><code>priority</code> 数字，大的先跑</td><td>用户主动点歌 &gt; 后台任务</td></tr><tr><td>会话内限流</td><td><code>MAX_ACTIVE_PER_CHAT = 2</code></td><td>防一个人把 GPU 占一晚上</td></tr><tr><td>真取消</td><td><code>ctl.signal</code> + <code>canceledError()</code></td><td>见下</td></tr><tr><td>持久化</td><td><code>jobs.jsonl</code></td><td>重启不丢、可事后查</td></tr></tbody></table></div>
+<p><strong>「真取消」值得单说</strong>。群里实测过：</p>
+<blockquote>群友说「别唱了」，模型嘴上答应「欸 那我不唱了」，队列里的作业照跑，两分钟后又把歌发出来 —— 所以「不唱」必须是真取消。</blockquote>
+<p>所以有 <code>cancelSongJobsByChat(chatKey)</code>，且 <code>sing-song.js</code> 在每个阶段之间都检查 <code>signal.aborted</code>：</p>
+<pre class="code" data-lang="js"><code>if (signal?.aborted) throw Object.assign(new Error('已取消'), { code: 'CANCELED', retryable: false });</code></pre>
+<h3 id="3-4-缓存键是-内容寻址">3.4 缓存键是「内容寻址」<a class="anchor" href="#3-4-缓存键是-内容寻址" aria-label="锚点">#</a></h3>
+<p><code>sing</code> 的 key（<code>song-jobs.js:264</code>）：</p>
+<pre class="code" data-lang="js"><code>'sing|' + [voice, lyrics, melodyName, melodyTrans, bpm, key,
+           withAcc?1:0, noVc?0:1, noMelody?0:1,
+           melodyPlan ? `${src}:${start}:${dur}` : 'noauto'].join('|')</code></pre>
+<p>参数全一致才命中。命中后<strong>必须补投递</strong>给这次请求者：</p>
+<blockquote>命中历史成品：必须补投递给「这次」的请求者，否则「秒回」会变成「什么都不发」</blockquote>
+<h3 id="3-5-进度是-假曲线-但设计有讲究">3.5 进度是「假曲线」，但设计有讲究<a class="anchor" href="#3-5-进度是-假曲线-但设计有讲究" aria-label="锚点">#</a></h3>
+<p>引擎没有阶段输出（DiffSinger 只吐最终结果），所以用 <code>elapsed</code> 推算。<code>song-jobs.js:314</code>：</p>
+<blockquote>用指数曲线而不是线性：线性的会在估时用完后卡在 92% 不动，用户看到「进度条不走了」比看到慢更慌；指数曲线会一直缓慢爬升。</blockquote>
+<p><strong>两段式</strong>：扒谱占 4~36%，渲染占 38~96%。因为扒谱期间 Demucs 一分多钟不吐一行日志，没有这条假曲线用户会以为任务死了。</p>
+<h3 id="3-6-估时用实测中位数校准-不是固定公式">3.6 估时用实测中位数校准（不是固定公式）<a class="anchor" href="#3-6-估时用实测中位数校准-不是固定公式" aria-label="锚点">#</a></h3>
+<p><code>estimateSingMs</code> / <code>estimateCoverMs</code> 只当<strong>下限</strong>，实际取最近 6 次同类作业的中位数：</p>
+<pre class="code" data-lang="js"><code>function calibrated(kind, baseMs) {
+  const a = costSamples[kind] || [];
+  if (a.length &lt; 2) return baseMs;
+  const med = [...a].sort((x, y) =&gt; x - y)[Math.floor(a.length / 2)];
+  return Math.round(Math.max(baseMs, med * 1.05));   // 只往上修不往下砍
+}</code></pre>
+<p>为什么（<code>song-jobs.js</code> 注释）：</p>
+<blockquote>群里翻过车：同一段歌词第一次 81s、第二次 216s、第三次 124s，而公式只给 75s，于是「大概一分多钟」变成等了三分半 —— 等待预期崩一次，后面说什么都没人信。<br>原因是耗时几乎与歌词长度无关，主要看 GPU 当时忙不忙。</blockquote>
+<p>启动时还会从 <code>jobs.jsonl</code> 回填历史（<code>loadCostHistory()</code>），免得重启又回到乐观基线。</p>
+<hr>
+<h2 id="4-引擎-a-原曲翻唱-路线-a">4. 引擎 A：原曲翻唱（路线 A）<a class="anchor" href="#4-引擎-a-原曲翻唱-路线-a" aria-label="锚点">#</a></h2>
+<p><strong>入口</strong>：<code>src/cover-song.js :: coverSong()</code> → 拉起 <code>diffsinger-hutao/route_a.py</code></p>
+<h3 id="4-1-五个阶段">4.1 五个阶段<a class="anchor" href="#4-1-五个阶段" aria-label="锚点">#</a></h3>
+<p><code>route_a.py</code> 自带 <code>[1/5]</code>~<code>[5/5]</code> 输出，<code>song-jobs.js</code> 直接映射成百分比（这是唯一有<strong>真实</strong>进度的链路）：</p>
+<pre class="code"><code>[1/5] Demucs 人声分离
+[2/5] F0 提取
+[3/5] RVC 音色迁移（跟原唱的真实 F0）
+[4/5] 混音母带
+[5/5] 质检</code></pre>
+<p>实测（15 秒素材）：分离 58s + F0 10s + RVC 54s + 母带 2s ≈ <strong>142s</strong>。</p>
+<h3 id="4-2-人声分离后端">4.2 人声分离后端<a class="anchor" href="#4-2-人声分离后端" aria-label="锚点">#</a></h3>
+<p><code>svc-voice.js :: normalizeSeparator()</code> 归一化，四个合法值：</p>
+<div class="table-wrap"><table><thead><tr><th>值</th><th>特点</th></tr></thead><tbody><tr><td><code>htdemucs</code></td><td>默认，速度正常（约 1× 实时）</td></tr><tr><td><code>htdemucs_ft</code></td><td>人声更干净，慢约 4 倍</td></tr><tr><td><code>mdx_kim</code></td><td>UVR MDX-Net「Kim Vocal 2」，密集编曲泄漏少</td></tr><tr><td><code>mdx_vocft</code></td><td>同上，风格略不同</td></tr></tbody></table></div>
+<p><strong>必须走 <code>normalizeSeparator</code>，不能直接透传</strong>：</p>
+<blockquote>route_a 的 argparse 只认四个值，传错就是退出码 2，而报错只有 python 的 usage 提示，群里看起来像「引擎挂了」。</blockquote>
+<h3 id="4-3-显存协调-这条链最关键的部分">4.3 显存协调（这条链最关键的部分）<a class="anchor" href="#4-3-显存协调-这条链最关键的部分" aria-label="锚点">#</a></h3>
+<p>翻唱走 <strong>CLI 子进程</strong>，要独占 GPU。所以进来先停常驻服务：</p>
+<pre class="code" data-lang="js"><code>const pre = await rvcStatus().catch(() =&gt; null);
+if (pre?.health?.loaded) {
+  stopRvcService({ force: true });
+  stoppedRvc = true;
+  await new Promise((r) =&gt; setTimeout(r, 2000));   // 等显存真的释放
+}</code></pre>
+<p>跑完在 <code>finally</code> 里拉回来。</p>
+<p><strong>为什么必须这么做</strong>：翻唱子进程要同时加载 Demucs（分离）+ RVC（换声）+ 母带链，而常驻 RVC 服务已经占着一份显存。两者相加如果超出可用显存，子进程会直接 OOM 退出——表现出来是「翻唱失败，日志里只有 python 的 CUDA out of memory」。</p>
+<blockquote><strong>显存够不够，取决于&quot;常驻服务 + 翻唱子进程&quot;的峰值相加，而不是单一模型的大小。</strong> 显存充裕的机器上这段停/启逻辑是冗余的，但它不碍事，且能防止不同型号 GPU 上的意外。<strong>改动前先量峰值，别凭标称容量判断。</strong></blockquote>
+<p>同理，<code>ddsp</code> 引擎（知更鸟）和 <code>rvc</code> 也会互相抢显存，<code>sing-song.js:142-146</code> 有同样的协调逻辑：DDSP 起不来就自动退回 RVC，唱完再把 RVC 拉回来。</p>
+<h3 id="4-4-两个必须转绝对路径的原因">4.4 两个必须转绝对路径的原因<a class="anchor" href="#4-4-两个必须转绝对路径的原因" aria-label="锚点">#</a></h3>
+<pre class="code" data-lang="js"><code>srcAbs = path.resolve(ROOT, src.replace(/^file:\/\//, ''));</code></pre>
+<p>因为 <code>route_a.py</code> 以 <code>diffsinger-hutao</code> 为 cwd 启动，相对路径会被解析到 <code>diffsinger-hutao/songs/raw/…</code>，结果是 <strong>Node 侧 <code>existsSync</code> 通过、Python 侧 <code>FileNotFoundError</code></strong>。</p>
+<h3 id="4-5-输入可以是链接">4.5 输入可以是链接<a class="anchor" href="#4-5-输入可以是链接" aria-label="锚点">#</a></h3>
+<p>群友甩一条 B 站/网易云链接就能翻唱，不用先下成文件：</p>
+<pre class="code" data-lang="js"><code>if (/^https?:\/\//i.test(src)) {
+  const got = await resolveLinkAudio(src, { dir: 'cache/incoming', stem: `cover-${Date.now()}` });
+  srcAbs = got.file;
+}</code></pre>
+<h3 id="4-6-酷狗加密文件就地解密">4.6 酷狗加密文件就地解密<a class="anchor" href="#4-6-酷狗加密文件就地解密" aria-label="锚点">#</a></h3>
+<pre class="code" data-lang="js"><code>const useSrc = isKgmFile(srcAbs) ? (await decryptKgmToAudio(...)).file : srcAbs;</code></pre>
+<p>注释说明了症状：群友发过 <code>.kgm.flac</code>（扩展名是 flac、内容是密文），不解密 <code>route_a.py</code> 会在解码那步抛 <code>Output file #0 does not contain any stream</code>。</p>
+<h3 id="4-7-干声-vs-混音-文件名必须分开">4.7 干声 vs 混音：文件名必须分开<a class="anchor" href="#4-7-干声-vs-混音-文件名必须分开" aria-label="锚点">#</a></h3>
+<pre class="code" data-lang="js"><code>const out = `out/${safeName}_路线A_${dur}s${dry ? '_干声' : ''}.wav`;</code></pre>
+<blockquote>缓存键虽然区分了，但 <code>out/</code> 是给用户直接听的，同名会让人拿到错的那个。</blockquote>
+<hr>
+<h2 id="5-引擎-b-歌词真唱-diffsinger">5. 引擎 B：歌词真唱（DiffSinger）<a class="anchor" href="#5-引擎-b-歌词真唱-diffsinger" aria-label="锚点">#</a></h2>
+<p><strong>入口</strong>：<code>src/sing-song.js :: singLyrics()</code> → <code>singWithDiffSinger()</code> → 拉起 <code>diffsinger-hutao/sing_engine.py</code></p>
+<h3 id="5-1-内部流水线">5.1 内部流水线<a class="anchor" href="#5-1-内部流水线" aria-label="锚点">#</a></h3>
+<pre class="code"><code>歌词
+ → 音素化（opencpop 字典，处理 ü→v）
+ → DiffSinger ONNX 推理
+     pitch_steps=10 / variance_steps=10 / acoustic_steps=50
+ → naturalize（加颤音滑音，减机器感）
+ → RVC 或 DDSP 换音色（只换人声，在混伴奏之前）
+ → 混伴奏 → 44.1kHz 输出</code></pre>
+<h3 id="5-2-声库">5.2 声库<a class="anchor" href="#5-2-声库" aria-label="锚点">#</a></h3>
+<p><code>sing_engine.py:41</code> 的 <code>VOICE_BANKS</code>：</p>
+<pre class="code" data-lang="js"><code>hutao  → hu2_tao2
+nahida → na4_xi1_da2
+robin  → zhi1_geng4_niao3</code></pre>
+<p><strong>只有三个</strong>。花火、流萤、芙宁娜、神里绫华<strong>没有唱歌声库</strong> —— 她们能说话（GPT-SoVITS），但让她们「唱歌」会走 TTS→SVC 降级，不是按谱真唱。</p>
+<blockquote>⚠️ 这是接手时最容易误判的地方：加了新音色 ≠ 能唱。要真唱必须有对应的 DiffSinger 声库。</blockquote>
+<p>声库文件：<code>hu2_tao2/hu2_tao2_aco.hu2_tao2.onnx</code>（233MB）+ <code>dsdur</code>/<code>dspitch</code>/<code>dsvariance</code>/<code>dsvocoder</code>。</p>
+<h3 id="5-3-gpu-cpu-自动回退">5.3 GPU → CPU 自动回退<a class="anchor" href="#5-3-gpu-cpu-自动回退" aria-label="锚点">#</a></h3>
+<pre class="code" data-lang="js"><code>try {
+  res = predictor.predict_full_pipeline(..., device='cuda');
+} catch (e) {
+  if (dev !== 'cuda') throw e;
+  predictor = PredAll(vb);                      // 重建
+  res = predictor.predict_full_pipeline(..., device='cpu');
+}</code></pre>
+<p>原因（<code>sing_engine.py:393</code>）：</p>
+<blockquote>onnxruntime-gpu 的 CUDA EP 依赖 <code>cublasLt64_12</code> / <code>cudnn64_9</code> 等 DLL</blockquote>
+<p>起不来就回退 CPU，不让整首歌白跑。</p>
+<h3 id="5-4-旋律来源三级">5.4 旋律来源三级<a class="anchor" href="#5-4-旋律来源三级" aria-label="锚点">#</a></h3>
+<div class="table-wrap"><table><thead><tr><th>来源</th><th>怎么来</th><th>质量</th></tr></thead><tbody><tr><td>旋律库</td><td><code>songs/melodies/&lt;歌名&gt;.json</code></td><td>最好（人工确认过）</td></tr><tr><td>现场扒谱</td><td><code>melody_extract.py</code>：Demucs → CREPE F0 → 音符切分 → melody v2</td><td>好，但要 1 分钟</td></tr><tr><td>算法生成</td><td><code>sing_engine.py</code> 内部</td><td><strong>只是能听，不像原曲</strong></td></tr></tbody></table></div>
+<p><strong>扒谱有准入门槛</strong>（<code>melody-auto.js:34</code>）：</p>
+<pre class="code" data-lang="js"><code>export const MIN_FIT = 0.62;   // 解释率低于 62% 宁可不用</code></pre>
+<blockquote>低于 MIN_FIT 时宁可<strong>不用</strong>、回退算法旋律，也不要用一个跑调的谱糊弄。</blockquote>
+<p>扒谱结果按内容寻址缓存（<code>melodyCacheKey(src, start, dur, separate)</code>），同一次不会再扒。</p>
+<h3 id="5-5-传了旋律就不能传-bpm">5.5 传了旋律就不能传 <code>--bpm</code><a class="anchor" href="#5-5-传了旋律就不能传-bpm" aria-label="锚点">#</a></h3>
+<pre class="code" data-lang="js"><code>if (!melody) args.push('--bpm', String(bpm));</code></pre>
+<p>注释：</p>
+<blockquote>有旋律时不要传 <code>--bpm</code>：让旋律自带的 BPM 说了算（v2 谱面是按原曲 tempo 记的拍）。传了会把 95.7 BPM 的谱按 92 唱，等于整首慢半拍。</blockquote>
+<h3 id="5-6-降级链-每次都如实告知">5.6 降级链（每次都如实告知）<a class="anchor" href="#5-6-降级链-每次都如实告知" aria-label="锚点">#</a></h3>
+<pre class="code"><code>① DiffSinger 真唱（withMelody=true 时）
+   ↓ 失败
+② TTS 念词 + 套旋律模板 + SVC 换音色   ← 「念白式轻唱」
+   ↓ 失败
+③ 纯 TTS</code></pre>
+<p><code>singLyrics()</code> 的返回里有 <code>note</code> 字段，写明当前是哪一档：</p>
+<blockquote><code>已用胡桃的音色念出/轻唱这段歌词。</code><br><code>提示：当前是歌声转换（念白换音色），不是真按谱唱；想真唱请发哼唱或歌曲音频。</code></blockquote>
+<p><strong>这是项目一贯的纪律：不让失败伪装成成功。</strong></p>
+<h3 id="5-7-为什么绝不能用-spawnsync">5.7 为什么绝不能用 <code>spawnSync</code><a class="anchor" href="#5-7-为什么绝不能用-spawnsync" aria-label="锚点">#</a></h3>
+<p><code>sing-song.js:28</code> 的注释，这条很重要：</p>
+<blockquote>DiffSinger 渲染一句要 20~150 秒，<code>spawnSync</code> 会把 Node 的事件循环整个冻住 —— 期间收不到任何 QQ 消息、发不出任何进度、心跳也可能被判超时。<br>改成 async spawn 是异步队列能成立的前提。</blockquote>
+<p>Windows 上还<strong>不要 detached</strong>（会导致 stdio 管道收不到输出），用 <code>windowsHide</code>。</p>
+<hr>
+<h2 id="6-交付层-song-deliver-js">6. 交付层：<code>song-deliver.js</code><a class="anchor" href="#6-交付层-song-deliver-js" aria-label="锚点">#</a></h2>
+<h3 id="6-1-语音条-vs-文件">6.1 语音条 vs 文件<a class="anchor" href="#6-1-语音条-vs-文件" aria-label="锚点">#</a></h3>
+<div class="table-wrap"><table><thead><tr><th>时长</th><th>行为</th></tr></thead><tbody><tr><td>≤ 55 秒</td><td>一条语音条</td></tr><tr><td>55~165 秒</td><td>按 55 秒切成 2~3 条连发（QQ 单条上限 60s，留 5s 余量）</td></tr><tr><td>更长 / 明确要「完整版/文件/下载/高音质」</td><td>发音频文件</td></tr></tbody></table></div>
+<p><strong>默认发语音条</strong>——群里点开就能听，不用下载。这才是「唱歌」这个场景的真实消费方式。</p>
+<p><strong>采样率的差别要记住</strong>：文件版保留原采样率，语音条才转 16k。想听无损的要文件。</p>
+<h3 id="6-2-切分实现">6.2 切分实现<a class="anchor" href="#6-2-切分实现" aria-label="锚点">#</a></h3>
+<p>用 ffmpeg 的 <code>-f segment</code>：</p>
+<pre class="code" data-lang="bash"><code>-ar 16000 -ac 1 -sample_fmt s16 -af afade=t=in:st=0:d=0.02 \
+-f segment -segment_time 55 -reset_timestamps 1 part-%02d.wav</code></pre>
+<p>超过 <code>maxParts = 3</code> 就返回 <code>too-long</code>，让上层改发文件。</p>
+<h3 id="6-3-清理">6.3 清理<a class="anchor" href="#6-3-清理" aria-label="锚点">#</a></h3>
+<p><code>pruneVoiceDir()</code>：只保留最近 200 个、且删 3 天前的，避免 <code>data/voice</code> 无限增长。</p>
+<hr>
+<h2 id="7-一图的完整时序-以-唱反方向的钟-为例">7. 一图的完整时序（以「唱反方向的钟」为例）<a class="anchor" href="#7-一图的完整时序-以-唱反方向的钟-为例" aria-label="锚点">#</a></h2>
+<pre class="code"><code>1. 群友：「唱个反方向的钟」
+2. 模型调 sing_lyrics({ title: '反方向的钟' })
+3. tools.js → planSongRequest() → 判定 route='cover'（songs/raw 里有原曲）
+4. submitSing() → queue.add() → 0.1s 内返回 {queued:true, id, etaMs: 135000}
+5. 模型回：「排上了，大概两分多钟」
+6. 队列拿到执行权：
+   a. 停常驻 RVC 服务（释放显存）
+   b. route_a.py [1/5] Demucs 分离   → 进度 20%
+   c. route_a.py [2/5] CREPE 提 F0   → 进度 40%
+   d. route_a.py [3/5] RVC 换音色    → 进度 60%
+   e. route_a.py [4/5] 混音母带      → 进度 80%
+   f. route_a.py [5/5] 质检          → 进度 100%
+   g. 重启 RVC 服务
+7. doneSing() → deliverCover() → 判断时长 → 切分或直发
+8. QQ 群收到语音条（可能 2~3 条连发）</code></pre>
+<hr>
+<h2 id="8-改代码前必读-坑清单">8. 改代码前必读：坑清单<a class="anchor" href="#8-改代码前必读-坑清单" aria-label="锚点">#</a></h2>
+<p>按「症状 → 根因 → 位置」组织，都是实际踩过的。</p>
+<div class="table-wrap"><table><thead><tr><th>症状</th><th>根因</th><th>位置</th></tr></thead><tbody><tr><td>进度条卡在 92% 不动</td><td>线性进度在估时用完后停止</td><td><code>song-jobs.js:314</code> 用指数曲线</td></tr><tr><td>队列里的作业取消不掉，两分钟后歌还是发出来</td><td>只在入口检查了取消</td><td>每个阶段之间都要查 <code>signal.aborted</code></td></tr><tr><td>时长判断错，该发语音条的发了文件</td><td>两条交付路径各算一套 16k</td><td><code>song-deliver.js</code> 统一</td></tr><tr><td>Python 侧 <code>FileNotFoundError</code>，但 Node 侧 <code>existsSync</code> 通过</td><td>相对路径被按 <code>diffsinger-hutao</code> cwd 解析</td><td><code>cover-song.js:74</code> 必须 <code>path.resolve</code></td></tr><tr><td><code>UnicodeDecodeError</code> 读 <code>character.txt</code></td><td>中文 Windows 默认 GBK</td><td><code>runProcess</code> 必须传 <code>PYTHONUTF8=1</code></td></tr><tr><td>唱不出来，日志说降级成念白</td><td>超时 180s 太短，渲染 20+ 字要 150s+</td><td>已放宽到 600s（<code>sing-song.js</code>）</td></tr><tr><td>进程冻结，收不到 QQ 消息</td><td>用了 <code>spawnSync</code></td><td>必须 async <code>spawn</code></td></tr><tr><td>翻唱 OOM</td><td>没停常驻 RVC 服务</td><td><code>cover-song.js:107</code> 显存协调</td></tr><tr><td><code>Output file #0 does not contain any stream</code></td><td>群友发了酷狗 <code>.kgm</code> 加密文件</td><td><code>cover-song.js:91</code> 就地解密</td></tr><tr><td>整首慢半拍</td><td>有旋律时仍传了 <code>--bpm</code></td><td><code>sing-song.js:173</code></td></tr><tr><td>「引擎挂了」但只有 python usage 提示</td><td><code>separator</code> 传了非法值，退出码 2</td><td>必须走 <code>normalizeSeparator</code></td></tr><tr><td>跑调的「原曲旋律」比算法还难听</td><td>扒谱解释率低也照用</td><td><code>MIN_FIT = 0.62</code> 门槛</td></tr><tr><td>加了新音色以为能唱，结果还是念白</td><td>DiffSinger 声库只有 3 个</td><td><code>sing_engine.py:41 VOICE_BANKS</code></td></tr></tbody></table></div>
+<hr>
+<h2 id="9-当前能力边界-别当成-bug">9. 当前能力边界（别当成 bug）<a class="anchor" href="#9-当前能力边界-别当成-bug" aria-label="锚点">#</a></h2>
+<ol><li><strong>真唱声库只有 3 个</strong>：胡桃 / 纳西妲 / 知更鸟。其余音色唱歌走 TTS→SVC 降级。</li><li><strong>显存不足时，几个引擎不能并存</strong>：Demucs / RVC / DDSP / DiffSinger 同时常驻会超。因此 <code>concurrency</code> 默认为 1，翻唱和真唱前都会先停常驻服务释放显存。 显存充裕的机器可以调大并发，但要<strong>实测峰值</strong>，别只看标称容量（见 §3.2）。</li><li><strong>翻唱质量取决于分离质量</strong>：编曲密集的歌人声会泄漏，<code>mdx_kim</code> 系列比 <code>htdemucs</code> 好但更慢。</li><li><strong>扒谱不是万能的</strong>：解释率 &lt; 62% 会主动放弃，回退算法旋律。</li><li><strong>单次翻唱默认 60 秒</strong>：完整歌要显式传 <code>dur</code>，且耗时按 2.2s/秒素材线性增长。</li></ol>
+<hr>
+<h2 id="10-关键文件索引">10. 关键文件索引<a class="anchor" href="#10-关键文件索引" aria-label="锚点">#</a></h2>
+<div class="table-wrap"><table><thead><tr><th>文件</th><th>职责</th><th>关键导出</th></tr></thead><tbody><tr><td><code>src/tools.js</code></td><td>工具定义（模型看到的）</td><td><code>sing_lyrics</code> <code>sing_cover</code> <code>sing_convert</code> <code>play_song</code></td></tr><tr><td><code>src/song-router.js</code></td><td>路由决策 + 曲库扫描</td><td><code>planSongRequest</code> <code>findLocalSong</code> <code>listMelodyNames</code></td></tr><tr><td><code>src/song-jobs.js</code></td><td>作业编排 + 估时 + 缓存</td><td><code>submitSing</code> <code>submitCover</code> <code>cancelSongJobsByChat</code> <code>listSongJobs</code></td></tr><tr><td><code>src/job-queue.js</code></td><td>通用队列</td><td><code>JobQueue</code></td></tr><tr><td><code>src/song-deliver.js</code></td><td>交付（语音条/文件/切分）</td><td><code>deliverSing</code> <code>deliverCover</code> <code>splitForVoice</code></td></tr><tr><td><code>src/sing-song.js</code></td><td>歌词真唱编排 + 降级</td><td><code>singLyrics</code> <code>singWithDiffSinger</code> <code>parseLyrics</code></td></tr><tr><td><code>src/cover-song.js</code></td><td>原曲翻唱编排</td><td><code>coverSong</code> <code>coverReady</code></td></tr><tr><td><code>src/melody-auto.js</code></td><td>现场扒谱 + 缓存</td><td><code>extractMelodyForSong</code> <code>MIN_FIT</code></td></tr><tr><td><code>src/svc-voice.js</code></td><td>分离后端归一化 + 配置</td><td><code>normalizeSeparator</code> <code>svcConfig</code></td></tr><tr><td><code>src/ddsp-voice.js</code></td><td>DDSP-SVC（知更鸟歌声）</td><td><code>ensureDdspService</code> <code>ddspConfig</code></td></tr><tr><td><code>src/rvc-voice.js</code></td><td>RVC 音色转换</td><td><code>convertVoice</code> <code>stopRvcService</code></td></tr><tr><td><code>src/playlist.js</code> / <code>playback.js</code></td><td>点歌台（播原曲，与唱歌独立）</td><td>—</td></tr><tr><td><code>diffsinger-hutao/route_a.py</code></td><td>翻唱五阶段</td><td>—</td></tr><tr><td><code>diffsinger-hutao/sing_engine.py</code></td><td>DiffSinger 推理</td><td>—</td></tr><tr><td><code>diffsinger-hutao/melody_extract.py</code></td><td>扒谱</td><td>—</td></tr></tbody></table></div>
+<hr>
+<h2 id="11-延伸阅读">11. 延伸阅读<a class="anchor" href="#11-延伸阅读" aria-label="锚点">#</a></h2>
+<ul><li><code>HANDOVER-唱歌链路-2026-10-18.md</code> —— 演进史（v3→v8），含大量实测数据与「为什么放弃 Seed-VC」</li><li><code>docs/点歌台-设计与使用.md</code> —— 点歌台（播原曲）与唱歌是两条独立链路</li><li><code>docs/链接翻唱-2026-10-21.md</code> —— 链接输入的处理</li><li><code>docs/音频格式兼容-2026-10-21.md</code> —— KGM 等加密格式</li><li><code>docs/ARCH-升级方案-2026-10-19.md</code> §3 —— 队列的设计取舍</li></ul>
+<hr>
+<h2 id="12-本文与代码的一致性">12. 本文与代码的一致性<a class="anchor" href="#12-本文与代码的一致性" aria-label="锚点">#</a></h2>
+<p>写了具体行号的地方，都是本文写作时（2026-10-31）实测读过的。<br><strong>代码会变，行号会漂。</strong> 判断一致性优先看这几个函数是否还叫这个名字：</p>
+<pre class="code" data-lang="bash"><code>grep -n &quot;planSongRequest&quot; src/song-router.js
+grep -n &quot;class JobQueue&quot; src/job-queue.js
+grep -n &quot;export async function singLyrics&quot; src/sing-song.js
+grep -n &quot;export async function coverSong&quot; src/cover-song.js
+grep -n &quot;export async function deliverSing&quot; src/song-deliver.js</code></pre>
+<p>若其中一个改名或大改，对应章节需要重写。</p>
+<p><strong>一个自查脚本</strong>（确认环境是否就绪）：</p>
+<pre class="code" data-lang="bash"><code>cd C:/QQAgent
+# DiffSinger 真唱
+ls diffsinger-env/Scripts/python.exe diffsinger-hutao/sing_engine.py diffsinger-hutao/hu2_tao2
+# 翻唱
+ls diffsinger-hutao/route_a.py
+# 扒谱
+ls diffsinger-hutao/melody_extract.py
+# RVC / DDSP
+ls rvc/py310/python.exe rvc/models/*.pth
+node -e &quot;import('./src/song-router.js').then(m=&gt;console.log('melodies:',m.listMelodyNames()))&quot;</code></pre>
+  </main>
+</div>
+</body>
+</html>

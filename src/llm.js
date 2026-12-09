@@ -1,4 +1,5 @@
-// OpenAI 兼容 Chat Completions 客户端（非流式；QQ 本身不支持流式，没必要）。
+// OpenAI 兼容 Chat Completions 客户端。
+// QQ 侧只用非流式（发一条消息不需要流式）；通话侧要流式 —— 见 chatCompletionStream。
 // 支持工具调用、usage 统计、可自选模型 —— 这是与 DSH 解耦后的"大脑"接口。
 import { getConfig } from './config.js';
 import { priceOf, ratesOf } from './prices.js';
@@ -95,6 +96,138 @@ export async function chatCompletion({ messages, tools = null, toolChoice = 'aut
     model: data.model ?? modelId,
     raw: data
   };
+}
+
+/**
+ * 流式对话（SSE）。每收到一小段文本就调一次 onDelta —— 通话靠它把
+ * "等模型全写完"变成"第一句一成型就开始合成"。
+ *
+ * 刻意**不支持 tools**：电话里没人等它搜网页，而且流式 + 工具调用会让
+ * "已经念出去的半句"没法回收。需要工具的路径继续走 chatCompletion。
+ *
+ * @param {object} args
+ * @param {Array} args.messages
+ * @param {(piece: string) => void} [args.onDelta]
+ * @returns {Promise<{message: {content: string}, finishReason: string|null, usage: object|null, model: string}>}
+ */
+export async function chatCompletionStream({
+  messages, temperature = null, signal = null, model = null, maxTokens = null,
+  thinking = null, baseUrl = null, apiKey = null, onDelta = null
+} = {}) {
+  const cfg = getConfig().api;
+  const modelId = String(model || cfg.model || '').trim();
+  const endpointBase = String(baseUrl || cfg.baseUrl || '').trim();
+  const endpointKey = apiKey === null || apiKey === undefined ? cfg.apiKey : apiKey;
+  if (!endpointBase) throw new Error('没有配置模型端点（api.baseUrl 为空）');
+  if (!modelId) throw new Error('没有配置模型名（api.model 为空）');
+
+  const body = { model: modelId, messages, stream: true };
+  if (thinking) {
+    try {
+      dialectFor({ baseUrl: endpointBase, model: modelId }).apply(body, thinking);
+    } catch {
+      if (String(thinking) === 'off') body.thinking = { type: 'disabled' };
+    }
+  }
+  const outputLimit = Number(maxTokens ?? cfg.maxOutputTokens) || 0;
+  if (outputLimit > 0) body.max_tokens = outputLimit;
+  const temp = temperature === null ? (cfg.temperature ?? 0.8) : temperature;
+  if (temp !== null && temp !== undefined && Number.isFinite(Number(temp))) body.temperature = Number(temp);
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(new Error('请求超时')), Math.max(5000, Number(cfg.timeoutMs) || 180000));
+  if (signal) {
+    if (signal.aborted) controller.abort(signal.reason ?? new Error('aborted'));
+    else signal.addEventListener('abort', () => controller.abort(signal.reason ?? new Error('aborted')), { once: true });
+  }
+
+  const hygiene = { removed: 0 };
+  const safeBody = sanitizeDeep(body, hygiene);
+  if (hygiene.removed > 0) {
+    console.warn(`[text-hygiene] 请求体里有 ${hygiene.removed} 个孤立代理项已摘掉（多半是某处按字符截断了 emoji）`);
+  }
+
+  let res;
+  try {
+    res = await fetch(joinUrl(endpointBase, '/chat/completions'), {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', ...authHeaders(endpointKey) },
+      body: JSON.stringify(safeBody),
+      signal: controller.signal
+    });
+  } catch (error) {
+    clearTimeout(timer);
+    if (error?.name === 'AbortError') throw new Error(`模型请求超时（${cfg.timeoutMs}ms）`);
+    throw new Error(`模型请求失败：${error?.cause?.message ?? error?.message ?? error}`);
+  }
+
+  if (!res.ok) {
+    clearTimeout(timer);
+    const text = await res.text().catch(() => '');
+    throw new Error(`模型 API HTTP ${res.status}：${text.slice(0, 500)}`);
+  }
+
+  // 有的网关会把 stream:true 当没看见，直接回一坨 JSON。照单收下并当成一个 delta。
+  const contentType = String(res.headers?.get?.('content-type') ?? '');
+  if (contentType.includes('application/json') || !res.body || typeof res.body.getReader !== 'function') {
+    clearTimeout(timer);
+    const data = await res.json().catch(() => { throw new Error('模型 API 返回了无法解析的 JSON'); });
+    const content = String(data?.choices?.[0]?.message?.content ?? '');
+    if (content && onDelta) onDelta(content);
+    return {
+      message: { content },
+      finishReason: data?.choices?.[0]?.finish_reason ?? null,
+      usage: data?.usage ?? null,
+      model: data?.model ?? modelId
+    };
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder('utf-8');
+  let buf = '';
+  let content = '';
+  let finishReason = null;
+  let usage = null;
+  let finished = false;
+
+  const emit = (piece) => {
+    if (!piece) return;
+    content += piece;
+    if (onDelta) {
+      try { onDelta(piece); } catch { /* 回调自己的错不该弄死模型请求 */ }
+    }
+  };
+
+  try {
+    while (!finished) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      let idx;
+      while ((idx = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, idx).replace(/\r$/, '');
+        buf = buf.slice(idx + 1);
+        if (!line || line.startsWith(':') || !line.startsWith('data:')) continue;
+        const payload = line.slice(5).trim();
+        if (payload === '[DONE]') { finished = true; break; }
+        let json;
+        try { json = JSON.parse(payload); } catch { continue; }
+        const choice = json?.choices?.[0];
+        if (choice?.delta) {
+          const delta = choice.delta;
+          if (typeof delta.content === 'string') emit(delta.content);
+          else if (Array.isArray(delta.content)) emit(delta.content.map((p) => p?.text ?? '').join(''));
+        }
+        if (choice?.finish_reason) finishReason = choice.finish_reason;
+        if (json?.usage) usage = json.usage;
+      }
+    }
+  } finally {
+    clearTimeout(timer);
+    try { await reader.cancel(); } catch { /* 已经读完就没什么可 cancel 的 */ }
+  }
+
+  return { message: { content }, finishReason, usage, model: modelId };
 }
 
 /**

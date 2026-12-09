@@ -15,6 +15,7 @@
 import path from 'node:path';
 import fs from 'node:fs';
 import { DATA_DIR } from './config.js';
+import { writeJsonAtomic } from './atomic-write.js';
 
 /** 取时间戳：0 是合法值（测试常用），只有空值/NaN 才回退到当前时间。 */
 function timeOf(v) {
@@ -57,12 +58,21 @@ export function isQuietHour(hour) {
  * @param {string} [p.tier]       reply-gate 给的档位
  * @param {number} [p.hour]       本地小时（0–23）
  * @param {number} [p.moodScore]  心情底色 0–100
+ * @param {number} [p.moodArousal] 心情唤醒度 0–1（mood.arousalOf 的结果）。缺省 = 不参与。
  * @param {boolean} [p.hasSticker]
  * @param {boolean} [p.canVoice]
  * @param {number} [p.sendQuota]  这一轮**真实**还能发几条（-1/缺省 = 不限或未知）
  * @param {object} [p.sticker]    `orchestrator.stickerState()` 的结果：
  *                                `{canSend, kind:'ok'|'run'|'cooldown'|'minute'|'empty'|'off', reason, waitMs}`。
  *                                缺省视为"能发"，保持既有调用方的行为不变。
+ * @param {object} [p.poke]       `orchestrator.pokeState()` 的结果：
+ *                                `{canSend, kind:'ok'|'off'|'cooldown'|'target'|'angry'|'quiet'|'mood', reason, waitMs}`。
+ *                                缺省视为"能拍"，保持既有调用方的行为不变。
+ *                                （与 sticker 同型：把"已经发生过的历史"提前说清楚，
+ *                                  省下"调一次、被拒、再改口"的一整轮。）
+ * @param {object} [p.affinity]   `affinity.behaviorOf(score)` 的结果：
+ *                                `{bubbleDelta, stickerBias, delayMul, pokeBias, teaseOk, tag}`。
+ *                                缺省 / null = 不调制（陌生人身上的默认行为）。
  * @returns {{allowed:Array<{name:string,label:string,reason:string}>, budgets:object, quiet:boolean, note:string}}
  */
 export function planActions({
@@ -70,10 +80,13 @@ export function planActions({
   tier = 'direct',
   hour = new Date().getHours(),
   moodScore = 50,
+  moodArousal = null,
   hasSticker = false,
   canVoice = false,
   sendQuota = -1,
   sticker = null,
+  poke = null,
+  affinity = null,
   rng = Math.random,
 } = {}) {
   const quiet = isQuietHour(hour);
@@ -84,8 +97,25 @@ export function planActions({
   // 2026-10-24 剃刀：上限恒定会把每轮节奏定死成"答满 N 条"（实测一半会话恰好 2 条，
   // "回答+俏皮话"成了机械节奏）。35% 概率少给一条，让 1/2/3 条都自然出现；
   // 测试传固定 rng 保持确定性。
-  const base = BUBBLE_BUDGET[tier] ?? 2;
-  const planned = Math.max(1, base - (rng() < 0.35 ? 1 : 0));
+  let base = BUBBLE_BUDGET[tier] ?? 2;
+  // ── 情绪调制（走 mood 底色）：上头时对需要多接几句的档位多给一条 ──────────
+  // 只对 direct/continuation/named 三个"正在对话"的档位生效；interject/keyword
+  // 本就是把话收在 2 条以内，兴奋也不该升级成刷屏。低落不加（下限已有 1 条兜底）。
+  const arousalN = Number(moodArousal);
+  const excited = Number.isFinite(arousalN) && arousalN > 0.72;
+  if (excited && (tier === 'direct' || tier === 'continuation' || tier === 'named')) {
+    base = Math.min(5, base + 1);
+  }
+  let planned = Math.max(1, base - (rng() < 0.35 ? 1 : 0));
+  // ── 好感度调制（affinity.js 的 behaviorOf）：熟了多一句，生分少一句 ──────
+  // 数值永远不进提示词（见 affinity.js 头注释三条纪律），只在这里改实际预算。
+  // 夹在 1..5：不给"0 条"（那等于让她哑火，沉默该由 SILENT 显式表达），
+  // 也不让它突破 5 条的上限（那是刷屏，不是亲近）。
+  const aff = affinity && typeof affinity === 'object' ? affinity : null;
+  if (aff?.bubbleDelta) {
+    const d = Number(aff.bubbleDelta) || 0;
+    planned = Math.max(1, Math.min(5, planned + d));
+  }
   // ── 额度上限压到真实值（2026-10-29 第 3 轮）──────────────────────────────
   // 以前这里只按档位给数（2~4 条），而发送侧真正允许的可能是 1 条 ——
   // 模型照着 4 条规划，第一条之后全部撞墙，然后再花一整轮补救。
@@ -105,11 +135,24 @@ export function planActions({
   // （51.7%），其中 30 次属于这两条 —— 全部能在调用前就知道。
   // 判定顺序与 send_sticker 的 execute 一致，理由措辞直接复用，避免两套说法。
   const stickerState = sticker && typeof sticker === 'object' ? sticker : null;
-  const stickerOk = hasSticker && (!stickerState || stickerState.canSend !== false);
+  // 生分的时候不发梗图：表情是"熟人之间才敢甩"的东西，对一个刚冷下来的人
+  // 甩表情包，现实里也很少发生。stickerBias < 0 只压动作，不拦她打字。
+  const stickerOk = hasSticker && (!stickerState || stickerState.canSend !== false)
+    && !(aff && Number(aff.stickerBias) < 0);
   const stickerBlocked = hasSticker && stickerState?.canSend === false;
 
   if (stickerOk) add(ACTIONS.STICKER, '发表情包', '表情库可用');
-  if (kind === 'group' && !quiet && Number(moodScore) > 35) {
+  // ── 拍一拍能不能拍（2026-11-08，与表情同型）────────────────────────────
+  // 以前只判"心情 >35 且不是深夜"，而真正拦她的是三层**已经发生过的历史**：
+  // 会话冷却（45 秒）/ 目标冷却（同一个人 20 分钟）/ 连戳炸毛（人家刚连着戳她 4 下）。
+  // 这三条在 pokeState 里就能算出来 —— 提前说清楚，省下"调一次、被拒、再改口"的一整轮。
+  const pokeState = poke && typeof poke === 'object' ? poke : null;
+  // 拍一拍多一道好感度闸：跟一个已经有点生分的人拍一下，是纯粹的冒犯。
+  const pokeOk = kind === 'group' && !quiet && Number(moodScore) > 35
+    && (!pokeState || pokeState.canSend !== false)
+    && !(aff && Number(aff.pokeBias) < 0);
+  const pokeBlocked = pokeState?.canSend === false;
+  if (pokeOk) {
     add(ACTIONS.POKE, '拍一拍', quiet ? '深夜不主动' : '心情与时段都允许');
   }
   if (canVoice && !quiet) add(ACTIONS.VOICE, '发语音', '语音引擎可用且不在深夜');
@@ -120,13 +163,15 @@ export function planActions({
   const budgets = {
     bubbles,
     sticker: stickerOk ? 1 : 0,
-    poke: (kind === 'group' && !quiet && Number(moodScore) > 35) ? 1 : 0,
+    poke: pokeOk ? 1 : 0,
     voice: (canVoice && !quiet) ? 1 : 0,
   };
 
   let note = '';
   if (quiet) note = '现在是深夜，不主动拍人、不发语音；除非被点名，否则少开口。';
-  else if (budgets.poke === 0 && kind === 'group' && Number(moodScore) <= 35) note = '心情偏低，这轮别主动招惹人。';
+  // 心情低的那句只在 pokeState 没说话时才补：pokeState 被挡时下面会把
+  // gesture.js 的原话贴出来（"心情低的时候不主动招惹人"），两句话说的是同一件事。
+  else if (!pokeBlocked && budgets.poke === 0 && kind === 'group' && Number(moodScore) <= 35) note = '心情偏低，这轮别主动招惹人。';
   // 额度比档位更紧时明说：让它把话合并成一条说完，而不是先发个引子再撞墙。
   if (bubbles < planned) {
     note = (note ? `${note} ` : '')
@@ -136,6 +181,13 @@ export function planActions({
   if (stickerBlocked) {
     const why = String(stickerState.reason || '').trim() || '这轮发不了表情';
     note = (note ? `${note} ` : '') + `${why}，这轮用文字，别试图发表情。`;
+  }
+  // 拍一拍被挡时同样明说（会话冷却/连戳炸毛/时段/心情）。
+  // 理由直接用 gesture.js 的原话，不另造说法 —— 模型在提示词里看到的那句，
+  // 和 send_poke 被拒时返回的那句必须**一字不差**，否则它会以为是两个问题、试两次。
+  if (pokeBlocked) {
+    const why = String(pokeState.reason || '').trim() || '这轮不适合拍人';
+    note = (note ? `${note} ` : '') + `${why}，这轮别拍，用文字说。`;
   }
 
   return { allowed, budgets, quiet, note, tier, kind };
@@ -167,10 +219,10 @@ export class MentionWait {
 
   #write(map) {
     try {
-      fs.mkdirSync(this.dir, { recursive: true });
-      const tmp = `${this.file}.${process.pid}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify(map, null, 1), 'utf8');
-      fs.renameSync(tmp, this.file);
+      // P0-3：改用唯一实现。原来这里**没有 EPERM 重试** —— Windows 上杀软/索引器
+      // 短暂占用目标文件时 rename 直接失败，catch 只 warn 一行，于是"设了等被叫"
+      // 默默没落盘，重启后就没在等了（没人会去翻这行 warn）。
+      writeJsonAtomic(this.file, map, { pretty: 1 });
     } catch (e) {
       console.warn(`[mention-wait] 写状态失败（已忽略）：${e?.message ?? e}`);
     }

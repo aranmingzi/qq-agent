@@ -8,6 +8,8 @@ import {
   type ReactNode,
 } from 'react';
 
+import { syncDesktopThemeOverlay } from '@/lib/desktop';
+
 export type Theme = 'light' | 'dark' | 'system';
 type ResolvedTheme = 'light' | 'dark';
 
@@ -49,7 +51,8 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
     root.classList.toggle('dark', resolvedTheme === 'dark');
     root.style.colorScheme = resolvedTheme;
     const meta = document.querySelector('meta[name="theme-color"]');
-    meta?.setAttribute('content', resolvedTheme === 'dark' ? '#080b11' : '#f8fafc');
+    meta?.setAttribute('content', resolvedTheme === 'dark' ? '#141312' : '#FAF9F7');
+    syncDesktopThemeOverlay(resolvedTheme);
   }, [resolvedTheme]);
 
   const setTheme = useCallback((next: Theme) => {

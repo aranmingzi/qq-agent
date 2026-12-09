@@ -17,6 +17,7 @@ import {
   resolvePlayQuery, searchTracks,
 } from './playlist.js';
 import { playTrack, isAudioCached } from './playback.js';
+import { playOnlineSong, playOnlineBvid } from './play-online.js';
 
 let senderRef = null;
 let logFn = () => {};
@@ -180,13 +181,36 @@ export async function handlePlaylistCommand({
 
   const r = resolvePlayQuery(query, { lib });
   if (!r.track) {
-    if (r.reason === 'ambiguous') await reply(formatCandidates(r.candidates, { keyword: query }));
-    else if (r.reason === 'notCached') {
-      await reply(`这个 BV 号（${r.bvid}）还没缓存，点不了原曲。\n先在 B站客户端缓存下来，再让主人 #重扫歌单。`);
-    } else if (r.reason === 'collection') {
+    if (r.reason === 'ambiguous') {
+      await reply(formatCandidates(r.candidates, { keyword: query }));
+      return true;
+    }
+    if (r.reason === 'collection') {
       const t = r.candidates[0].track;
       await reply(`《${t.title}》是合集/语音包（${Math.round(t.duration / 60)} 分钟），整段发太大。\n确实要听就回 #点歌 ${t.no}`);
-    } else await reply(`歌单里没找到「${query}」。\n试试 #搜歌 ${query}，或 #歌单 看看都有什么。`);
+      return true;
+    }
+
+    // ── 点歌台里没有 → 自己上网找 ──
+    // 以前这里直接回「歌单里没找到」，群友的体感是「报个歌名她不会放」。
+    // 唱歌那条链路（sing_lyrics / sing_cover）早就会自己扒，点歌没有理由不扒：
+    // 对群友来说「放首XX」和「唱个XX」都是「给她一首歌」，不该一个有兜底一个没有。
+    if (cd > 0) lastPlayAt.set(cooldownKey, Date.now());
+    await reply(`🔎 歌单里没有「${query}」，我自己上网找找…`);
+
+    let picked = null;
+    try {
+      picked = r.reason === 'notCached'
+        ? await playOnlineBvid(sender, chatKey, r.bvid, { requester: senderName, replyToMessageId: messageId ?? null, log: logFn })
+        : await playOnlineSong(sender, chatKey, query, { requester: senderName, replyToMessageId: messageId ?? null, log: logFn });
+    } catch (error) {
+      logFn(`[playlist] 上网找《${query}》失败：${error?.message ?? error}`);
+    }
+    if (picked) {
+      logFn(`[playlist] ${chatKey} 上网点播《${picked.track.title}》（${picked.hit?.via || 'online'}）→ ${picked.mode} ${Math.round(picked.totalMs / 100) / 10}s`);
+      return true;
+    }
+    await reply(`「${query}」网上也没找到（缓存 → 网易云 → 酷我 → B站 都试过了）。\n换个歌名再试一次，或者把歌发成文件/语音。`);
     return true;
   }
 

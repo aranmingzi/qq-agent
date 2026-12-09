@@ -6,12 +6,14 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { getConfig, ROOT, DATA_DIR, resolvePersona } from './config.js';
+import { getConfig, ROOT, DATA_DIR, resolvePersona, ENGINE_ROOT } from './config.js';
 import { synthesizeSpeech, qwenAudioConfig, transcribeSpeech, qwenAsrConfig, isCosyvoice } from './qwen-audio.js';
 import { convertVoice, rvcConfig, rvcModelForVoice } from './rvc-voice.js';
+import { rvcModelLabel, voiceLabel } from './voice-names.js';
 import { singSong, convertSinging, svcConfig, svcHealth, ensureSvcService } from './svc-voice.js';
-import { singLyrics, parseLyrics, toVoice16k, diffSingerReady } from './sing-song.js';
+import { singLyrics, parseLyrics, toVoice16k, diffSingerReady, singersReady, singersSingable, singerCapability } from './sing-song.js';
 import { coverSong, coverReady } from './cover-song.js';
+import { resolveCoverScope, describeCoverScope, SHORT_SEC } from './cover-scope.js';
 import {
   submitSing, submitCover, songQueueReady, listSongJobs, cancelSongJob, cancelSongJobsByChat,
 } from './song-jobs.js';
@@ -23,39 +25,71 @@ import { suggestToolName, describeToolSuggestion } from './tool-name-hint.js';
 import { ensureLibrary, resolvePlayQuery, playlistConfig } from './playlist.js';
 import { playTrack } from './playback.js';
 import { saveVoiceBuffer, deliverSing, deliverCover, pruneVoiceDir } from './song-deliver.js';
-import { resolveFfmpeg, runProc } from './media-tools.js';
+import { resolveFfmpeg, runProc, runProcToFile } from './media-tools.js';
 import { imageSize, parseDataUrl } from './image-meta.js';
 import { VISION_STRUCT, VISION_BRIEF, planImageSegments, segmentNote, segmentLabel } from './vision-prompt.js';
 import { splitGifFrames } from './gif-frames.js';
 import { isKgm, decryptKgmToAudio } from './kgm.js';
-import { classifyUrl, resolveLinkAudio, pickUrlFromText } from './link-audio.js';
+import { classifyUrl, resolveLinkAudio, pickUrlFromText, isQqCardUrl } from './link-audio.js';
+import { findSongOnline, lookupLyrics } from './song-online.js';
+import { playOnlineSong, playOnlineBvid } from './play-online.js';
 import { decryptEncryptedAudio } from './audio-decrypt.js';
-import { gsvSpeak, gsvHealth, GSV_VOICES } from './gpt-sovits.js';
-import { resolveTone, describeTone, guessTone } from './voice-delivery.js';
+import { gsvSpeak, gsvHealth, GSV_VOICES, gsvVoiceRef, gsvVoiceKeys } from './gpt-sovits.js';
+import { resolveTone, describeTone, guessTone, intensityFactor } from './voice-delivery.js';
 import { EMOTION_NAMES } from './vibe.js';
-import { seedVcConvert, seedVcHealth } from './seed-vc.js';
+import { seedVcConvert, seedVcHealth, seedVcSetTarget } from './seed-vc.js';
 import { toSpeechText } from './colloquial.js';
+
+// ── 可用音色（磁盘真相源，别再写死名单）──────────────────────────────────────
+// 2026-11-15：工具 schema 里的 enum 一度是手写的 8 项，磁盘上却有 11 个语音包 ——
+// 新装的今汐/卡提希娅/云璃在设置页能选、模型却调不出来。现在启动时从注册表取。
+//   TTS_VOICE_KEYS：gpt-sovits-models/ 里有参考音频的（=能说话、也能当翻唱音色）
+//   SVS_VOICE_KEYS：真唱声库 ∪ 有参考音频的（=点了能出声）。
+//     ★ 只有 5 个角色有自己的 DiffSinger 声库，其余 6 个走「借 hutao 声库唱 →
+//       Seed-VC 换音色」，所以不能再用 singersReady()（那会把它们全排除掉）。
+const TTS_VOICE_KEYS = (() => {
+  try {
+    const k = gsvVoiceKeys();
+    return k.length ? k : ['hutao'];
+  } catch { return ['hutao']; }
+})();
+const SVS_VOICE_KEYS = (() => {
+  try {
+    const k = singersSingable();
+    return k.length ? k : ['hutao'];
+  } catch { return ['hutao']; }
+})();
+const voicePairs = (keys) => keys.map((k) => `${voiceLabel(k) || k}(${k})`).join('、');
 import { normalizeMessageList, unquoteJsonString, wavDurationSec, todayKey } from './util.js';
-import { looksLikeInternalNote, looksLikeFakeAbsence } from './monologue-guard.js';
+import { looksLikeInternalNote, looksLikeFakeAbsence, looksLikeTeaser, teaserOnlyDelivery } from './monologue-guard.js';
 import { formatStickerList, stickerLocalCopy, parseStickerLogId, isStickerSendable } from './stickers.js';
 import { validateImageUrl, safeFetchBinary } from './safe-fetch.js';
 import { listEntries as listDiaryEntries, readEntry as readDiaryEntry, writeDiaryFor } from './diary.js';
 import { chatCompletion } from './llm.js';
 import { looksEmptyBody, normalizeUrl, firstUrlIn } from './html-text.js';
 import { pokeBudget, atBudget, matchMember } from './gesture.js';
-import { webSearch, webFetch, anysearchSearch } from './web-search.js';
-import { watchVideo, videoConfig, findVideoUrl } from './video-intel.js';
+import { webFetch, searchWeb } from './web-search.js';
+import { platformSearch, hotBoard, normalizePlatform, PLATFORMS } from './platform-search.js';
+import { watchVideo, videoConfig, findVideoUrl, cardTitleFromText } from './video-intel.js';
 import { searchMemes, proposeMeme } from './memes.js';
 import { forgetFact } from './memory-facts.js';
 import { forgetGroupFact } from './group-facts.js';
 import { lookupMemeWiki } from './meme-wiki.js';
 import { getMentionWait } from './action-planner.js';
+import { getAffinity, AFFINITY_DELTAS } from './affinity.js';
+import { resolveReaction, describeReactions, REACTION_NAMES } from './emoji-react.js';
+import { canRecall, RECALL_WINDOW_MS } from './recall-rule.js';
 import { analyzeWithVision } from './vision-client.js';
 
-// 本工具允许读发的本地目录：项目内的 workspace/ 与 dsh-work/，外加系统临时目录。
+// 本工具允许读发的本地目录：workspace/ 与 dsh-work/，外加系统临时目录。
 // 不写死部署路径（历史上是 /root/qq-agent-v2/...），换机器/换目录自动跟着走。
-const WORKSPACE_DIR = path.join(ROOT, 'workspace');
-const DSH_WORK_DIR = path.join(ROOT, 'dsh-work');
+//
+// 为什么不直接用 ROOT：版本化安装之后 ROOT 是 versions/<v>/app（只读，升级就被换掉），
+// 而 workspace/ 与 dsh-work/ 是**用户的东西**（任务产物、草稿、DSH 中间文件），
+// 必须落在安装根的 data 旁边。启动器会用这两个环境变量把它们指过去；
+// 开发树（没有这两个变量）行为与今天完全一致。
+const WORKSPACE_DIR = process.env.QQ_AGENT_WORKSPACE || path.join(ROOT, 'workspace');
+const DSH_WORK_DIR = process.env.QQ_AGENT_WORK_ROOT || path.join(ROOT, 'dsh-work');
 const TEMP_DIRS = ['/tmp', ...(process.env.TMPDIR ? [process.env.TMPDIR] : [])];
 const LOCAL_PATH_PREFIXES = [WORKSPACE_DIR, DSH_WORK_DIR, ...TEMP_DIRS];
 
@@ -452,7 +486,7 @@ export async function loadVoiceBytes(ctx, rec) {
 //
 // 这段代码把 A 变成默认：群友发过来（或给直链）→ 落进 songs/raw → 这首歌**永久进曲库**，
 // 这次能翻唱，以后再报歌名也直接命中，不用再发第二次。
-const RAW_SONG_DIR = path.join(ROOT, 'songs', 'raw');
+const RAW_SONG_DIR = path.join(ENGINE_ROOT, 'songs', 'raw');
 // 参考音频（哼唱/片段）不进曲库：它不是一首完整的歌，混进 songs/raw 会被点歌误命中
 const INCOMING_DIR = path.join(ROOT, 'cache', 'incoming');
 const SONG_EXTS = ['wav', 'mp3', 'flac', 'm4a', 'ogg', 'aac', 'ape'];
@@ -479,7 +513,11 @@ async function transcodeToSongWav(file) {
   const ff = resolveFfmpeg();
   if (!ff) throw new Error('这个音频格式要先转码才能唱，但本机没找到 ffmpeg');
   const out = file.replace(/\.[^.]+$/, '') + '.wav';
-  const r = await runProc(ff, ['-y', '-i', file, '-ar', '44100', '-ac', '2', out], { timeoutMs: 300000 });
+  // ★ 走管道落盘：引擎自带 ffmpeg 4.2.1 在这台机器上写不进 songs/raw（Permission denied），
+  //   只有 Node 落得进去（2026-11-17 实测；同招见 media-tools.js runProcToFile 注释）。
+  const r = await runProcToFile(ff, [
+    '-y', '-i', file, '-ar', '44100', '-ac', '2', '-f', 'wav', 'pipe:1',
+  ], out, { timeoutMs: 300000 });
   if (r.code !== 0 || !fs.existsSync(out)) {
     throw new Error('音频转码失败：' + String(r.stderr || '').split('\n').slice(-3).join(' ').slice(0, 200));
   }
@@ -636,7 +674,12 @@ export async function fetchAudioFromRef(ctx, args, { maxBytes = 60 * 1024 * 1024
     // 不再是「只认音频直链」：B站/网易云这些链接打开的是一张 HTML 页面，
     // 直接当二进制下回来存成 mp3，翻唱会在 5% 报「Output file #0 does not contain any stream」。
     // 按站点分流交给 link-audio（视频站走 yt-dlp，音乐平台提歌名再去 B站找原曲）。
-    return fetchAudioBufferFromUrl(u, maxBytes, typeof args?.log === 'function' ? args.log : null);
+    //
+    // title 是给 QQ 小程序卡片那条路用的：卡片链接本体只是一张封面图，
+    // 唯一的线索就是卡片上的标题（name / title / 聊天里的 [卡片消息：…]），
+    // 没有它就只能反问群友，所以能拿到就一直往下传。
+    const titleHint = String(args?.title ?? args?.name ?? '').trim() || cardTitleForUrl(ctx, u);
+    return fetchAudioBufferFromUrl(u, maxBytes, typeof args?.log === 'function' ? args.log : null, titleHint);
   }
   throw new Error('要给我音频来源：messageId（群友发的语音/文件）或 url（B站/音乐平台链接、音频直链）');
 }
@@ -647,13 +690,15 @@ export function urlAudioExt(u) {
 }
 
 /**
- * 链接 → buffer。直链 / 视频站 / 音乐平台统一走这里。
+ * 链接 → buffer。直链 / 视频站 / 音乐平台 / QQ 小程序卡片统一走这里。
  *
  * 视频站和音乐平台要落盘再读回来（yt-dlp 直接写文件），所以这里多一次 IO；
  * 换来的是「什么链接都能吃」——以前只认 .mp3 结尾的 URL，
  * 群友贴个 B站链接进来，存下来的是 50KB 的网页，翻唱在 5% 才炸。
+ *
+ * title 只对 QQ 小程序卡片有意义（卡片链接本体是封面图，靠标题去 B站找原曲）。
  */
-export async function fetchAudioBufferFromUrl(u, maxBytes = 60 * 1024 * 1024, log = null) {
+export async function fetchAudioBufferFromUrl(u, maxBytes = 60 * 1024 * 1024, log = null, title = '') {
   const kind = classifyUrl(u);
   if (kind.kind === 'invalid') throw new Error(kind.reason || 'url 必须是 http/https 链接');
   if (kind.kind === 'unknown') {
@@ -663,7 +708,10 @@ export async function fetchAudioBufferFromUrl(u, maxBytes = 60 * 1024 * 1024, lo
     const got = await safeFetchBinary(u, maxBytes);
     return { buffer: got.buffer, ext: urlAudioExt(u), note: '直链', title: urlAudioName(u) };
   }
-  const got = await resolveLinkAudio(u, { dir: INCOMING_DIR, stem: `link-${Date.now()}`, log });
+  const got = await resolveLinkAudio(u, {
+    dir: INCOMING_DIR, stem: `link-${Date.now()}`, log,
+    title: String(title || '').trim(),
+  });
   const size = fs.statSync(got.file).size;
   if (size > Math.max(maxBytes, 150 * 1024 * 1024)) {
     try { fs.unlinkSync(got.file); } catch { /* 临时件 */ }
@@ -720,6 +768,96 @@ function err(message) {
 // 读 wav 时长见 util.wavDurationSec（按 RIFF byteRate 算，不假设位深）
 
 // 语音临时文件清理见 song-deliver.js（同步/异步两条交付路径共用一份实现）
+
+/**
+ * 这批消息里，跟这条链接一起发出来的卡片标题（没有就空串）。
+ *
+ * 为什么需要：QQ 小程序的转发卡片只把 jumpUrl 给我，里面是一张封面图；
+ * 卡片真正的信息（视频标题/歌名）在文字里，形如
+ * 「[卡片消息：标题 — 简介 链接=https://qq.ugcimg.cn/…]」（见 onebot.js 的渲染）。
+ * 拿不到标题，link-audio 就只能回一句「告诉我标题」，白跑一轮。
+ */
+function cardTitleForUrl(ctx, url) {
+  if (!isQqCardUrl(url)) return '';
+  try {
+    const rows = ctx?.store?.recent?.(ctx.chatKey, { limit: 6 }) || [];
+    for (let i = rows.length - 1; i >= 0; i -= 1) {
+      const text = String(rows[i]?.text || '');
+      if (!text.includes(url)) continue;
+      const t = cardTitleFromText(text, url);
+      if (t) return cleanCardTitle(t);
+    }
+  } catch { /* 存档读不到当没有 */ }
+  return '';
+}
+
+/**
+ * 卡片标题收尾：onebot 把卡片的 title 和 desc 拼成「标题 — 简介」，
+ * 而小程序卡的 desc 往往就是「哔哩哔哩」这个 app 名。
+ * 留着它，歌名会变成「燕无歇 — 哔哩哔哩」，入库后按歌名再也搜不到。
+ * 只剥尾部这一段：简介是别的内容时原样保留（那是真信息，不是噪音）。
+ */
+function cleanCardTitle(t) {
+  return String(t || '')
+    .replace(/\s+[-—|]\s*(哔哩哔哩|bilibili|QQ音乐|网易云音乐|酷狗音乐|酷我音乐|小红书|抖音|快手)\s*$/i, '')
+    .trim();
+}
+
+/**
+ * 最近几条消息里最后一条「能认出来」的链接。
+ *
+ * 为什么要它：群友常常只甩一条链接就完事（连「唱这个」都不打），模型拿着这条消息
+ * 直接调 sing_cover、什么参数都不给。工具这时不该反问「链接呢」——
+ * 那条链接就在聊天记录里，自己捞。只认能归类的站（音乐平台/视频站/音频直链/
+ * QQ 小程序卡片），免得把「某条消息里的报错 url」当成一首歌。
+ *
+ * 边界：只看真人发的最近 6 条、20 分钟内的；她自己发的不算（那是她贴出去的，不是请求）。
+ * @returns {{url: string, title: string}}
+ */
+function recentLinkFromChat(ctx, { limit = 6, maxAgeMs = 20 * 60 * 1000 } = {}) {
+  try {
+    const rows = ctx?.store?.recent?.(ctx.chatKey, { limit }) || [];
+    for (let i = rows.length - 1; i >= 0; i -= 1) {
+      const row = rows[i];
+      if (!row || row.self) continue;
+      const ts = Number(row.ts) || 0;
+      if (maxAgeMs && ts && Date.now() - ts > maxAgeMs) continue;
+      const u = pickUrlFromText(row.text);
+      if (!u) continue;
+      const kind = classifyUrl(u);
+      // qqcard：小程序卡片中转链，本体是封面图 —— 但它是「群友点了这首歌」的唯一证据，
+      // 光看站点会把它判成不认识的链接，于是「发卡片过来她装没看见」。
+      if (kind.kind === 'qqcard') {
+        return { url: u, title: cleanCardTitle(cardTitleFromText(String(row.text || ''), u)) };
+      }
+      if (kind.kind === 'music' || kind.kind === 'video' || kind.kind === 'direct') {
+        return { url: u, title: '' };
+      }
+    }
+  } catch { /* 存档读不到 = 当没有，别把工具搞崩 */ }
+  return { url: '', title: '' };
+}
+
+/**
+ * 翻唱要用哪条链接。
+ *
+ * 抽成函数只为一件事：能被测。这段逻辑以前藏在 execute 里，只能靠真在群里聊一遍
+ * 才能验证；而它是「发链接她不会扒」的第一现场，必须有回归测试盯着。
+ *
+ * @returns {{url: string, from: 'args'|'chat'|'', title: string}}
+ *   from 说明链接是从工具参数捞的（可顺势清参数），还是从聊天记录捡的；
+ *   title 只有 QQ 小程序卡片那种链接才有（卡片标题 = 反查原曲的唯一线索）
+ */
+export function pickCoverUrl(ctx, { src = '', name = '' } = {}) {
+  const fromArgs = pickUrlFromText(src) || pickUrlFromText(name);
+  if (fromArgs) return { url: fromArgs, from: 'args' };
+  const fromChat = recentLinkFromChat(ctx);
+  if (!fromChat.url) return { url: '', from: '' };
+  // title 只在真有的时候挂上去：调用方与测试都按 {url, from} 判等，别平白多一个空字段
+  return fromChat.title
+    ? { url: fromChat.url, from: 'chat', title: fromChat.title }
+    : { url: fromChat.url, from: 'chat' };
+}
 
 function midHint(ctx) {
   const mids = ctx.store.recent(ctx.chatKey, { limit: 60 })
@@ -973,6 +1111,21 @@ export function buildToolDefs() {
           const at = resolveAtTarget(ctx, args);
           if (at.error) return err(at.error);
 
+          // ── 硬约束：一轮最多 N 个文字气泡（2026-11-20 改 #2）────────────
+          // 照着隔壁 send_sticker 的 maxPerRun 写法（同一份文件），因为"分条"这件事
+          // 的正确表达是**一次调用传数组**，而不是连调 N 次。连调 N 次时每一批都从
+          // i=0 起算，条间节流全部失效（实测 63.0% 的自我连发间隔 <1000ms）。
+          // 长句（≥60 字，与 sender 的 LONG_TEXT_ALWAYS_SEND 同一条线）永远放行：
+          // 那可能是被额度吞掉后必须补发的正文，不能因为"条数够了"再丢一次。
+          const cfgSendTool = getConfig().send || {};
+          const maxBubbles = Math.max(2, Number(cfgSendTool.maxBubblesPerRun) || 6);
+          const textSentThisRun = (ctx.session?.sent || []).filter((x) => x.type === 'text').length;
+          const allShort = messages.every((t) => String(t).length < 60);
+          if (textSentThisRun >= maxBubbles && allShort) {
+            return err(`本轮已经发了 ${textSentThisRun} 条了，够了 —— 别一条一条往外挤。`
+              + '真有话要补就等下一轮；下次也把想说的合并成一次数组发（数组就是分条，不用连调）。');
+          }
+
           const result = await ctx.sender.sendTextBatch(ctx.chatKey, messages, {
             replyToMessageId: args.replyToMessageId ?? null,
             atUserId: at.id || null
@@ -999,6 +1152,26 @@ export function buildToolDefs() {
             if (shortDrop > 0) note.push(`（另有 ${shortDrop} 条短句按节奏省了，不用补说，也别解释为什么少说了一条。）`);
           }
           if (at.note) note.push(at.note);
+          // ── 只发了预告（2026-10-31 实机，group:10000003）────────────────
+          // 这一批全是「拿去」「给你上点干货」「我这就写」这种话，正文一句都还没有。
+          // 这里**不拦**（分两条发本来是正常的），但必须把话说明白：正文还欠着。
+          // 那次就是没人说这句话 —— 它把"准备好了"当成"已经发了"，下一轮直接 finish，
+          // 用户看到的就是「拿去，不许嫌字多啊」后面一片空白。
+          if (messages.every((t) => looksLikeTeaser(t))) {
+            note.push('（注意：这一批只发出了"拿去/马上给你/上点干货"这类预告，正文还没发。这一轮必须紧接着把内容真正发出来 —— '
+              + '长文就直接用本工具发文本（一次发不完就分段发），真要发文件才用 file 包；'
+              + '真做不到就直说做不了。别只留一句预告就收尾。）');
+          }
+          // ── 说完就到底（2026-11-20 改 #1）──────────────────────────────
+          // 发出去 = 这句话说完了。让 orchestrator 直接收尾，别再花一次完整
+          // 非流式往返（~9.6K token、2~4s）去问"要不要结束"。
+          // 三种例外必须留着这一轮，否则等于把她的话砍掉：
+          //   ① 整批全是预告（"拿去/马上给你"）——正文还欠着，收尾就是"答应了不说"
+          //   ② 有 ≥60 字的长文被额度吞掉 —— 实质内容没送到，得给她补发的机会
+          //   ③ 一条都没真发出去（全被额度省了 / 全失败）
+          const allTeaser = messages.every((t) => looksLikeTeaser(t));
+          const lostLongText = (result.dropped || []).some((d) => String(d.text ?? '').length >= 60);
+          if (result.sent.length && !allTeaser && !lostLongText) ctx.turnEnded = true;
           return ok({ sent: result.sent.length, messageIds: result.sent.map((s) => s.messageId), note: note.join('') });
         } catch (error) {
           return err(error?.message ?? error);
@@ -1525,12 +1698,12 @@ export function buildToolDefs() {
     },
     {
       name: 'send_voice',
-      description: '把一句话用语音发出去（作为 QQ 语音消息）。优先用角色本音（胡桃/纳西妲/花火/流萤/芙宁娜/神里绫华，来自官方微调模型），失败时降级普通 TTS+音色转换。一条消息只能一条语音、不能带文字：想同时说话就先用 send_message 单独发文字。文本要短（建议 ≤120 字，最多 300 字），别拿它念长文；被要求"说句话/用语音"、或想带情绪语气时用它，别频繁发。',
+      description: '把一句话用语音发出去（作为 QQ 语音消息）。优先用角色本音（11 个角色，见 voice 参数枚举，来自各自微调模型），失败时降级普通 TTS+音色转换。一条消息只能一条语音、不能带文字：想同时说话就先用 send_message 单独发文字。文本要短（30~50 字最像人，超过 80 字就分两条或改用文字），别拿它念长文；被要求"说句话/用语音"、或想带情绪语气时用它，别频繁发。',
       parameters: {
         type: 'object',
         properties: {
           text: { type: 'string', description: '要说的话（短句）' },
-          voice: { type: 'string', enum: ['robin', 'hutao', 'nahida', 'sparkle', 'liuying', 'furina', 'ayaka'], description: '一般不用传：发语音的音色由「设置 → 语音音色 → 角色本音」决定（默认忽略本参数）。只有设置里打开了「允许模型临时换音色」时才生效。' },
+          voice: { type: 'string', enum: TTS_VOICE_KEYS, description: '一般不用传：发语音的音色由「设置 → 语音音色 → 角色本音」决定（默认忽略本参数）。只有设置里打开了「允许模型临时换音色」时才生效。' },
           style: { type: 'string', description: '可选：补充说明，短一点。真正的语气由 emotion 决定（见下），这里只写 emotion 表达不出来的细节，如“带点鼻音”“像在耳边小声说”。' },
           emotion: {
             type: 'string',
@@ -1539,6 +1712,13 @@ export function buildToolDefs() {
               + '填了会真的换情绪参考音频（该音色有的话）+ 调语速和韵律，比 style 有效得多。'
               + '开心/兴奋/得意/好奇/害羞/别扭/委屈/失落/没劲/嫌弃/假生气/心疼/累/平静/吃惊/恐惧。'
               + '连续几条语音别用同一个——语气要跟着话题走。'
+          },
+          intensity: {
+            type: 'string',
+            enum: ['轻', '中', '重'],
+            description: '可选：这句话的情绪有多重。轻 = 顺口带一下（默认大多数情况），中 = 正常表达，'
+              + '重 = 真的上心了（安慰人、被伤到、气到、激动到）。不填等于中。'
+              + '它不改情绪，只改力度：同样一句「心疼」，轻是随口一句，重是声音都软下来。'
           },
           replyToMessageId: { type: ['integer', 'string'], description: '可选：要引用的消息 id（聊天记录里的 #数字）' },
           atUserId: { type: ['integer', 'string'], description: '可选：要 @ 的 QQ 号' }
@@ -1558,16 +1738,12 @@ export function buildToolDefs() {
           const modelVoice = String(args.voice || '').trim().toLowerCase();
           const voiceKey = (cfg.allowModelPick && modelVoice) || cfgVoice || modelVoice || 'hutao';
           const rvNow = rvcConfig();
-          // 知更鸟没有 GPT-SoVITS 模型：voice=robin 走 RVC。
-          // ★ preferOverGsv 只对胡桃生效：它当初是为了绕开"胡桃 v4 太慢（RTF 3.6~6.9）"。
-          //   RVC 换的是配置里那**一个**模型（默认胡桃），如果对所有音色都套用它，
-          //   请求纳西妲/流萤/芙宁娜/神里绫华时发出去的全是胡桃的声音 —— 音色参数形同虚设。
-          //   新装的几个 v2ProPlus/v4 音色 RTF 约 0.5，没必要再绕。
+          // ★ preferOverGsv 只对胡桃或无 GSV 权重的音色生效（知更鸟已装 v2ProPlus GSV 模型，
+          //   不再硬编码拦截到千问+RVC）。
           const gsvKnown = Object.prototype.hasOwnProperty.call(GSV_VOICES, voiceKey);
-          const useRvcOnly = voiceKey === 'robin'
-            || (rvNow.preferOverGsv === true && (voiceKey === 'hutao' || !gsvKnown));
+          const useRvcOnly = rvNow.preferOverGsv === true && (voiceKey === 'hutao' || !gsvKnown);
           let spoken = null;
-          let engineNote = useRvcOnly ? 'TTS→RVC（知更鸟）' : '';
+          let engineNote = useRvcOnly ? `TTS→RVC（${voiceLabel(voiceKey) || voiceKey}）` : '';
 
           // ── 语气计划（voice-delivery.js）────────────────────────────────
           // 一句话的语气 = 情绪标签 → 参考音频 + 语速偏置 + 韵律参数 + 写法提示。
@@ -1582,7 +1758,9 @@ export function buildToolDefs() {
             voice: voiceKey,
             availableRefs: toneRefs,
             moodScore: ctx.moodScore,
-            strength: cfg.toneStrength,
+            // 强度 = 全局底色（audio.toneStrength）× 这句话的档位（args.intensity：轻/中/重）。
+            // 不传 intensity 时 factor=1，与旧行为逐字节一致；传了才"这句更用力/更轻"。
+            strength: (Number(cfg.toneStrength) || 1) * intensityFactor(args.intensity),
             enabled: cfg.toneAuto !== false
           });
           // style 仍然有用：它只在"情绪没命中"时补位（见 gsvSpeak 里的优先级），
@@ -1596,7 +1774,11 @@ export function buildToolDefs() {
               const gsv = await gsvSpeak(text, { voice: voiceKey, style: args.style, plan: tonePlan });
               spoken = { buffer: gsv.buffer, ext: gsv.ext, characters: text.length, voice: gsv.voice, model: 'gpt-sovits' };
               const toneTag = gsv.emotion ? `/${gsv.emotion}${gsv.mode === 'ref' ? '（换参考音频）' : '（仅参数）'}` : '';
-              engineNote = `角色本音=${gsv.voice}${toneTag}（${(gsv.costMs / 1000).toFixed(1)}s）`;
+              // 聊天参考这一项必须进日志：它是"听起来像不像人"的主开关，
+              // 一直是空说明池子没读到/概率没配上 —— 光听是分辨不出来的，
+              // 很容易误判成"改了没用"。
+              const chatTag = gsv.chat ? ` 聊天参考=${gsv.chat}` : '';
+              engineNote = `角色本音=${gsv.voice}${toneTag}${chatTag}（${(gsv.costMs / 1000).toFixed(1)}s）`;
             } catch (e) {
               engineNote = '角色本音不可用（' + String(e?.message ?? e).slice(0, 80) + '），降级普通 TTS';
             }
@@ -1628,7 +1810,7 @@ export function buildToolDefs() {
 
             try {
               const rv = rvcConfig();
-              // RVC 现在按角色找同名模型（rvc/models/<voice>.pth，花火=huahuo）。
+              // RVC 现在按角色找同名模型（rvc/models/<voice>.pth；只有流萤例外，见 RVC_VOICE_ALIASES）。
               // 找不到就宁可不换：换成胡桃再发，等于把别人的台词演成胡桃。
               const targetModel = rvcModelForVoice(voiceKey);
               if (rv.enabled && targetModel) {
@@ -1643,6 +1825,24 @@ export function buildToolDefs() {
             } catch (error) {
               engineNote += '；RVC 失败';
             }
+          }
+          // ── 人味层（src/voice-humanize.js）──────────────────────────────
+          // 换模型解决不了"啪一下开口"：真人开口前有一口气，说完有余音。
+          // 这一层只在出口补吸气/呼气 + 把 7kHz 以上压一点，失败就放过原音频。
+          // 放在 RVC 之后：气声是合成出来的，不该再被 RVC 的音色模型"翻译"一遍，
+          // 否则那口气会被染成模型的音色，反而不像"这个人刚吸了一口气"。
+          try {
+            const { humanizeAudio, humanizeConfig } = await import('./voice-humanize.js');
+            const hCfg = humanizeConfig(getConfig()?.audio?.humanize);
+            if (hCfg.enabled) {
+              const h = humanizeAudio(spoken.buffer, { text, raw: hCfg });
+              if (h.processed) {
+                spoken = { ...spoken, buffer: h.buffer, ext: 'wav' };
+                if (h.notes.length) engineNote += '；人味=' + h.notes.join('+');
+              }
+            }
+          } catch (error) {
+            engineNote += '；人味层跳过';
           }
           const dir = path.join(DATA_DIR, 'voice');
           fs.mkdirSync(dir, { recursive: true });
@@ -1743,7 +1943,7 @@ export function buildToolDefs() {
             }
           } else if (String(args.url || '').trim()) {
             const u = String(args.url).trim();
-            const got = await fetchAudioBufferFromUrl(u, 60 * 1024 * 1024);
+            const got = await fetchAudioBufferFromUrl(u, 60 * 1024 * 1024, null, cardTitleForUrl(ctx, u));
             buffer = got.buffer;
             srcNote = got.note || '链接';
           } else {
@@ -1762,12 +1962,21 @@ export function buildToolDefs() {
           const doMix = args.mix === undefined || args.mix === null ? true : args.mix !== false;
           let r;
           if (args.engine === 'seedvc') {
-            // Seed-VC 零样本转换：直接把整段音频换成胡桃音色（不分离伴奏）
+            // Seed-VC 零样本转换：把整段音频换成目标角色音色（不分离伴奏）
             const h = await seedVcHealth(5000);
             if (!h.ok) return err('Seed-VC 引擎不可用：' + (h.reason || h.status || '未运行'));
-            if (typeof ctx.emit === 'function') ctx.emit('log', { text: `[唱歌] 用 Seed-VC 零样本转换（CPU 约 3~5 分钟，请耐心）…` });
-            const sv = await seedVcConvert(buffer, { diffusionSteps: 20, f0Condition: true, pitchShift: args.trans ?? 0 });
-            r = { buffer: sv.buffer, ext: 'wav', model: 'seed-vc', vocalSec: sv.seconds };
+            // 谁的声音：args.voice → 语音包里的参考音频；切目标音色是幂等的，服务端会存下来
+            const vcKey = String(args.voice || '').trim().toLowerCase() || 'hutao';
+            const vcRef = gsvVoiceRef(vcKey);
+            if (vcRef) await seedVcSetTarget(vcRef).catch(() => null);
+            if (typeof ctx.emit === 'function') {
+              ctx.emit('log', { text: `[唱歌] Seed-VC 零样本换音色 → ${voiceLabel(vcKey) || vcKey}（约 1 分钟；期间 TTS 会让位，转完自动回来）…` });
+            }
+            const sv = await seedVcConvert(buffer, {
+              diffusionSteps: 20, f0Condition: true, pitchShift: args.trans ?? 0,
+              ref: vcRef || '', handover: true,
+            });
+            r = { buffer: sv.buffer, ext: 'wav', model: 'seed-vc:' + vcKey, vocalSec: sv.seconds, ttsRestart: sv.ttsRestart };
           } else {
             r = doMix
               ? await singSong(buffer, { trans: args.trans ?? null, mix: true, log: null })
@@ -1781,15 +1990,17 @@ export function buildToolDefs() {
           const file = path.join(dir, name);
           fs.writeFileSync(file, r.buffer);
           pruneVoiceDir(dir);
-          const label = '胡桃翻唱';
+          // 回执标签必须跟着真实音色走（以前写死「胡桃翻唱」，选流萤也说胡桃 —— 群里以为没生效）
+          const sangKey = String(args.voice || '').trim().toLowerCase() || 'hutao';
+          const label = (voiceLabel(sangKey) || '角色') + '翻唱';
           // QQ 语音消息有时长上限（超了协议端会拒收），整首歌就走文件发送。
           const maxVoiceSec = Math.max(10, Number(getConfig()?.audio?.svc?.maxVoiceSeconds) || 60);
           const outSec = Math.round(wavDurationSec(r.buffer) * 10) / 10;
           const asFile = outSec > maxVoiceSec;
           let sent = null;
           if (asFile) {
-            sent = await ctx.sender.sendFile(ctx.chatKey, file, '胡桃翻唱-' + Math.round(outSec) + 's.wav');
-            ctx.session.sent.push({ type: 'file', text: `[文件：胡桃翻唱 ${Math.round(outSec)}s]`, at: new Date().toLocaleTimeString('zh-CN', { hour12: false }) });
+            sent = await ctx.sender.sendFile(ctx.chatKey, file, label + '-' + Math.round(outSec) + 's.wav');
+            ctx.session.sent.push({ type: 'file', text: `[文件：${label} ${Math.round(outSec)}s]`, at: new Date().toLocaleTimeString('zh-CN', { hour12: false }) });
           } else {
             // 与 send_voice 一致：NapCat 在别的机器时用 base64 内联
             const useB64 = getConfig()?.audio?.sendAsBase64 === true;
@@ -1824,8 +2035,11 @@ export function buildToolDefs() {
       description: '从「点歌台」（B站缓存整理出来的本地歌单）里点播一首原曲，直接把音频文件发到群里。'
         + '★ 这是「放原曲」，不是让角色翻唱：群友说「放首歌」「点播」「听听XX」「来首XX的原版」用这个；'
         + '说「唱XX」「你来唱」才用 sing_lyrics / sing_cover。'
+        + '★★ 点歌台里没有这首时【系统会自己上网找】：本地缓存 → 网易云外链 → 酷我 → B站 → GitHub 依次退让，扒到音源就直接发，不用你操心。'
+        + '所以你【不要】一上来就回「歌单里没有」—— 先调用本工具，让它自己去找。'
+        + '只有工具返回 found:false（六条源真的都空手）才如实说「这首我没找到」，并且【不许反过来跟群友要链接】。'
         + '★ 匹配不唯一时会返回候选列表，不要自己猜：把序号和歌名用一句话念给群友，让他回「#点歌 序号」。'
-        + '★ 发送是即时的（命中缓存 1 秒内，首次转码约 3~6 秒），不需要排队，也不要说「稍等几分钟」。',
+        + '★ 发送是即时的（命中缓存 1 秒内，首次转码约 3~6 秒；上网扒会多花十几秒到半分钟，这段时间别说「稍等」）；所以不要主动承诺「几分钟」。',
       parameters: {
         type: 'object',
         properties: {
@@ -1846,6 +2060,19 @@ export function buildToolDefs() {
           if (!kw && args.random !== true) return err('要点哪首？给个歌名或关键词');
 
           const r = resolvePlayQuery(args.random === true ? '随机' : kw, { lib });
+          const sendMode = args.asVoice === true ? 'voice' : undefined;
+          const replyTo = args.replyToMessageId ?? null;
+          const say = (m) => ctx.emit?.('log', { text: m });
+
+          // 点歌台没命中时不再直接回「没有」—— 自己上网找（和唱歌那条链路一个待遇）。
+          // 群友的体感里「放首XX」和「唱个XX」都是「给她一首歌」，两条路不该一个有兜底一个没有。
+          const fallback = async ({ bvid = '' } = {}) => {
+            const picked = bvid
+              ? await playOnlineBvid(ctx.sender, ctx.chatKey, bvid, { replyToMessageId: replyTo, mode: sendMode, log: say })
+              : await playOnlineSong(ctx.sender, ctx.chatKey, kw, { replyToMessageId: replyTo, mode: sendMode, log: say });
+            return picked;
+          };
+
           if (!r.track) {
             if (r.reason === 'ambiguous') {
               return ok({
@@ -1854,13 +2081,6 @@ export function buildToolDefs() {
                   no: c.track.no, title: c.track.title, artist: c.track.artist, score: c.score,
                 })),
                 note: '匹配到多首。用一句话把序号和歌名报给群友，让他回「#点歌 序号」；不要自己替他挑。',
-              });
-            }
-            if (r.reason === 'notCached') {
-              return ok({
-                found: false, candidates: [], bvid: r.bvid,
-                note: `这个 BV 号（${r.bvid}）不在缓存歌单里，点不了原曲。`
-                  + '如实告诉群友「这首还没缓存下来」，不要假装在准备。',
               });
             }
             if (r.reason === 'collection') {
@@ -1872,15 +2092,38 @@ export function buildToolDefs() {
                   + `如果群友确实要，让他回「#点歌 ${t.no}」确认。`,
               });
             }
+
+            // notCached（没缓存的 BV）与 none（歌单里压根没有）都走这里：上网扒。
+            let picked = null;
+            try {
+              picked = await fallback({ bvid: r.reason === 'notCached' ? r.bvid : '' });
+            } catch (error) {
+              say(`[点歌] 上网找失败：${error?.message ?? error}`);
+            }
+            if (picked) {
+              return ok({
+                played: true,
+                title: picked.track.title,
+                artist: picked.track.artist,
+                mode: picked.mode,
+                seconds: picked.seconds,
+                fromOnline: true,
+                via: picked.hit?.via || 'online',
+                note: `点歌台里原本没有这首，已经自己上网扒到${picked.track.artist ? ' ' + picked.track.artist + ' 的' : ''}原曲并发出来了（来源 ${picked.hit?.via || 'online'}）。`
+                  + '用一句话接住即可（比如「放上了」），不要解释找歌/转码过程。',
+              });
+            }
             return ok({
               found: false, candidates: [],
-              note: `歌单里没有《${kw}》。可以换个关键词，或如实告诉群友没有这首；不要编造。`,
+              note: `歌单里没有《${kw}》，自己上网扒也没扒到（本地缓存 → 网易云 → 酷我 → B站 → GitHub 都试过了）。`
+                + '★ 不许反过来跟群友要链接 —— 找歌是你的活。如实说一句「这首我没找到」，'
+                + '最多再给两条省事的出路（换个歌名再点一次 / 让他发个音频文件或语音）。不要编造。',
             });
           }
 
           const out = await playTrack(ctx.sender, ctx.chatKey, r.track, {
-            mode: args.asVoice === true ? 'voice' : undefined,
-            replyToMessageId: args.replyToMessageId ?? null,
+            mode: sendMode,
+            replyToMessageId: replyTo,
           });
           return ok({
             played: true,
@@ -1899,36 +2142,39 @@ export function buildToolDefs() {
     {
       name: 'sing_lyrics',
       description: '群友点歌/让角色唱歌时用这个，有两种用法：①「唱：歌词」这种给了具体歌词 → 填 lyrics；②「唱个反方向的钟」只报了歌名 → 把歌名填 title、lyrics 留空。'
-        + '★ 只给歌名时系统会自动选路：本地曲库有原曲就直接原曲翻唱（RVC，音准节奏跟原唱一致，最像）；只有旋律就按原曲旋律唱；都没有才用算法旋律。所以你不用自己判断用哪个工具。'
+        + '★ 只给歌名时系统会自动选路：本地曲库有原曲就直接原曲翻唱（音准节奏跟原唱一致，最像）；只有旋律就按原曲旋律唱；都没有才用算法旋律。所以你不用自己判断用哪个工具。'
+        + '★★★【自己上网找，别要素材】群友只报了歌名、本地什么都没有时，系统会**自己上网扒原曲**：本地曲库 → 网易云 → 酷我 → B站（搜「歌名+歌手」，挑原唱那条下最高码率音轨）→ GitHub 兜底，音频和歌词一起捞，捞到就直接排翻唱。平台给的是翻唱版/综艺现场版时，系统会先押着、转去 B站 找真原唱。'
+        + '所以你**不要**一上来就回「让群友发文件/给链接/哼一段」—— 先调用本工具，让它自己去找。只有工具返回 needsMelody=true（说明六条源都试过了确实没有）才如实要素材。'
         + '★ 给了歌词又给了歌名、而旋律库里没有这首时，系统会**现场从原曲扒一段旋律**再唱（约多花 1 分钟，自动完成）。所以「唱：xxx」+ 歌名是最像原曲的唱法，鼓励这么用；只有歌词没有歌名才是纯算法旋律。'
-        + '★ 连原曲都没有的歌（曲库里查不到）：让群友**哼一段或发一小段原曲**（语音、文件、音乐链接都行），下次调用时把那条消息填进 messageId，系统从这段音频里扒出旋律再唱 —— 这样唱出来的调是真的，不是现编的。'
-        + '★★★【没有调就不唱】群友既不给音频也不肯哼，而曲库/旋律库里又没有这首歌时，本工具会直接返回 needsMelody=true 拒绝开唱 —— 算法现编的旋律在听众耳朵里就是乱唱。'
-        + '收到 needsMelody 时：用一句话老实要素材（发文件或哼一段都行），【不许说「我唱了」「排上了」】，也不许自己编歌词凑数。'
-        + '★ 默认出干声（清唱人声，不混伴奏）——这样能听清音准和咬字。群友明确要「带伴奏/背景音乐」时传 noAcc=false。'
+        + '★ 找不到音频时系统还会试着单独取歌词（版权受限的歌唱不了原曲，但词往往拿得到），有词就能按谱唱。'
+        + '★★★【没有调就不唱】六条源真的都试过、还是没有原曲，群友又不给音频也不肯哼时，本工具才返回 needsMelody=true 拒绝开唱 —— 算法现编的旋律在听众耳朵里就是乱唱。'
+        + '收到 needsMelody 时：用一句话老实说「这首我没扒到」，给两条省事的出路（点曲库里现有的歌 / 把歌发成文件或语音、哼一段也行），【不许说「我唱了」「排上了」】，也不许自己编歌词凑数，更不许反过来要链接。'
+        + '★ 默认**带伴奏**（成品直接能听）。群友明确说「清唱/不要伴奏/只听人声」时才传 noAcc=true。'
         + (MELODY_NAMES.length
           ? `旋律库现有：${MELODY_NAMES.join('、')}（给了歌词又报了这些歌名时会自动按对应旋律唱）。`
           : '')
-        + '可用角色：胡桃(hutao)、纳西妲(nahida)、知更鸟(robin)。真唱引擎不可用时会自动降级为念白并如实告知。'
+        + `可用角色：${voicePairs(SVS_VOICE_KEYS)}。其中${voicePairs(singersReady())}有专属声库直接真唱，其余角色会用胡桃的声库按谱唱出旋律再换成自己的音色（Seed-VC 零样本，多花约 1 分钟）。真唱引擎不可用时会自动降级为念白并如实告知。`
         + '★ 群友只说「唱首歌」「你来一首」却没点名唱哪首：title 留空即可（系统会唱设置里的默认曲目），别反问「想听什么」。'
         + '★ 本工具是异步的：调用后立即返回排队结果（queued=true，含预计秒数），不会卡住对话。'
         + '拿到排队结果后，只用一句话告诉对方「排上了、大概多久」，绝不要说「马上就好」，也绝不重复调用；成品由系统稍后自动发到本会话。'
-        + '如果返回 needsLyrics=true，说明这首歌只有旋律没有词，要用一句话问群友「要唱哪段词」。',
+        + '如果返回 needsLyrics=true，说明连歌词都没捞到，用一句话问群友「要唱哪段词」。',
       parameters: {
         type: 'object',
         properties: {
           lyrics: { type: 'string', description: '要唱的歌词文本（去标点，≤200 字）。群友只报歌名、没给具体歌词时留空' },
           title: { type: 'string', description: '歌名。群友说「唱个X」但没给歌词时填这里；给了歌词也可以填，系统会自动配上这首歌的原曲旋律' },
-          dur: { type: 'number', description: '仅点歌模式（只给歌名、走原曲翻唱）时有用：要唱多少秒，默认 60，建议 30~90' },
+          dur: { type: 'number', description: `仅点歌模式（只给歌名、走原曲翻唱）时有用：要唱多少秒，默认 ${SHORT_SEC}（正好一条语音条装得下）。想长一点就填秒数，60 秒以上分几条语音条均匀连发，超过约 180 秒自动改发音频文件` },
+          whole: { type: 'boolean', description: '可选：仅点歌模式（只给歌名、走原曲翻唱）时有用：true=整首唱完（改**时长**），系统量出原曲全长（最长 8 分钟）并直接发音频文件。群友说「整首/全曲/完整版/唱完整首/别只唱一段」时**必须**传它 —— 只传 full 不改时长，会只唱 60 秒' },
           start: { type: 'number', description: '仅点歌模式有用：从原曲第几秒开始，默认 0。主歌/副歌常不在开头' },
-          voice: { type: 'string', enum: ['hutao', 'nahida', 'robin'], description: '用谁的声音唱：hutao=胡桃（默认）、nahida=纳西妲、robin=知更鸟（音色更亮更清，唱高音更稳）' },
+          voice: { type: 'string', enum: SVS_VOICE_KEYS, description: `用谁的声音唱：${voicePairs(SVS_VOICE_KEYS)}。不传 = 设置里的默认唱歌音色（hutao 胡桃）` },
           style: { type: 'string', description: '可选：语气/情绪，如“俏皮轻快”“温柔”' },
-          bpm: { type: 'number', description: '可选：速度，默认 92。慢歌 70-85，快歌 100-120' },
-          key: { type: 'string', description: '可选：调性根音，默认 B3（最接近胡桃音区）' },
-          noAcc: { type: 'boolean', description: '可选：true=只要干声（清唱人声，不加自动伴奏），false=带伴奏。不传按设置里的默认（默认干声）。群友说「清唱/不要伴奏/只听人声」就传 true，说「带伴奏/加点背景」就传 false' },
+          bpm: { type: 'number', description: '可选：速度。不传 = 按谱面自带的 BPM（原曲 tempo）；没有谱面时才用 92' },
+          key: { type: 'string', description: '可选：调性根音。不传 = 按谱面反推的主音（如红昭愿 C#4）；没有谱面时才用 B3' },
+          noAcc: { type: 'boolean', description: '可选：true=只要干声（清唱人声，不加伴奏）；false=带伴奏。不传按设置里的默认（默认带伴奏）。群友说「清唱/不要伴奏/只听人声」就传 true，说「带伴奏/加点背景」就传 false' },
           hq: { type: 'boolean', description: '可选：true=发高音质音频文件（44.1kHz）而不是语音条。群友要「高音质」时传' },
-          full: { type: 'boolean', description: '可选：true=发完整音频文件。群友说「要完整版/发文件/下载给我/这段太短」时传。不传默认发语音条（超过约 2 分钟会自动改成文件）' },
+          full: { type: 'boolean', description: '可选：true=发完整音频文件（只管**交付形式**，不改时长）。群友说「发文件/下载给我/别发语音条」时传。⚠️ 群友说「完整版/整首/全曲/别只唱一段」时**不要**只传这个 —— 那是时长问题，必须传 whole=true，否则会只唱 60 秒。' },
           noMelody: { type: 'boolean', description: '可选：true=只念不唱（跳过旋律）' },
-          dry: { type: 'boolean', description: '可选：仅点歌模式（只给歌名、走原曲翻唱）时有用：true=只要干声（清唱人声），false=带原曲伴奏的混音成品。不传按设置默认（默认干声）' },
+          dry: { type: 'boolean', description: '可选：仅点歌模式（只给歌名、走原曲翻唱）时有用：true=只要干声（清唱人声），false=带原曲伴奏的混音成品。不传按设置默认（默认带伴奏）' },
           melody: {
             type: 'string',
             description: MELODY_NAMES.length
@@ -1999,6 +2245,56 @@ export function buildToolDefs() {
             }
           }
 
+          // ── 自己上网找素材（群友只报了歌名，本地什么都没有）──
+          // 以前到这一步就只剩「让群友发文件/给链接」，群友体验就是「报个歌名她不会唱」。
+          // 现在先自己找：本地 → 网易云外链 → 酷我 → B站 → GitHub 五级退让（见 song-online.js），
+          // 音频和歌词一起捞回来。音频会存进 songs/raw，下面的 planSongRequest /
+          // findLocalSong 立刻就能命中 —— 所以这一段只负责「把素材弄到本地」，不改后面的路由。
+          let webSong = null;
+          if (!refAudio && title && !findLocalSong(title)) {
+            const needAudio = !findMelody(title);
+            if (needAudio || !lyrics) {
+              ctx.emit?.('log', { text: `[找歌] 本地没有《${title}》，上网找…` });
+              try {
+                webSong = await findSongOnline(title, {
+                  dir: path.join(ROOT, 'cache', 'fetch'),
+                  log: (m) => ctx.emit?.('log', { text: m }),
+                });
+              } catch (e) {
+                ctx.emit?.('log', { text: `[找歌] 上网失败：${e?.message || e}` });
+              }
+              if (webSong?.file) {
+                // 曲库扫描有 10s 缓存，入库后立刻刷新，下面几步才看得到这首
+                try { listLocalSongs({ fresh: true }); } catch { /* 刷新失败不影响本次 */ }
+                ctx.emit?.('log', {
+                  text: `[找歌] 拿到原曲：${webSong.title || title}${webSong.artist ? ' - ' + webSong.artist : ''}（来源 ${webSong.via}）`,
+                });
+              }
+              // 歌词：★只在「没捞到音频」时才拿它。
+              // 捞到原曲就该走翻唱 —— 原曲的音准节奏天然对，不需要歌词；
+              // 反而一旦把整首词填进 lyrics，就会跳过下面的点歌分支、掉进「有歌词」那条路，
+              // 还会撞上 200 字上限（实测：晴天 669 字直接报错「歌词太长」）。
+              if (!lyrics && webSong?.lyrics && !webSong?.file) {
+                lyrics = webSong.lyrics;
+                ctx.emit?.('log', { text: `[找歌] 顺带拿到歌词 ${lyrics.length} 字` });
+              }
+            }
+          }
+
+          // 网上连能用的音频都没有，但歌词也许有 —— 大量歌曲版权受限下不到音频，
+          // 歌词接口却照常回。有歌词就能走 DiffSinger 按谱唱，比让群友「自己贴歌词」好得多。
+          if (!lyrics && title && !refAudio && !webSong?.lyrics && !findLocalSong(title)) {
+            try {
+              const lyr = await lookupLyrics(title);
+              if (lyr?.text) {
+                lyrics = lyr.text;
+                ctx.emit?.('log', { text: `[找歌] 单独取到歌词 ${lyrics.length} 字（${lyr.from}）` });
+              }
+            } catch (e) {
+              ctx.emit?.('log', { text: `[找歌] 取歌词失败：${e?.message || e}` });
+            }
+          }
+
           // ── 点歌模式：只有歌名，没有歌词 ──
           if (!lyrics) {
             // 「唱首歌」但没说唱哪首 → 唱默认曲目，不反问（连歌词也没有才算「什么都没有」）。
@@ -2011,14 +2307,22 @@ export function buildToolDefs() {
             // 群友直接把歌发过来了：不管曲库里有没有，拿这段音频当原曲翻唱 ——
             // 这是「曲库里没有的歌」最直接的唱法，不需要歌词（旋律照抄原唱）。
             if (refAudio && songQueueReady()) {
+              const spec = await resolveCoverScope({
+                src: refAudio, dur: args.dur, whole: args.whole, full: args.full,
+                text: ctx.session?.triggerText,
+                log: (m) => ctx.emit?.('log', { text: m }),
+              });
               const sub = submitCover({
                 chatKey: ctx.chatKey,
                 args: {
                   src: refAudio,
                   name: title,
                   start: Number(args.start) || 0,
-                  dur: Number(args.dur) || 60,
+                  dur: spec.dur,
                   dry: args.dry,
+                  scope: spec.scope,
+                  ...(args.voice ? { voice: args.voice } : {}),
+                  ...(spec.full === true ? { full: true } : {}),
                 },
               });
               if (sub.cached) {
@@ -2054,14 +2358,22 @@ export function buildToolDefs() {
             }
 
             if (playlistHit && songQueueReady()) {
+              const spec = await resolveCoverScope({
+                src: playlistHit.path, dur: args.dur, whole: args.whole, full: args.full,
+                text: ctx.session?.triggerText,
+                log: (m) => ctx.emit?.('log', { text: m }),
+              });
               const sub = submitCover({
                 chatKey: ctx.chatKey,
                 args: {
                   src: playlistHit.path,
                   name: playlistHit.title || title,
                   start: Number(args.start) || 0,
-                  dur: Number(args.dur) || 60,
+                  dur: spec.dur,
                   dry: args.dry,
+                  scope: spec.scope,
+                  ...(args.voice ? { voice: args.voice } : {}),
+                  ...(spec.full === true ? { full: true } : {}),
                 },
               });
               if (sub.cached) {
@@ -2080,16 +2392,83 @@ export function buildToolDefs() {
               });
             }
 
+            // 曲库和点歌台缓存里都没有 → 自己去网上扒（群友只报歌名、不给链接的情形）。
+            // 放在「退化成算法旋律」之前：算法编的调根本不像那首歌，网上扒到的原曲能直接翻唱。
+            // 走 findSongOnline（本地 → 点歌台缓存 → 网易云 → 酷我 → B站 → GitHub 六级退让），
+            // 不只是 B站：网易云/酷我快得多，而且能顺手把歌词带回来。
+            if (!playlistHit && title) {
+              let webHit = null;
+              try {
+                webHit = await findSongOnline(title, {
+                  dir: path.join(ROOT, 'cache', 'fetch'),
+                  log: (m) => ctx.emit?.('log', { text: m }),
+                });
+              } catch (e) {
+                ctx.emit?.('log', { text: `[扒歌] 上网找「${title}」失败：${e?.message || e}` });
+              }
+              if (webHit && songQueueReady()) {
+                ctx.emit?.('log', { text: `[扒歌] 命中来源：${webHit.via}（试过 ${webHit.tried.join(' → ') || '无'}）` });
+                const spec = await resolveCoverScope({
+                  src: webHit.file, dur: args.dur, whole: args.whole, full: args.full,
+                  text: ctx.session?.triggerText,
+                  log: (m) => ctx.emit?.('log', { text: m }),
+                });
+                const sub = submitCover({
+                  chatKey: ctx.chatKey,
+                  args: {
+                    src: webHit.file,
+                    name: webHit.title || title,
+                    start: Number(args.start) || 0,
+                    dur: spec.dur,
+                    dry: args.dry,
+                    scope: spec.scope,
+                    ...(args.voice ? { voice: args.voice } : {}),
+                    ...(spec.full === true ? { full: true } : {}),
+                  },
+                });
+                const e2 = coverEta(sub);
+                const who = webHit.artist ? `${webHit.artist} 的` : '';
+                // 文案要跟命中来源对上：via=library 是曲库里本来就有（上一轮已经扒下来了），
+                // 这时候说「已经上网扒到」会让群友以为每次点歌都现扒一遍。
+                const fromWeb = webHit.via !== 'library';
+                const how = fromWeb
+                  ? `已经上网扒到${who}原曲并排上翻唱（${e2.text}）。`
+                    + '这首歌已存进曲库，以后报歌名就不用再上网找。'
+                  : `曲库里存着这首，已按原曲翻唱排上队（${e2.text}）。`;
+                return ok({
+                  queued: true, routed: 'cover', jobId: sub.id, position: sub.position,
+                  etaSec: e2.eta, waitSec: e2.wait, etaTotalSec: e2.total, dupOf: sub.dupOf || '',
+                  source: webHit.source || '', via: webHit.via || '',
+                  note: `《${webHit.title || title}》${how}`
+                    + '你只需要用一句话告诉对方「找到了、排上了、大概几分钟」，不要说"马上就好"，也不要重复调用本工具。'
+                    + (sub.dupOf ? '注意：同一首已经在排队了，别再排，告诉对方等一下就行。' : '')
+                });
+              }
+              if (webHit?.lyrics && !songQueueReady()) {
+                ctx.emit?.('log', { text: `[扒歌] 找到原曲但队列没起，改用歌词走真唱` });
+              }
+              if (!webHit) {
+                ctx.emit?.('log', { text: `[扒歌] 网上也没找到「${title}」能用的原曲` });
+              }
+            }
             if (plan.route === 'cover') {
               if (!songQueueReady()) return err('点歌队列还没起来，稍后再试');
+              const spec = await resolveCoverScope({
+                src: plan.src, dur: args.dur, whole: args.whole, full: args.full,
+                text: ctx.session?.triggerText,
+                log: (m) => ctx.emit?.('log', { text: m }),
+              });
               const sub = submitCover({
                 chatKey: ctx.chatKey,
                 args: {
                   src: plan.src,
                   name: plan.title,
                   start: Number(args.start) || 0,
-                  dur: Number(args.dur) || 60,
+                  dur: spec.dur,
                   dry: args.dry,   // 没传就由队列按设置默认（默认干声）
+                  scope: spec.scope,
+                  ...(args.voice ? { voice: args.voice } : {}),
+                  ...(spec.full === true ? { full: true } : {}),
                 },
               });
               if (sub.cached) {
@@ -2134,7 +2513,29 @@ export function buildToolDefs() {
           // 这里只是把「会多花一分钟」提前告诉模型，让它回执时说得准。
           let melodyHint = '';
           // 曲库没有再退到点歌台缓存（B站缓存里的原曲也能现场扒谱）
-          const localSong = title ? (findLocalSong(title) || await findSongInPlaylist(title)) : null;
+          let localSong = title ? (findLocalSong(title) || await findSongInPlaylist(title)) : null;
+
+          // ── 兜底：到这里还没原曲，但群友给了歌词 ──
+          // 上面那段「上网找素材」只在没歌词时才会跑（群友自己贴了词就不必联网），
+          // 于是「有词、无名曲」会一路走到下面被 needsMelody 拦下 —— 明明网上有这首歌。
+          // 所以这里再试一次；找到就存进曲库，下面的 localSong 立刻能看见。
+          if (!localSong && !refAudio && title) {
+            ctx.emit?.('log', { text: `[点歌] 有词但没原曲，再上网找一次「${title}」…` });
+            try {
+              const again = await findSongOnline(title, {
+                dir: path.join(ROOT, 'cache', 'fetch'),
+                log: (m) => ctx.emit?.('log', { text: m }),
+              });
+              if (again?.file) {
+                try { listLocalSongs({ fresh: true }); } catch { /* 刷新失败不影响本次 */ }
+                localSong = findLocalSong(title) || { path: again.file, title: again.title || title };
+                ctx.emit?.('log', { text: `[点歌] 补到原曲：${again.title || title}（来源 ${again.via}）` });
+              }
+            } catch (e) {
+              ctx.emit?.('log', { text: `[点歌] 补原曲失败：${e?.message || e}` });
+            }
+          }
+
           if (!melody && localSong) {
             melodyHint = '，先从原曲现场扒一段旋律（约多花 1 分钟）';
           } else if (!melody && refAudio) {
@@ -2154,7 +2555,8 @@ export function buildToolDefs() {
               improviseOff: true,
               title: title || '',
               note: `${what}我这里既没有原曲也没有谱，你也没发音频 —— 没有调我不乱唱，编出来的调听着就是跑调。`
-                + '用一句话跟群友要素材（二选一，都行）：① 把歌当文件或语音发过来；② 自己哼一段（10~30 秒就够，走音也没关系）。'
+                + '★ 找歌是系统的活，别反过来跟群友要链接。如实说一句「这首我没扒到」，然后给他两条最省事的：'
+                + '① 点一首曲库里现有的（报歌名就直接唱）；② 把歌发成文件或语音，或者自己哼一段（10~30 秒就够，走音也没关系）。'
                 + '下次调用把那条消息的 id 填进 messageId，我就能按真的调唱。'
                 + '绝对不要自己编歌词、也不要说「我唱了 / 排上了」。'
             });
@@ -2165,9 +2567,9 @@ export function buildToolDefs() {
 
           const withMelody = !(args.noMelody === true);
           const voice = args.voice || 'hutao';
-          // 干声（清唱）还是带伴奏：模型没明说就用设置默认值（默认干声）
+          // 干声（清唱）还是带伴奏：模型没明说就用设置默认值；args.noAcc=true 表示只要干声
           const singDry = (args.noAcc === undefined || args.noAcc === null)
-            ? svcConfig().singDry : args.noAcc !== true;
+            ? svcConfig().singDry : args.noAcc === true;
           // singDry = 是否干声；传给队列的语义是 noAcc（不要伴奏），两者同义
           const callArgs = { ...args, lyrics, melody, noAcc: singDry, ...(refAudio ? { refAudio } : {}) };
 
@@ -2221,8 +2623,10 @@ export function buildToolDefs() {
             melodyMode: args.melodyMode || 'wave',
             useDiffSinger: true,
             voice,
-            bpm: args.bpm || 92,
-            key: args.key || 'B3',
+            // ★ P3：不写死 92/'B3'。空值让 sing-song 按谱面元数据定调与速度，
+            //   只有没谱（算法旋律）时才用它的兜底值。
+            bpm: args.bpm || 0,
+            key: args.key || '',
             withAcc: !singDry,
             vc: args.noVc === true ? false : undefined,
             melody,
@@ -2264,24 +2668,39 @@ export function buildToolDefs() {
     },
     {
       name: 'sing_cover',
-      description: '按原曲「真翻唱」一首歌：把群友指定的原曲（或发来的音频）分离出伴奏，用原唱的真实旋律 + RVC 换成胡桃的音色，再专业混音母带成 44.1kHz 真立体声成品。与 sing_lyrics（歌词→算法旋律）不同，这是「唱原曲」，音准、节奏、颤音都跟原唱走。'
-        + '★ 群友只报歌名、没给音频文件时不必自己找文件：name 填歌名即可，系统会自动在本地曲库（songs/raw/ 等）里找；找到了就翻唱，找不到会告诉你现有曲目。'
-        + '★ 曲库里没有的歌（群友报了新歌名）要翻唱，就让它把歌发过来：messageId 填那条音频消息，或给 url 直链。拿到音频后系统会存进曲库再翻唱，以后报歌名就能直接唱、不用再发。'
-        + '★ 只有歌名又拿不到音频：不是模型没训练这首歌（RVC 训练的是音色不是歌），而是没有旋律来源 —— 这时【别硬用本工具，也别改 sing_lyrics 现编】，如实跟群友要音频（文件/语音/链接都行：发文件就填 messageId，给链接就填 url）。'
+      description: '按原曲「真翻唱」一首歌：把群友指定的原曲（或发来的音频）分离出伴奏，用原唱的真实旋律 + 换成角色音色，再专业混音母带成 44.1kHz 真立体声成品。与 sing_lyrics（歌词→算法旋律）不同，这是「唱原曲」，音准、节奏、颤音都跟原唱走。'
+        + '★ 唱的人由「设置 → 语音音色 → 唱歌」决定，一般不用传 voice；群友点名要某个角色的声音唱时才传。'
+        + '★ 群友只报歌名、没给音频文件时不必自己找文件：name 填歌名即可，系统会自动在本地曲库（songs/raw/ 等）里找；**本地没有就自己上网扒**（本地 → 网易云 → 酷我 → B站 搜「歌名+歌手」挑原唱下最高码率音轨 → GitHub 兜底），扒到就存进曲库再翻唱。'
+        + '★ 平台给的是翻唱版/综艺现场版（不像原唱）时系统会先押着，转去 B站 找真原唱。'
+        + '★ 群友发的是链接（B站/YouTube/抖音视频页、网易云/QQ音乐/酷狗/酷我歌曲页、音频直链）就别让他先下载：直接把链接给 url 或 src，系统自己扒音频、存进曲库再翻唱。'
+        + '★ QQ 小程序分享卡片（qq.ugcimg.cn 那串链接）是中转链，里面只有封面图：照样把链接给 url/src 就行，name 填卡片上的标题（歌名/视频标题）——系统会拿标题去B站找原曲；没有标题就先把卡片标题要到手，别重复传同一条链接。'
+        + '★ 链接刚在聊天里发过（哪怕只发了链接、一个字没说）就直接调本工具：url 留空也行，系统会从最近几条消息里把链接捡出来。'
+
+        + '★ 只报歌名时【绝不主动要链接】：找歌是系统的活。六个源全空手才轮到人 —— 那时如实说「这首我没扒到」，让他点曲库里现有的歌，或者把歌发成文件/语音、哼一段（填 messageId）。【别改 sing_lyrics 现编】，也别一开口就回「让群友发过来」：先调用本工具让系统自己找一遍。'
         + '★ 群友只说「唱首歌」「你来一首」却没点名唱哪首：name 留空即可（系统会唱设置里的默认曲目），别反问「想听什么」。'
         + '整首约 2~5 分钟（同一首歌重复点会命中缓存，秒级返回）。'
+        + '★ 两种交付形态：默认「短版」—— 60 秒，发一条语音条，群里点开就听；群友说「整首 / 唱完整首 / 完整版 / 全曲 / 别只唱一段」时把 whole 填 true，系统自己量原曲全长（最长 8 分钟）并发音频文件。'
+        + '只说「要文件 / 发我音频 / 下载」但没说要整首时，填 full=true（时长仍按 dur，默认仍是 60 秒）；说「短一点 / 来两句 / 发语音」就 dur 给 20~30、别传 full。'
         + '★ 异步：调用后立即返回排队结果，成品稍后自动发到本会话，拿到排队结果就只回一句「排上了、大概几分钟」，不要重复调用，也不要干等。引擎不可用时会如实告知。',
       parameters: {
         type: 'object',
         properties: {
           src: { type: 'string', description: '可选：原曲音频路径或直链（wav/flac/mp3/m4a）。群友发了音频才填；只知道歌名就留空、填 name' },
           messageId: { type: ['integer', 'string'], description: '可选：群友发来的音频所在消息 id（聊天记录里的 #数字）。曲库里没有这首歌时用它，系统会把音频存进曲库再翻唱' },
-          url: { type: 'string', description: '可选：音频直链（http/https，mp3/wav/flac/m4a 等）。群友给链接时用' },
+          url: { type: 'string', description: '可选：链接。B站/YouTube/抖音视频页、网易云/QQ音乐/酷狗/酷我歌曲页、音频直链都行，系统会自己扒音频并入库。链接刚在聊天里发过时可以不填（系统自己捡）' },
           name: { type: 'string', description: '歌名（会用于在本地曲库找原曲，也用于输出命名）。知道歌名就填' },
+          voice: {
+            type: 'string',
+            enum: TTS_VOICE_KEYS,
+            description: '可选：用谁的声音翻唱。不传 = 按「设置 → 语音音色 → 唱歌音色」里选的那个；'
+              + '群友点名「用胡桃/知更鸟的声音唱」时才传。翻唱走零样本 Seed-VC，'
+              + `换音色靠的是各角色的参考音频，所以只要语音包在就都能翻：${voicePairs(TTS_VOICE_KEYS)}。`
+          },
           start: { type: 'number', description: '起始秒，默认 0；主歌/副歌常不在开头，可指到要翻唱的那段' },
-          dur: { type: 'number', description: '翻唱时长秒，默认 60（太长会很久，建议 30~90）' },
-          dry: { type: 'boolean', description: '可选：true=只要干声（清唱人声，不混原曲伴奏），false=要带伴奏的混音成品。不传按设置里的默认（默认干声）。群友说「清唱/不要伴奏/只听人声」就传 true，说「带伴奏/要原曲那种」就传 false' },
-          full: { type: 'boolean', description: '可选：true=发完整音频文件。群友说「要完整版/发文件/下载」时传。不传默认发语音条（超过约 2 分钟会自动改成文件）' },
+          dur: { type: 'number', description: `翻唱时长秒，默认 ${SHORT_SEC}（正好一条语音条装得下）。群友说「唱两句/来一小段」就 20~30；想长一点就填秒数，60 秒以上会均匀切成几条语音条连发，超过约 180 秒自动改发音频文件` },
+          whole: { type: 'boolean', description: '可选：true=整首唱完（改的是**时长**）。系统自己量出原曲全长（最长 8 分钟）并直接把成品发音频文件。群友说「整首/全曲/完整版/唱完整首/别只唱一段」时**必须**传它 —— 这几种说法都是同一个意思，别只传 full' },
+          dry: { type: 'boolean', description: '可选：true=只要干声（清唱人声，不混原曲伴奏），false=要带伴奏的混音成品。不传按设置里的默认（默认带伴奏）。群友说「清唱/不要伴奏/只听人声」就传 true，说「带伴奏/要原曲那种」就传 false' },
+          full: { type: 'boolean', description: '可选：true=发完整音频文件（只管**交付形式**，不改时长）。群友说「发文件/下载/别发语音条」时传。⚠️ 群友说「完整版/整首/全曲/别只唱一段」是时长问题，必须传 whole=true，只传 full 会只唱 60 秒。' },
           replyToMessageId: { type: ['integer', 'string'], description: '可选：要引用的消息 id' }
         }
       },
@@ -2294,6 +2713,37 @@ export function buildToolDefs() {
           let src = String(args.src || '').trim();
           let name = String(args.name || '').trim();
           let ingested = '';   // 本次新入库的路径（回执里要告诉对方「以后报歌名就行」）
+
+          // ── 0.0) 链接兜底：链接只要在这批消息里，就一定用上 ──────────────
+          // 三种真实形态：① 模型把链接塞进 src；② 塞进 name（「唱：https://…」）；
+          // ③ 压根没传 —— 群友只甩了一条链接，模型自己去调了工具。
+          // 缺这层时的群表现就是「发链接她不会扒」：明明 link-audio 早就能下载。
+          if (!String(args.url || '').trim()) {
+            const hit = pickCoverUrl(ctx, { src, name });
+            if (hit.url) {
+              // 卡片标题也一起带上：小程序中转链本体是封面图，标题是唯一能把原曲找回来的线索
+              args = { ...args, url: hit.url };
+              if (hit.title) {
+                args.title = args.title || hit.title;
+                if (!name) name = hit.title;
+              }
+              if (hit.from === 'args') {
+                src = src.replace(hit.url, '').trim();
+                name = name.replace(hit.url, '').replace(/[：:，,\s]+$/, '').trim();
+              }
+              ctx.emit?.('log', { text: `[翻唱] 捞到链接（${hit.from === 'args' ? '参数里' : '最近消息里'}）：${hit.url}` });
+            }
+          }
+          // 模型把链接直接当 src 传：改走 url 分支，才有「下载 → 入库」，
+          // 否则 link-audio 下完只躺在 cache 里，下次报歌名还得再发一遍链接。
+          if (/^https?:\/\//i.test(src)) {
+            args = { ...args, url: src };
+            if (isQqCardUrl(src)) {
+              const t = String(args.title || '').trim() || cardTitleForUrl(ctx, src);
+              if (t) { args.title = t; if (!name) name = t; }
+            }
+            src = '';
+          }
 
           // ── 0) 群友发来的音频 / 直链 → 落进正式曲库 ────────────────
           // 曲库里没有的歌只靠歌名翻唱不了（没有旋律来源），这一步把它变成可翻唱。
@@ -2321,13 +2771,48 @@ export function buildToolDefs() {
             const byName = findLocalSong(name) || await findSongInPlaylist(name);
             if (byName) src = byName.path;
           }
+          // 本地没有、点歌台缓存也没有 → 自己上网找（群友只报了个歌名）。
+          // 以前到这儿就直接报「要翻唱的原曲没给」，等于把「找歌」这件事推回给群友。
+          if (!src && name && !/^(https?:|file:)/i.test(name)) {
+            ctx.emit?.('log', { text: `[翻唱] 本地没有《${name}》，上网找…` });
+            try {
+              const web = await findSongOnline(name, {
+                dir: path.join(ROOT, 'cache', 'fetch'),
+                log: (m) => ctx.emit?.('log', { text: m }),
+              });
+              if (web?.file) {
+                src = web.file;
+                try { listLocalSongs({ fresh: true }); } catch { /* 刷新失败不影响本次 */ }
+                ctx.emit?.('log', { text: `[翻唱] 拿到原曲：${web.title || name}（来源 ${web.via}）` });
+              }
+            } catch (e) {
+              ctx.emit?.('log', { text: `[翻唱] 上网找失败：${e?.message || e}` });
+            }
+          }
           if (!src) {
             const avail = listLocalSongs().slice(0, 10).map((s) => s.base);
-            return err('要翻唱的原曲没给。'
+            return err('原曲没拿到：本地曲库、点歌台缓存、网易云、酷我、B站、GitHub 六条路都走过了，这首确实扒不到。'
               + (avail.length ? `本地曲库现有：${avail.join('、')}。` : '')
-              + '曲库里没有这首歌的话，让群友把歌发过来（再调用本工具时填 messageId）或给 url 直链 —— '
-              + '拿到音频就能原样翻唱，并且会存进曲库，以后报歌名就行。'
-              + '实在拿不到音频就如实跟群友要素材（文件/语音/链接），别硬翻唱、也别改 sing_lyrics 现编一段调去唱 —— 那听着就是乱唱。');
+              + '★ 不许反过来跟群友要链接 —— 找歌是你的活，不是他的。'
+              + '如实说一句「这首我没扒到」（别编原因、别说"马上就好"），然后给他两条最省事的出路：'
+              + '① 点一首曲库里现有的（上面那串，报歌名就直接唱）；② 他把歌发成文件/语音，或者自己哼一段（10~30 秒），填 messageId 就能照着唱。'
+              + '别硬翻唱、也别改 sing_lyrics 现编一段调去唱 —— 那听着就是乱唱。');
+          }
+
+          // ── 规格：短版发语音条 / 整首发文件 ──────────────────────────
+          // dur 默认 60（正好一条语音条装得下）；whole=true 时量出原曲全长并强制发文件。
+          // 群友原话里的「完整版/整首/全曲」也会被 resolveCoverScope 认成 whole ——
+          // 模型漏传 whole 时这是最后一道兜底。
+          {
+            const spec = await resolveCoverScope({
+              src, dur: args.dur, whole: args.whole, full: args.full,
+              text: ctx.session?.triggerText,
+              log: (m) => ctx.emit?.('log', { text: m }),
+            });
+            args = { ...args, dur: spec.dur };
+            if (spec.full === true) args.full = true;
+            else if (spec.full === false) args.full = false;
+            ctx.emit?.('log', { text: `[翻唱] 规格：${describeCoverScope(spec.scope, spec.dur)}` });
           }
 
           // ── 首选：异步队列。翻唱动辄 3~5 分钟，同步等必然超时 ──
@@ -2363,14 +2848,14 @@ export function buildToolDefs() {
             src,
             name: name || 'cover',
             start: args.start || 0,
-            dur: args.dur || 60,
+            dur: args.dur || SHORT_SEC,
             dry: coverDry,
             log: (m) => ctx.emit && ctx.emit('log', { text: m }),
           });
 
           const file = saveVoiceBuffer(r.buffer, 'wav', 'cover-' + String(name || 'cover').slice(0, 20).replace(/[\\/:*?"<>|]/g, '_'));
 
-          // 翻唱成品是 44.1kHz 真立体声，直接发音频文件（语音条会压坏混音）
+          // 交付形态交给 deliverCover 定：默认 60 秒走语音条，整首/要文件才发文件
           const d = await deliverCover(ctx.sender, ctx.chatKey, {
             file, seconds: r.seconds || 0, name: name || '翻唱',
             full: args.full === true,
@@ -2383,18 +2868,26 @@ export function buildToolDefs() {
           // 模型会把 note 原样转述给群友（实测泄漏「质检 9/9」「调性一致 0.92」）。
           // qc 数值保留在结构化字段里，模型要判断质量仍看得到。
           const tail = coverDry ? '清唱版（只有人声，没混伴奏）' : '';
+          // 音色名按**这次实际用的模型**报（r.voiceModel），不再读配置：
+          // 配置写 robin、但这次真唱的是 hutao 时，说「知更鸟音色」就是错的。
+          const sangBy = rvcModelLabel(String(r.voiceModel || args.voice || svcConfig().voiceModel || 'hutao'));
+          const voiceSwapped = r.voiceSwapped !== false;
           return ok({
             sent: true,
             messageId: d.messageId,
             seconds: r.seconds,
             costMs: r.costMs,
             dry: coverDry,
+            voice: sangBy || undefined,
             savedTo: ingested || undefined,
             cached: r.report?.cache && String(r.report.cache).includes('hit') ? true : undefined,
             qc: qc ? { passed: qc.passed, total: qc.total, ok: qc.ok } : null,
             mode: d.mode,
-            note: `已按原曲翻唱《${name || '这首歌'}》并${d.mode === 'voice' ? '发语音条' : '发音频文件'}（胡桃音色，${Math.round(r.seconds || 0)} 秒，${tail}）。`
-              + (d.mode === 'voice' ? '想要完整版文件就说一声。' : '')
+            note: `已按原曲翻唱《${name || '这首歌'}》并${d.mode === 'voice' ? '发语音条' : '发音频文件'}（${sangBy ? sangBy + '音色，' : ''}${Math.round(r.seconds || 0)} 秒，${tail || '带伴奏'}）。`
+              + (voiceSwapped ? '' : '⚠️ 这次换音色那一步没跑起来，成品其实还是原唱的声音 —— 跟群友说实话，不要说是角色的音色。')
+              // 「完整版」在这里必须说成「整首」：只说"完整版文件"会让群友以为时长够了，
+              // 而这句只出现在没唱整首（发了语音条）的时候 —— 要整首得再点一次。
+              + (d.mode === 'voice' ? '这是短版；想听整首（原曲全长）就直接说「唱完整首」。' : '')
               + (ingested ? `这首歌已存进曲库，以后报歌名就能直接唱。` : ''),
           });
         } catch (error) {
@@ -2485,6 +2978,72 @@ export function buildToolDefs() {
           return ok({ poked: true, target: target.name || target.id || '对方' });
         } catch (error) {
           return err(error?.message ?? error);
+        }
+      }
+    },
+    {
+      name: 'react_to_message',
+      description: '给某条消息贴一个表情回应（QQ 那种挂在小气泡右下角的回应，不是发一张表情包）。'
+        + '它几乎不占额度、也不会打断对话节奏，是「我不打算开口，但我在」最自然的方式 —— '
+        + '群友报个好消息、说句好笑的话、发张图，你只点头不想接话时用它。'
+        + '同一轮别连贴三个：真人不会给每条消息都点一下。',
+      parameters: {
+        type: 'object',
+        properties: {
+          messageId: { type: ['integer', 'string'], description: '要贴哪条消息（聊天记录里每条前的 #数字）' },
+          reaction: { type: 'string', description: '表情名：' + describeReactions() }
+        },
+        required: ['messageId', 'reaction']
+      },
+      async execute(ctx, args) {
+        try {
+          const entry = ctx.store.findByMid(ctx.chatKey, args.messageId);
+          if (!entry) return err(`当前会话找不到消息 ${args.messageId}。${midHint(ctx)}`);
+          const r = resolveReaction(args.reaction);
+          if (!r) return err(`没有「${String(args.reaction ?? '')}」这个表情。可用：${describeReactions()}`);
+          if (entry.self === true) {
+            return err('这是你自己发的消息，贴自己的没意义。');
+          }
+          await ctx.onebot.reactMessage(entry.mid, r.id);
+          if (typeof ctx.emit === 'function') {
+            ctx.emit('log', { text: `[表情回应] ${r.label} → ${String(entry.text || '').slice(0, 20)}` });
+          }
+          return ok({ reacted: r.label, to: entry.senderName || '对方' });
+        } catch (error) {
+          const m = String(error?.message || error);
+          if (error?.code === 'EPLATFORM_UNSUPPORTED') {
+            return err('这个协议端不支持表情回应，换成说一句话吧（或者干脆别理）。');
+          }
+          return err(m);
+        }
+      }
+    },
+    {
+      name: 'recall_message',
+      description: '撤回自己刚发的一条消息。只在「话说错了/说漏了/发重复了」时用 —— '
+        + '真人也只在刚发出去那一下才撤得回来，超过两分钟就撤不动了。'
+        + '不要用它来掩盖正常说过的话。',
+      parameters: {
+        type: 'object',
+        properties: {
+          messageId: { type: ['integer', 'string'], description: '要撤回的那条消息 id（聊天记录里每条前的 #数字，必须是自己发的）' }
+        },
+        required: ['messageId']
+      },
+      async execute(ctx, args) {
+        try {
+          const entry = ctx.store.findByMid(ctx.chatKey, args.messageId);
+          const v = canRecall({ entry, now: Date.now(), windowMs: Number(getConfig()?.recall?.windowMs ?? RECALL_WINDOW_MS) });
+          if (!v.ok) return err(`撤不了：${v.reason}`);
+          await ctx.onebot.recallMessage(entry.mid);
+          if (typeof ctx.emit === 'function') {
+            ctx.emit('log', { text: `[撤回] ${String(entry.text || '').slice(0, 30)}` });
+          }
+          return ok({ recalled: true, text: String(entry.text || '').slice(0, 40) });
+        } catch (error) {
+          const m = String(error?.message || error);
+          if (error?.code === 'EPLATFORM_UNSUPPORTED') return err('这个协议端不支持撤回。');
+          return err(`撤回失败：${m}`);
         }
       }
     },
@@ -2865,6 +3424,91 @@ export function buildToolDefs() {
       }
     },
     {
+      name: 'update_affinity',
+      description: [
+        '记一笔你对某个人的观感变化（好感度）。',
+        '什么时候用：他刚做了一件让你明显改观的事 —— 帮了你、认真谢你、跟你聊到心里去、当众护着你，',
+        '或者反过来嘲讽你、拿你开涮过了火、把你当工具使唤。',
+        '**不要什么时候用**：日常闲聊、他多说两句、他说了句「厉害」这种随口的话。那些系统自己会记，',
+        '这里只留给「值得记一笔」的转折点。一次对话最多调一次，别把分数当积分刷。',
+        'direction 四档：strong_positive=真的很感动/改观；positive=还不错；negative=有点不舒服；strong_negative=被冒犯了。',
+        'reason 写具体发生了什么（十几个字），会存进流水，以后你自己能看到。'
+      ].join(''),
+      parameters: {
+        type: 'object',
+        properties: {
+          targetUserId: { type: ['integer', 'string'], description: '对方 QQ 号。知道号就填它' },
+          targetName: { type: 'string', description: '对方昵称/群名片（不知道 QQ 号时填这个）' },
+          direction: {
+            type: 'string',
+            enum: ['strong_positive', 'positive', 'negative', 'strong_negative'],
+            description: '方向：strong_positive / positive / negative / strong_negative'
+          },
+          reason: { type: 'string', description: '一句话说明发生了什么（只记录，不发出去）' }
+        },
+        required: ['direction']
+      },
+      async execute(ctx, args) {
+        try {
+          // ── 谁是这个人 ────────────────────────────────────────────────
+          const members = ctx.kind === 'group'
+            ? (ctx.store.activeMembers(ctx.chatKey, 40) || []).map((m) => ({ id: m.userId, name: m.name }))
+            : [];
+          const rawId = args.targetUserId === undefined || args.targetUserId === null ? '' : String(args.targetUserId).trim();
+          const rawName = String(args.targetName ?? '').trim();
+          let target = null;
+          if (rawId) {
+            const n = Number(rawId);
+            if (!Number.isInteger(n) || n <= 0) {
+              return err(`targetUserId 必须是正整数 QQ 号（收到：${JSON.stringify(args.targetUserId)}）。${memberHint(ctx)}`);
+            }
+            target = { id: String(n), name: members.find((m) => m.id === String(n))?.name || '' };
+          } else if (rawName) {
+            target = matchMember(rawName, members);
+            if (!target) return err(`没找到「${rawName}」对应的 QQ 号。${memberHint(ctx)}`);
+          } else if (ctx.kind === 'private') {
+            // 私聊：只有对方一个人
+            target = { id: String(ctx.speakerId || ''), name: ctx.senderName || '对方' };
+          } else {
+            return err(`群聊里要说明是谁。${memberHint(ctx)}`);
+          }
+          if (!target.id) return err('拿不到这个人的 QQ 号，记不了（宁可不记，不记错人）');
+          if (String(target.id) === String(ctx.selfId || '')) {
+            return err('这是你自己，不用跟自己记好感。');
+          }
+
+          const direction = String(args.direction || '').trim();
+          const delta = AFFINITY_DELTAS[direction];
+          if (typeof delta !== 'number') {
+            return err(`direction 只能是 strong_positive / positive / negative / strong_negative（收到：${JSON.stringify(args.direction)}）`);
+          }
+
+          const affinity = getAffinity(getConfig().affinity || {});
+          const r = affinity.observe(target.id, {
+            delta,
+            cause: String(args.reason || '').trim() || '没写原因',
+            source: 'explicit'
+          });
+          if (!r.ok) return err(`这次没记下：${r.reason}`);
+
+          if (typeof ctx.emit === 'function') {
+            ctx.emit('log', {
+              text: `[好感] ${target.name || target.id} ${r.before.toFixed(2)} → ${r.after.toFixed(2)}（${String(args.reason || '').slice(0, 30)}）`
+            });
+          }
+          // 给模型看的回执里**不放数字**：数字一旦进上下文，下一轮它就会开始报数字。
+          return ok({
+            saved: true,
+            who: target.name || target.id,
+            level: r.state?.level || '',
+            note: '记下了。这不用说出来，也别提"好感"两个字，正常说话就行。'
+          });
+        } catch (error) {
+          return err(error?.message ?? error);
+        }
+      }
+    },
+    {
       name: 'memory_query',
       description: '查看当前会话的轻量记忆。',
       parameters: {
@@ -3002,7 +3646,7 @@ export function buildToolDefs() {
     {
       name: 'search_meme',
       description:
-        '查梗。三级顺序：①这个群自己确认过的梗 → ②梗百科（6668 条公开词条，离线毫秒级）→ ③本地没有才联网。'
+        '查梗。三级顺序：①这个群自己确认过的梗 → ②梗百科（6792 条公开词条，离线毫秒级）→ ③本地没有才联网。'
         + '遇到没有十足把握的网络新词、缩写、谐音、黑话，先调它再决定怎么回 —— 别硬猜、别把两个不相干的梗拼一起。'
         + '查到之后**先接梗、别科普**：照【怎么用 / 怎么接】用一句，像本来就会；'
         + '只有对方明确问「这是什么梗/啥意思」才解释出处，一两句就够。',
@@ -3038,7 +3682,9 @@ export function buildToolDefs() {
           query: keyword,
           results: [],
           source: 'none',
-          note: '群梗库和梗百科（6668 条）都没有收录。可以继续 web_search；'
+          note: '群梗库和梗百科（6792 条）都没有收录 —— 新梗通常还没进词库，去平台上看别人怎么用：'
+            + 'web_search 带 platform=bilibili（搜「词 + 梗」，看标题/弹幕/UP主解说）或 platform=douyin（看抖音那边的用法）；'
+            + '查不到就换平台、换说法再搜一次。'
             + '如果这词确实是群里有人在用、你也说得清它什么意思，可以用 propose_meme 记成候选（等人确认，'
             + '这一轮仍然不许拿它玩梗）。查不到又说不清就如实说不懂，不要编造。'
         });
@@ -3112,42 +3758,65 @@ export function buildToolDefs() {
     },
     {
       name: 'web_search',
-      description: '联网搜索，返回标题/URL/摘要列表。适用：实时信息、新闻热点、网络用语/梗的含义、自己不确定的事实。可以换关键词连续搜 2~3 次；对最相关的 1~2 个结果用 web_fetch 读正文，不要只看摘要。',
+      description: '联网搜索，返回标题/URL/摘要。不认识的梗、人名、外号、缩写、主播选手明星、只听过一耳朵的事，先搜再说，别硬猜。'
+        + '知道该去哪查就带 platform：bilibili=查梗怎么来的/UP主解说/谁在带（查"这人是谁"加 type=user 搜 UP主），'
+        + 'douyin=抖音那边的热梗和网红，weibo=事件时间线和现场，zhihu=看"如何看待XX"，xiaohongshu=找笔记。'
+        + '一个平台没查到就换平台、换说法（全名/加"梗"字/加"怎么回事"）再搜 2~3 次；'
+        + '搜到 B站视频直接 watch_video 看那条，网页用 web_fetch 读正文，别只看摘要。',
       parameters: {
         type: 'object',
-        properties: { query: { type: 'string', description: '搜索词' } },
+        properties: {
+          query: { type: 'string', description: '搜索词：人名/梗/事件关键词，别用整句' },
+          platform: {
+            type: 'string',
+            enum: ['auto', ...Object.keys(PLATFORMS)],
+            description: '去哪查；不传或 auto = 全网'
+          },
+          type: { type: 'string', enum: ['video', 'user'], description: 'B站专用：video 搜视频（默认），user 搜 UP主/用户' }
+        },
         required: ['query']
       },
       async execute(ctx, args) {
         try {
           const q = String(args.query ?? '');
-          const provider = String(getConfig().webSearch?.provider || 'auto').toLowerCase();
-          // bing：直接走 Bing 网页抓取
-          if (provider === 'bing') {
-            const r = await webSearch(q);
-            if (!r.results.length) return ok({ query: r.query, results: [], note: '没有搜到结果，试试换关键词或更具体的说法。' });
-            return ok({ ...r, engine: 'bing' });
+          const platform = normalizePlatform(args.platform);
+          // 指定了平台：站内接口优先，站内没有再做 site: 兜底（platform-search.js 里收口）
+          if (platform) {
+            const type = args.type === 'user' ? 'user' : 'video';
+            const r = await platformSearch(q, { platform, type, limit: 6, search: (query) => searchWeb(query) });
+            return ok(r);
           }
-          // anysearch：只用 AnySearch（失败则如实报错，不回退）
-          if (provider === 'anysearch') {
-            const any = await anysearchSearch(q, { maxResults: 8 });
-            if (any && any.results.length) return ok(any);
-            return err('AnySearch 没有返回结果（可能 key 未配置或额度用尽）。可在设置 → 模型 API → 联网搜索里切换搜索引擎。');
-          }
-          // auto（默认）：有 key 优先 AnySearch，失败自动回退 Bing
-          try {
-            const any = await anysearchSearch(q, { maxResults: 8 });
-            if (any && any.results.length) return ok(any);
-          } catch (e) {
-            // AnySearch 失败（429/超时等）→ 回退 Bing
-          }
-          const result = await webSearch(q);
+          // 全网（原路径，一字未变）：provider = bing | anysearch | auto
+          const result = await searchWeb(q);
           if (!result.results.length) {
-            return ok({ query: result.query, results: [], note: '没有搜到结果，试试换关键词或更具体的说法。' });
+            return ok({ query: result.query, results: [], note: '没有搜到结果，试试换关键词、更具体的说法，或者带 platform 去 B站/抖音/微博查。' });
           }
           return ok(result);
         } catch (error) {
+          if (error?.code === 'ANYSEARCH_EMPTY') return err(error.message);
           return err(`搜索失败：${error?.message ?? error}`);
+        }
+      }
+    },
+    {
+      name: 'hot_board',
+      description: '看此刻各平台的热搜/热门榜（微博、知乎、B站、抖音）。群友在聊"今天那个事/那个瓜"你插不上话，先看一眼再开口，别问"什么事"。'
+        + '也能拿它判断一个词是不是这两天刚火起来的：榜上有=正热，榜上没有=可能过气了或者还没出圈。',
+      parameters: {
+        type: 'object',
+        properties: {
+          platform: { type: 'string', enum: ['all', 'weibo', 'zhihu', 'bilibili', 'douyin'], description: '默认 all（微博+知乎+B站）' },
+          limit: { type: 'number', description: '每个榜取前几条（默认 10）' }
+        },
+        required: []
+      },
+      async execute(ctx, args) {
+        try {
+          const raw = String(args.platform ?? 'all').toLowerCase();
+          const platform = raw === 'all' || !normalizePlatform(raw) ? 'all' : normalizePlatform(raw);
+          return ok(await hotBoard(platform, { limit: args.limit ?? 10 }));
+        } catch (error) {
+          return err(`热榜没拿到：${error?.message ?? error}（直接 web_search 搜关键词也行）`);
         }
       }
     },
@@ -3181,13 +3850,16 @@ export function buildToolDefs() {
     },
     {
       name: 'watch_video',
-      description: '看懂一个视频链接大概讲了什么（B站 / YouTube / 抖音 / 西瓜 / 微博等）。群友甩链接、或有人问「这视频讲了啥」「这个值得看吗」时用。会去抓标题、简介、章节、字幕、弹幕、热评再归纳；拿到什么材料、缺什么材料一并告诉你——缺的部分不要自己脑补。',
+      description: '看懂一个视频链接大概讲了什么（B站 / YouTube / 抖音 / 西瓜 / 微博等）。群友甩链接、或有人问「这视频讲了啥」「这个值得看吗」时用。会去抓标题、简介、章节、字幕、弹幕、热评，并把整条语音转成带时间轴的文字（讲解类视频主要靠这个，官方字幕命中时直接用字幕）；语音太少时自动拼分镜图看全片画面。拿到什么材料、缺什么材料一并告诉你——缺的部分不要自己脑补。回答时优先引用转写里的时间点（几分几秒在讲什么），比笼统概括有用得多。QQ小程序卡片的链接（qq.ugcimg.cn 开头）里没有视频，要用 title 参数把卡片标题带上来，我去B站搜。',
       parameters: {
         type: 'object',
         properties: {
           url: { type: 'string', description: '视频链接；也可以直接给 B站的 BV 号' },
+          title: { type: 'string', description: '可选：QQ小程序卡片链接（ugcimg 中转链）时必填——把卡片消息里的视频标题给我，我去B站搜出来看' },
           focus: { type: 'string', description: '可选：想重点知道什么（例：值不值得看 / 有没有讲 XX）' },
-          keyframes: { type: 'boolean', description: '可选：true=连画面一起看（会下载视频抽几帧，慢，只在文字材料不够时用）' }
+          keyframes: { type: 'boolean', description: '可选：true=强制连画面一起看（会下载视频拼分镜图，慢）；不传则自动判断——语音多就不看画面，语音少才补' },
+          from: { type: 'number', description: '可选：配合 to 使用。想仔细看某几秒的画面（如某个动作/细节）时给起始秒，会高清重看这一段' },
+          to: { type: 'number', description: '可选：与 from 配对的结束秒（和 from 相差最多 60 秒）' }
         },
         required: ['url']
       },
@@ -3211,14 +3883,28 @@ export function buildToolDefs() {
               + '要拿那条消息里的视频，用 get_message_images（图片/视频都走它）；'
               + '真正要看视频内容，就给我 B站视频链接或 BV 号。');
           }
+          // ugcimg 中转链没带标题：告诉模型正确姿势（报错文案 watchVideo 里已写，
+          // 这里挡在最前面避免它反复重试同一个 URL）
+          if (hit?.ugcimg && !hit.title && !String(args.title ?? '').trim()) {
+            return err('这是QQ小程序卡片的中转链接（里面是封面图）。'
+              + '如果消息文本里有视频标题，把它填到 title 参数再调一次；没有的话让群友发 BV 号。');
+          }
           const target = hit?.url || rawUrl;
           if (!target) return err('没给我链接（B站链接或 BV 号都行）');
           const res = await watchVideo(target, {
             log: (m) => { try { ctx?.log?.(m); } catch { /* 日志不影响结果 */ } },
             personaName: '',
             focus: String(args.focus ?? '').slice(0, 200),
-            keyframes: args.keyframes === true,
-            timeoutMs: 90000
+            // ugcimg 中转链反查用的标题：优先模型显式给的 args.title，其次从消息文本里抠
+            title: String(args.title ?? '').slice(0, 120) || hit?.title || '',
+            // 必须是 null 而不是 false：watchVideo 里 null 表示"没指定，你自己看着办"
+            // （口播视频跳过抽帧、纯音乐/MV 自动补画面）。写成 `=== true` 会让
+            // "没指定"永远变成 false，自动判断那条路直接死掉 —— 实测就是这么死的。
+            keyframes: typeof args.keyframes === 'boolean' ? args.keyframes : null,
+            timeoutMs: 90000,
+            // zoom 二段式：模型指定秒段就高清重看那几秒（全片粗看自动跳过）
+            from: Number.isFinite(Number(args.from)) && args.from !== undefined && args.from !== '' ? Number(args.from) : null,
+            to: Number.isFinite(Number(args.to)) && args.to !== undefined && args.to !== '' ? Number(args.to) : null
           });
           if (!res.ok) return err(res.error || '这个视频没看懂');
           return ok({
@@ -3247,6 +3933,17 @@ export function buildToolDefs() {
         required: ['summary']
       },
       async execute(ctx, args) {
+        // ── 空交付拦截（2026-10-31 实机，group:10000003）──────────────────
+        // 「拿去，不许嫌字多啊」发出去了，正文一次都没生成，然后调 finish 收尾。
+        // 上一轮里它甚至先 load_tools 装了 webRead，却一次 web_fetch 都没调 ——
+        // 把"准备好发"当成了"已经发了"。提示词拦不住这种事（规则说不动模型的自我判定），
+        // 只有在这里把它顶回去：没正文就不许收尾。
+        const teaser = teaserOnlyDelivery(ctx?.session?.sent);
+        if (teaser) {
+          return err('你这一轮只发了「' + teaser.teasers[0].slice(0, 20) + '」这种预告，后面什么都没有 —— '
+            + '对方看到的就是"答应了却没东西"。现在别收尾：把内容真正发出来（长文直接 send_message 发文本，'
+            + '真要发文件才用 file 包），或者明确说一句做不了。');
+        }
         ctx.session.finishReason = String(args.summary ?? '').slice(0, 300);
         return ok({ finished: true });
       }
@@ -3294,12 +3991,12 @@ export function buildToolDefs() {
     },
     {
       name: 'load_tools',
-      description: '装载暂时没挂出来的工具包。群聊里为了省上下文，唱歌/点歌、表情库管理、网页正文、看视频、查梗这些工具默认不挂着 —— 需要时先调本工具装载，**下一轮就能直接调那些工具**。pack：song=唱歌点歌翻唱发语音；stickerBox=翻/记/收藏表情；webRead=打开链接正文、看视频；meme=查梗记梗；all=全装。别为了"试试"乱装，真要用的时候才装。',
+      description: '装载暂时没挂出来的工具包。群聊里为了省上下文，唱歌/点歌、表情库管理、网页正文、看视频、查梗、发图片、收发文件、遗忘记忆、定时任务、深度推理这些工具默认不挂着 —— 需要时先调本工具装载，**下一轮就能直接调那些工具**。pack：song=唱歌点歌翻唱；stickerBox=翻/记/收藏表情；webRead=打开链接正文、看视频；meme=查梗记梗；image=发图片；file=收发文件；forget=遗忘记忆；task=定时任务、后台任务；control=深度推理；all=全装。别为了"试试"乱装，真要用的时候才装。（发语音/听语音不在此列：send_voice 与 voice_to_text 一直挂着，直接调就行。）',
       parameters: {
         type: 'object',
         properties: {
           pack: {
-            description: '要装载的包：song / stickerBox / webRead / meme / all（数组=一次装多个）',
+            description: '要装载的包：song / stickerBox / webRead / meme / image / file / forget / task / control / all（数组=一次装多个）',
             oneOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }]
           }
         },

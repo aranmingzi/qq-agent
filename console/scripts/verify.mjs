@@ -119,7 +119,7 @@ await page.waitForSelector('[data-testid="session-detail"]', { timeout: 15000 })
 await new Promise((resolve) => setTimeout(resolve, 500));
 
 const initialTitle = await textOf('[data-testid="session-title"]');
-check('会话默认选中并展示详情', initialTitle.includes('20000001'), initialTitle);
+check('会话默认选中并展示详情', initialTitle.includes('10000003'), initialTitle);
 
 const itemCount = await page.$$eval('[data-session-item]', (items) => items.length);
 check('会话列表渲染 8 条演示数据', itemCount === 8, String(itemCount));
@@ -134,7 +134,7 @@ const secondItem = (await page.$$('[data-session-item]'))[1];
 await secondItem.click();
 await new Promise((resolve) => setTimeout(resolve, 400));
 const secondTitle = await textOf('[data-testid="session-title"]');
-check('点击列表项同步更新详情', secondTitle.includes('20000001') && (await textOf('[data-testid="session-detail"]')).includes('已发言'));
+check('点击列表项同步更新详情', secondTitle.includes('10000003') && (await textOf('[data-testid="session-detail"]')).includes('已发言'));
 
 // 复制全部会话
 const copyButtons = await page.$$('[data-testid="session-detail"] button');
@@ -147,7 +147,7 @@ for (const button of copyButtons) {
 }
 await new Promise((resolve) => setTimeout(resolve, 500));
 const clipboard = await page.evaluate(() => window.__copiedText ?? '');
-check('复制全部会话写入剪贴板 API', clipboard.includes('会话') && clipboard.includes('20000001'), `${String(clipboard).slice(0, 44)}…`);
+check('复制全部会话写入剪贴板 API', clipboard.includes('会话') && clipboard.includes('10000003'), `${String(clipboard).slice(0, 44)}…`);
 
 // 重置情绪（从第二个会话切回第一个聊天的情绪）
 const resetButtons = await page.$$('[data-testid="session-detail"] button');

@@ -13,7 +13,7 @@ import { searchMemes } from '../src/memes.js';
 import { chooseInitialModel, isComplexRequest, formatModelChain } from '../src/model-routing.js';
 import { addUsageForModel } from '../src/llm.js';
 import { buildNapcatProcessScript, buildNapcatLaunchArgs } from '../src/napcat-process.js';
-import { buildTtsRequest, resolveVoice, isQwen3Tts, isCosyvoice, normalizeCosyvoiceInstruction, explainCosyvoiceError, buildAsrRequest, audioDataUri } from '../src/qwen-audio.js';
+import { buildTtsRequest, resolveVoice, isQwen3Tts, isCosyvoice, normalizeCosyvoiceInstruction, explainCosyvoiceError, buildAsrRequest, audioDataUri, isDedicatedAsr } from '../src/qwen-audio.js';
 import { analyzeWithQwenVision, buildQwenVisionMessages, qwenVisionInfo } from '../src/qwen-vision.js';
 import { containsInlineToolSyntax, parseInlineToolCalls } from '../src/orchestrator.js';
 import { segmentsToText } from '../src/onebot.js';
@@ -94,7 +94,7 @@ try {
     roleText: PERSONAS.xiaojingyu_tsundere_v1.text,
     participation: 'medium',
     customRules: '',
-    masterQQ: '10000001'
+    masterQQ: ''
   };
   setRuntimeConfig(runtime);
   const system = buildSystemPrompt({ persona: runtime.persona });
@@ -173,6 +173,24 @@ try {
   assert.strictEqual(asrParts[0].type, 'input_audio', 'ASR 请求带 input_audio');
   assert.strictEqual(asrParts[0].input_audio.data, 'data:audio/mpeg;base64,AAA', 'ASR 用 data URI 内联音频');
   assert.ok(String(asrParts[1].text).includes('转成中文'), 'ASR 带转写指令');
+
+  // 专用 ASR 模型（qwen3-asr-flash）的请求体跟通用模型不一样：
+  // 塞一条 text 进去会 400（"does not support this input"），参数只能走顶层 asr_options。
+  // 这两条是拿真 Key 打出来才发现的，必须钉住 —— 否则以后有人"顺手统一请求体"就全炸。
+  assert.strictEqual(isDedicatedAsr('qwen3-asr-flash'), true, 'qwen3-asr-flash 属于专用 ASR');
+  assert.strictEqual(isDedicatedAsr('qwen3-omni-flash'), false, 'omni 属于通用模型');
+  const dedicated = buildAsrRequest({
+    dataUri: 'data:audio/mpeg;base64,AAA', format: 'mp3', model: 'qwen3-asr-flash',
+    prompt: '转成中文', asrOptions: { language: 'zh', enable_itn: true }
+  });
+  const dParts = dedicated.payload.messages[0].content;
+  assert.strictEqual(dParts.length, 1, '专用 ASR 只能有一条 input_audio，多塞 text 会 400');
+  assert.strictEqual(dParts[0].type, 'input_audio', '专用 ASR 仍然走 input_audio');
+  assert.deepStrictEqual(dedicated.payload.asr_options, { language: 'zh', enable_itn: true }, '专用 ASR 的参数走顶层 asr_options');
+  assert.ok(dedicated.payload.max_tokens >= 2048, '136 秒约 350 tokens，上限给太小会截断');
+  assert.strictEqual(buildAsrRequest({ dataUri: 'data:audio/mpeg;base64,AAA', model: 'qwen3-omni-flash' }).payload.asr_options, undefined,
+    '通用模型不接受 asr_options，不能带');
+
   assert.ok(audioDataUri(Buffer.from([1, 2, 3]), 'wav').startsWith('data:audio/wav;base64,'), 'audioDataUri 生成合法 data URI');
   assert.ok(audioDataUri(Buffer.from([1]), 'mp3').startsWith('data:audio/mpeg;base64,'), 'mp3 → audio/mpeg');
 

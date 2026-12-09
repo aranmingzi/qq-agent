@@ -102,6 +102,38 @@ export function auditRisk(cfg = {}, stats = {}, now = Date.now()) {
     }
   }
 
+  // ── 8. 幻觉防线（2026-10-31）──────────────────────────────────────
+  // 起因：实测 971 条群聊正文里"编造事实"只有个位数 —— 真正的幻觉在行为层。
+  // 78 个会话因为额度满而一条没发出去，却烧掉 2,550,975 prompt tokens（7.77%），
+  // 它以为自己回了话。这三条检查的都是"它有没有被告知真实状态"。
+  if (stats.sentQuotaBlocks > 0) {
+    add(
+      'quota-blocks',
+      stats.sentQuotaBlocks >= 5 ? 'warn' : 'info',
+      '有过"额度满但已经开跑"的轮次',
+      `${stats.sentQuotaBlocks} 次撞上发送额度。开跑之前就已经发满的轮次，一条都发不出去，钱照烧。`,
+      '确认 send.preflightQuota 没被关掉（默认开着）；额度确实长期不够就把 maxPerMinute 调大。'
+    );
+  }
+  if (stats.toolDenied > 0) {
+    add(
+      'tool-denied',
+      'info',
+      '模型调过这一轮不允许的动作',
+      `${stats.toolDenied} 次被动作权限挡下。偶发正常（群友让它干主人专属的事），频繁说明提示词没讲清边界。`,
+      '看跳过记录里 stage=tool-denied 的明细；如果全是同一类人触发，就补一条群规。'
+    );
+  }
+  if (cfg.tools?.policy?.enabled === false) {
+    add(
+      'tool-policy-off',
+      'warn',
+      '动作级权限关着',
+      '所有内置工具只受 masterOnly 约束 —— 其余 38 个对白名单用户全开。',
+      '打开 tools.policy.enabled；想先观察就只开 deny 列表，别整体关掉。'
+    );
+  }
+
   const level = worst(items.map((i) => i.level));
   const label = { ok: '正常', info: '有提示', warn: '需要注意', critical: '有风险' }[level] || level;
   const counts = items.reduce((acc, i) => { acc[i.level] = (acc[i.level] || 0) + 1; return acc; }, {});

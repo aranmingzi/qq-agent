@@ -99,8 +99,8 @@ if (CHECK_ONLY) {
   say('  node tools/copy-ai-bundle.mjs --to E:\\QQagent-ai --verify');
   say('');
   say('对方电脑上：');
-  say('  1) 先把「QQagent-便携版.zip」解压成 C:\\QQagent');
-  say('  2) 把移动硬盘里 QQagent-ai 下的 10 个文件夹 + runtime 整个拖进 C:\\QQagent');
+  say('  1) 先把「QQagent-便携版.zip」解压成 C:\\QQAgent');
+  say('  2) 把移动硬盘里 QQagent-ai 下的 10 个文件夹 + runtime 整个拖进 C:\\QQAgent');
   say('  3) 双击「启动 QQagent.bat」——自检会自动把 Python 路径指到包内');
   process.exit(0);
 }

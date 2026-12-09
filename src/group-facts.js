@@ -22,6 +22,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DATA_DIR } from './config.js';
 import { readJsonDetailed } from './json-store.js';
+import { writeJsonAtomic } from './atomic-write.js';
 import { rankFactRecords, recallFactRecords } from './memory-facts.js';
 
 const DIR = path.join(DATA_DIR, 'memory', 'groups');
@@ -122,16 +123,8 @@ function save(st) {
   const file = fileOf(st.chatKey);
   if (!file) return;
   try {
-    fs.mkdirSync(DIR, { recursive: true });
-    const tmp = `${file}.${process.pid}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify({ chatKey: st.chatKey, facts: st.facts }, null, 1), 'utf8');
-    try {
-      fs.renameSync(tmp, file);
-    } catch (error) {
-      if (!['EPERM', 'EBUSY', 'EACCES'].includes(error?.code)) throw error;
-      try { fs.rmSync(file, { force: true }); } catch { /* 再试一次 */ }
-      fs.renameSync(tmp, file);
-    }
+    // P0-3：改用唯一实现（原来这份除了缺 chmod，还用手写的 EPERM 重试分支）。
+    writeJsonAtomic(file, { chatKey: st.chatKey, facts: st.facts }, { pretty: 1 });
   } catch { /* 落盘失败不影响本轮对话 */ }
 }
 

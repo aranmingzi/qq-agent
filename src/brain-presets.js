@@ -93,12 +93,19 @@ export function presetPatch(preset, currentApi = {}) {
   return patch;
 }
 
-/** 供 UI 展示的预设列表（不含内部字段）。 */
+/**
+ * 供 UI 展示的预设列表（不含内部模型提示）。
+ * 参数直接复用实际应用的 patch，避免界面显示一套、保存时又是另一套。
+ */
 export function presetList() {
-  return BRAIN_PRESETS.map((p) => ({
-    id: p.id,
-    name: p.name,
-    icon: p.icon,
-    desc: p.desc,
-  }));
+  return BRAIN_PRESETS.map((p) => {
+    const { preset: _preset, ...parameters } = presetPatch(p);
+    return {
+      id: p.id,
+      name: p.name,
+      icon: p.icon,
+      desc: p.desc,
+      ...parameters,
+    };
+  });
 }

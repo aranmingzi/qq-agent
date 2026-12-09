@@ -1,0 +1,1 @@
+import{r as o,j as t}from"./vendor-react-Pu041_WJ.js";import{a1 as s}from"./vendor-radix-CT8CFRpY.js";import{e as m}from"./index-xtJIEQb5.js";const p=o.forwardRef(({className:a,...e},r)=>t.jsx(s,{ref:r,className:m("text-[12.5px] font-medium leading-5 text-foreground",a),...e}));p.displayName="Label";export{p as L};

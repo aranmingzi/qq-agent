@@ -1,6 +1,6 @@
 // 梗百科（移植自 AstrBot 插件 astrbot_plugin_memewiki，MIT，作者 in1t1a1）
 //
-// 一句话：**离线 6668 条词库打底，查不到才联网**。
+// 一句话：**离线 6792 条词库打底，查不到才联网**。
 // 它解决的是「模型遇到新梗会硬猜」这件事 —— 猜错的梗它下一轮会用得更自信。
 //
 // 和 memes.js 的分工（别混）：
@@ -68,9 +68,10 @@ export function loadWiki({ file = DEFAULT_FILE, reload = false } = {}) {
   try {
     const wiki = JSON.parse(fs.readFileSync(file, 'utf8'));
     if (!Array.isArray(wiki?.items)) return null;
-    // 建一次索引：从 6668 条里线性扫完整标题可以接受，但精确命中要 O(1)。
+    // 建一次索引：从 6792 条里线性扫完整标题可以接受，但精确命中要 O(1)。
     const byTitle = new Map();
     const byLower = new Map();
+    const byAlias = new Map(); // 别名(小写) → 标题
     for (const item of wiki.items) {
       if (!item?.t || byTitle.has(item.t)) continue;
       byTitle.set(item.t, item);
@@ -78,8 +79,14 @@ export function loadWiki({ file = DEFAULT_FILE, reload = false } = {}) {
       // 但 lowering 后做包含判断会把无关键误伤，所以两条索引分开用。
       const lower = item.t.toLowerCase();
       if (!byLower.has(lower)) byLower.set(lower, item.t);
+      // 别名（wiki.json 的 `a`）只做**整项精确**：`暴漫` 指 `暴走漫画` 可以，
+      // 但拿别名去做包含/前缀会把「暴漫」拆进别的句子里。与上游同一条规矩。
+      for (const alias of Array.isArray(item.a) ? item.a : []) {
+        const key = String(alias ?? '').trim().toLowerCase();
+        if (key && !byAlias.has(key)) byAlias.set(key, item.t);
+      }
     }
-    wikiCache = { file, mtimeMs, wiki: { ...wiki, byTitle, byLower } };
+    wikiCache = { file, mtimeMs, wiki: { ...wiki, byTitle, byLower, byAlias } };
     return wikiCache.wiki;
   } catch (error) {
     console.warn(`[meme-wiki] 词库读取失败（${path.basename(file)}）：${error?.message ?? error}`);
@@ -101,9 +108,9 @@ export function wikiStatus({ file = DEFAULT_FILE } = {}) {
 }
 
 /**
- * 只认完整标题。
+ * 只认完整标题（或完整别名）。
  *
- * 顺序：先精确、再「消息里包含的最长标题」。
+ * 顺序：先精确标题、再精确别名、最后「消息里包含的最长标题」。
  * 反方向（查询是标题的前缀）**故意不算** —— 上游原话：
  * 「你是什么」不能命中「你是什么冠军」。
  */
@@ -113,6 +120,7 @@ export function matchTitle(query, wiki) {
   if (wiki.byTitle.has(q)) return q;
   const lower = q.toLowerCase();
   if (wiki.byLower?.has(lower)) return wiki.byLower.get(lower);
+  if (wiki.byAlias?.has(lower)) return wiki.byAlias.get(lower);
 
   let best = null;
   for (const title of wiki.byTitle.keys()) {

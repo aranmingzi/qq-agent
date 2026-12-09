@@ -39,7 +39,7 @@ async function ok(name, fn) {
   console.log('  ✓', name);
 }
 
-const GROUP = 'group:20000005';
+const GROUP = 'group:10000007';
 const platform = { selfId: '99999', async sendText() { return { message_id: 'm1' }; } };
 
 function buildOrch() {

@@ -7,6 +7,20 @@ export interface TokenUsage {
   completionTokens: number;
   totalTokens: number;
   calls: number;
+  cachedTokens?: number;
+}
+
+/** 缓存命中率（P1-2）：/api/usage/cache-stats 的一行 */
+export interface CacheStatDay {
+  dayKey: string;
+  promptTokens: number;
+  cachedTokens: number;
+  hitRate: number;
+}
+
+export interface CacheStats {
+  rows: CacheStatDay[];
+  overall: CacheStatDay;
 }
 
 export interface Mood {
@@ -67,6 +81,15 @@ export interface SessionDetail extends SessionSummary {
   systemPrompt?: string;
   userPrompt?: string;
   promptChars?: number;
+
+  // P2-2（2026-10-31）：预算结算快照（orchestrator #runAgent 组装提示词时写入、
+  // sessions #persist 整对象落盘）。渲染在会话详情"查看完整输入"旁 —— 
+  // 丢段/截断从此看得见，不再只活在服务端日志里。
+  promptBudget?: {
+    system?: { chars?: number; dropped?: { name: string; chars: number; reason: string }[]; clipped?: { name: string; clipped: number; kept: number }[]; over?: boolean };
+    user?: { chars?: number; dropped?: { name: string; chars: number; reason: string }[]; clipped?: { name: string; clipped: number; kept: number }[]; over?: boolean };
+    past?: { count?: number; protectKept?: number; folded?: number; dropped?: number };
+  };
   messages: SessionMessage[];
   sent: SentMessage[];
   error?: string | null;
@@ -113,6 +136,10 @@ export interface AppStatus {
     running: boolean;
     dir: string;
     webuiUrl?: string;
+    /** 协议端在另一台机器上：本机不注入 QQ、不启动 NapCat */
+    remote?: boolean;
+    /** 实际探测的 WebSocket 地址（远程时是那台机器的地址） */
+    endpoint?: string;
   };
   orchestrator: {
     model: string;
@@ -125,6 +152,7 @@ export interface AppStatus {
     promptTokens: number;
     completionTokens: number;
     totalTokens: number;
+    cachedTokens?: number;
     dayKey?: string;
     cost?: number;
   };
@@ -212,6 +240,18 @@ export interface ToolParam {
   type?: string;
   required?: boolean;
   description?: string;
+  options?: (string | number | boolean)[];
+}
+
+/**
+ * 动作策略（后端 src/tool-policy.js）。
+ * 取不到策略时后端给 null —— 插件工具就是这一类，别假装它是 read。
+ */
+export interface ToolPolicy {
+  scope: 'read' | 'write' | 'control' | 'master';
+  risk: 'low' | 'medium' | 'high';
+  where: 'any' | 'group' | 'private';
+  why: string;
 }
 
 export interface ToolCapability {
@@ -220,6 +260,7 @@ export interface ToolCapability {
   description: string;
   masterOnly: boolean;
   params: ToolParam[];
+  policy?: ToolPolicy | null;
 }
 
 export interface Capabilities {
@@ -256,6 +297,13 @@ export interface PersonaConfig {
   participation: 'low' | 'medium' | 'high';
   roleText: string;
   customRules: string;
+  /**
+   * 主人的 QQ 号。
+   * 以前只在 config.json 里手改，控制台没有入口——装好之后"谁是主人"这件事
+   * 在界面上根本没法回答，只能去翻文档改 JSON。空串 = 主人识别失效，
+   * 后端 /api/status 的 identityProblems 会当场报出来。
+   */
+  masterQQ: string;
 }
 
 export interface PersonaTemplate {
@@ -349,11 +397,154 @@ export interface AudioConfig {
     /** 原曲翻唱的人声分离后端：htdemucs | htdemucs_ft | mdx_kim | mdx_vocft */
     separator: string;
     allowImprovise: boolean;
+    /**
+     * 唱歌音色（RVC 模型名，如 hutao / robin）。**翻唱用谁的声音**由它决定，
+     * 和 rvc.model（说话音色）是两套配置。留空 = 回落到 hutao。
+     */
+    voiceModel?: string;
+    /**
+     * 翻唱换音色引擎：
+     * - seedvc = Seed-VC 零样本（本机主力：拿角色语音包里的参考干声当音色，不用训练）
+     * - rvc    = RVC CLI（需要 rvc/models/*.pth，本机 2026-11-15 重装后为空）
+     * - ddsp   = DDSP-SVC（需要 ddsp-svc/models，本机未装）
+     */
+    coverEngine?: 'seedvc' | 'rvc' | 'ddsp' | string;
+    /** 「唱：歌词」走 DiffSinger 后的换音色引擎，取值同 coverEngine。 */
+    vcEngine?: 'seedvc' | 'rvc' | 'ddsp' | string;
   };
+}
+
+/**
+ * 唱歌三引擎状态（GET /api/sing）。
+ * DiffSinger = 按谱现唱；Seed-VC = 零样本换声（只用于唱歌）；RVC/DDSP = 旧引擎。
+ */
+export interface SongEngineStatus {
+  ok: boolean;
+  diffSinger: {
+    ready: boolean;
+    dir: string;
+    banks: Array<{
+      id: string;
+      name: string;
+      /** 对应的 TTS 音色 key（hutao/liuying/…），空串表示没有同名音色 */
+      voice: string;
+      /** onnx = DiffSinger 推理声库；utau = 老 UTAU 风格 */
+      kind: string;
+      /** 声库带了哪些语种的词典（zh/en/ja/ko） */
+      languages: string[];
+    }>;
+  };
+  seedVc: {
+    ready: boolean;
+    weights: string[];
+    dir: string;
+    url: string;
+    target: string;
+    service: {
+      ok: boolean;
+      reason?: string;
+      device?: string;
+      busy?: boolean;
+      converts?: number;
+      ttsUp?: boolean;
+      loadMs?: number | null;
+    };
+  };
+  rvc: { ready: boolean; models: string[]; note: string };
+  engines: {
+    vc: string;
+    cover: string;
+    /** reason：不可用的具体原因（前端把它写进下拉文案）。 */
+    options: Array<{ value: string; label: string; available: boolean; reason?: string }>;
+    /** 引擎目录体检：安装包只带代码，引擎靠 tools/ai-engines.mjs 落地。 */
+    layout?: {
+      root: string;
+      present: string[];
+      absent: string[];
+      seedvcScript: boolean;
+    };
+    /** 当前实际生效的换声引擎 + 为什么（避免"配置写 rvc、实际跑 seedvc"的困惑）。 */
+    effective?: { cover: 'seedvc' | 'rvc' | 'none' | string; note: string };
+  };
+  svc: { enabled: boolean; model: string; mixInstrumental: boolean };
+  /**
+   * 训练集（voice-sets）：用户给的 .7z 是「一堆音频 + 同名 .lab 标注」，不是成品权重。
+   * RVC / DDSP / GPT-SoVITS 微调这些要自己训的引擎吃它；Seed-VC 不吃。
+   */
+  datasets?: {
+    root: string;
+    count: number;
+    totalMinutes: number;
+    sets: Array<{
+      key: string;
+      name: string;
+      clips: number;
+      minutes: number;
+      refs: number;
+      training: { rvc: { ok: boolean; minMinutes: number }; gptSovits: { ok: boolean } };
+    }>;
+  };
+}
+
+/**
+ * GPT-SoVITS 训练入口状态（webui.py :9874）。
+ * 和 SongEngineStatus 里的「角色本音」不是一个东西：那个是推理服务(:9880)，
+ * 这个是给人手动微调音色的 Gradio 训练面板。两者独立启停。
+ */
+export interface GsvTrainingStatus {
+  ok: boolean;
+  appDir: string;
+  port: number;
+  /** 面板地址，前端「打开训练页」直接 window.open 这个 */
+  url: string;
+  running: boolean;
+  listening: boolean;
+  pid: number | null;
+  pidAlive: boolean;
+  /** 底模体检：v2Pro / v2ProPlus 的 s2G+s2D 四件套 + BERT/HuBERT */
+  pretrained: {
+    root: string;
+    ok: boolean;
+    missing: string[];
+    items: Array<{ file: string; for: string; exists: boolean; actualSize: number; truncated: boolean; size: number }>;
+  };
+  /** 训练流水线四阶段脚本是否齐 */
+  stages: Array<{ id: string; file: string; name: string; note: string; present: boolean }>;
+  notes: string[];
+  logs: { out: string; err: string };
+}
+
+/**
+ * 一条点歌作业（GET /api/jobs）。`status` 是队列真实状态：
+ * queued（排队中）/ running（跑着）/ succeeded / failed / canceled。
+ *
+ * `kind` 由提交方写进 meta：cover = 按原曲翻唱，sing = 按歌词唱。
+ * 老作业没有这个字段（服务端给 null），所以判断「是不是翻唱」时只认 === 'cover'。
+ */
+export interface SongJob {
+  id: string;
+  group: string;
+  kind: 'cover' | 'sing' | null;
+  status: 'queued' | 'running' | 'succeeded' | 'failed' | 'canceled';
+  stage: string | null;
+  /** 服务端记下的最近一句进度文案（「分离人声与伴奏」「换音色」），没有就是 null */
+  msg: string | null;
+  progress: number;
+  etaMs: number;
+  attempts: number;
+  position: number;
+  createdAt: number;
+  startedAt: number | null;
+  finishedAt: number | null;
+  /** 人类可读标签（《歌名》/歌词开头），没有就是 null */
+  label: string | null;
+  error: { code: string; message: string } | null;
 }
 
 export interface SnowlumaConfig {
   dir: string;
+  /** QQ.exe 路径；留空 = 自动探测。填了就是"另一份 QQ 安装"，用于和电脑版 QQ 共存 */
+  qqPath: string;
   autoLaunch: boolean;
   wsUrl: string;
   httpUrl: string;
@@ -451,6 +642,77 @@ export interface RvcStatus {
     lastError?: string;
     uptimeSec?: number;
   } | null;
-  models?: Array<{ name: string; file?: string; sizeMB?: number }>;
+  models?: Array<{ name: string; label?: string; file?: string; sizeMB?: number }>;
 }
+
+export interface OnboardingChecks {
+  qqLoggedIn: boolean;
+  modelConfigured: boolean;
+  allowlistConfigured: boolean;
+  personaConfigured: boolean;
+  ready: boolean;
+}
+
+export interface HomeMoodItem {
+  chatKey: string;
+  chatName: string;
+  label: string;
+  score: number;
+  lastInteractionAt: number;
+  unread: number;
+}
+
+export interface HomeJobItem {
+  id: string;
+  kind?: string;
+  title?: string;
+  song?: string;
+  status: string;
+  stage?: string;
+  progress?: number;
+  etaMs?: number;
+  createdAt?: number;
+}
+
+export interface HomeSummary {
+  botName: string;
+  roleSummary: string;
+  qq: {
+    connected: boolean;
+    online: boolean;
+    userId: string;
+    nickname: string;
+    avatarUrl: string;
+    remote?: boolean;
+  };
+  onboarding: OnboardingChecks;
+  moods: HomeMoodItem[];
+  activeJobs: HomeJobItem[];
+  recentJobs: HomeJobItem[];
+  counts: {
+    pendingMemes: number;
+    pendingSends: number;
+    riskHigh: number;
+    riskMedium: number;
+    allowedGroups: number;
+    allowedFriends: number;
+    allowAllGroups: boolean;
+    allowAllFriends: boolean;
+  };
+  voice: {
+    ttsEnabled: boolean;
+    singEnabled: boolean;
+    gsvVoice: string;
+  };
+}
+
+export interface EnsureQrResult {
+  ok: boolean;
+  started?: boolean;
+  alreadyLoggedIn?: boolean;
+  self?: { userId: string; nickname: string } | null;
+  qr?: { exists: boolean; qrAt: string; ageMs: number };
+  error?: string;
+}
+
 

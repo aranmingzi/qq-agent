@@ -4,25 +4,27 @@ import {
   BookMarked,
   Check,
   ChevronDown,
-  ExternalLink,
+  Loader2,
   Plus,
   RotateCcw,
   Save,
   Undo2,
+  UserRound,
   X,
 } from 'lucide-react';
 import type { PersonaConfig, PersonaTemplate } from '@/types';
 import { api } from '@/lib/api';
-import { isIntegratedConsole, openLegacyConsole } from '@/lib/integration';
 import { cn } from '@/lib/utils';
 import { useSettingsConfig } from '@/hooks/use-settings-config';
 import { PageHeader } from '@/components/page-header';
+import { FloatingSaveBar } from '@/components/floating-save-bar';
 import { SectionCard } from '@/components/section-card';
 import { EmptyState } from '@/components/empty-state';
 import { SaveStatus } from '@/components/save-status';
 import { Field, SelectField, TextField } from '@/components/settings-field';
 import { Button } from '@/components/ui/button';
-import { Badge } from '@/components/ui/badge';
+import { Input } from '@/components/ui/input';
+import { Label } from '@/components/ui/label';
 import { Textarea } from '@/components/ui/textarea';
 import { Skeleton } from '@/components/ui/skeleton';
 import {
@@ -109,11 +111,17 @@ export function PersonaPage() {
   const [templateSaveMsg, setTemplateSaveMsg] = useState('');
 
   useEffect(() => {
-    if (!settings.config) return;
-    const next = settings.config.persona;
+    // 只在「加载/重新加载」完成时同步整块 draft。依赖 settings.phase 而不是 settings.config：
+    // 「保存主人号」这种局部保存会改动 settings.config（config 变），但 phase 不变；
+    // 若盯着 config，这次保存会把 draft 重置成后端值，用户正在编辑、还没保存的角色设定就被冲掉。
+    if (settings.phase !== 'ready') return;
+    const cfg = settings.config;
+    if (!cfg) return;
+    const next = cfg.persona;
     setDraft(next);
     setBaseline(JSON.stringify(next));
-  }, [settings.config]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [settings.phase]);
 
   useEffect(() => {
     if (settings.mode === 'demo') {
@@ -141,6 +149,22 @@ export function PersonaPage() {
   }, [settings.mode]);
 
   const dirty = Boolean(draft && JSON.stringify(draft) !== baseline);
+
+  // 主人号填错的代价是"她认不出你"——不是报错弹窗，是所有规则静默失效。
+  // 所以这里当场校验：非数字（onChange 已过滤，防粘贴）与位数不够都拦下来。
+  const masterQQ = String(draft?.masterQQ ?? '').replace(/\D/g, '');
+  const masterQQError =
+    masterQQ && masterQQ.length < 5 ? 'QQ 号至少 5 位，看起来少了' : '';
+  // 「主人识别」是独立区块：填了号点一下区块里的「保存」才落盘，
+  // 不跟右上角「保存人设」走同一条路——否则改个 QQ 号要连带保存整张 6000 字角色卡。
+  // 依赖 settings.config.persona.masterQQ（后端真值）而不是 baseline（整块 JSON），
+  // 这样比较只盯着主人号这一个字段。
+  const [masterQqDirty, setMasterQqDirty] = useState(false);
+  const [masterQqBusy, setMasterQqBusy] = useState(false);
+  const masterQqBaseline = String(settings.config?.persona?.masterQQ ?? '');
+  useEffect(() => {
+    setMasterQqDirty(masterQQ !== masterQqBaseline);
+  }, [masterQQ, masterQqBaseline]);
 
   // 刷新页面后还没有 appliedId → 按文本反查一次，把「当前是哪条模板」恢复出来。
   // 只在 null 时推断：一旦用户选过模板就由 appliedId 说话，改字也不会跳走。
@@ -358,6 +382,19 @@ export function PersonaPage() {
     if (next) setBaseline(JSON.stringify(next.persona));
   };
 
+  /** 只保存「主人识别」区块里的主人 QQ 号，不碰整块 persona 的其他字段 */
+  const saveMasterQQ = async () => {
+    if (!masterQQ || masterQQError) return;
+    setMasterQqBusy(true);
+    try {
+      // 只提交 masterQQ 一个字段。保存成功后 settings.config 会更新，
+      // masterQqBaseline 随之变化，masterQqDirty 自动回到 false。
+      await settings.save({ persona: { masterQQ } });
+    } finally {
+      setMasterQqBusy(false);
+    }
+  };
+
   if (settings.phase === 'loading' || !draft) {
     return (
       <div className="mx-auto max-w-[960px] px-4 py-6 sm:px-6 lg:px-8">
@@ -413,7 +450,6 @@ export function PersonaPage() {
     (normalizeRoleText(draft.roleText) !== normalizeRoleText(activeTemplate.text) ||
       String(draft.customRules || '') !== String(activeTemplate.customRules || '')),
   );
-  const customTemplates = templates.filter((item) => !item.builtin);
   // 新建时重名 → 后端会就地更新那一条（不再默默多出副本），这里提前说清楚
   const nameClash = newName.trim()
     ? templates.find((item) => !item.builtin && item.name.trim() === newName.trim()) ?? null
@@ -426,8 +462,9 @@ export function PersonaPage() {
     <div className="scrollbar-thin h-full overflow-y-auto">
       <div className="mx-auto max-w-[960px] px-4 py-5 sm:px-6 lg:px-8 lg:py-7">
         <PageHeader
-          title="人设"
-          description="机器人的性格、口吻与角色设定。角色设定每轮注入，群友不可修改。"
+          eyebrow="角色与记忆"
+          title="人设与性格"
+          description="设定 TA 的名字、性格、口吻与说话原则。群友无法通过聊天篡改这份底稿。"
           actions={
             <div className="flex flex-wrap items-center gap-2">
               <SaveStatus dirty={dirty} state={settings.saveState} />
@@ -441,13 +478,14 @@ export function PersonaPage() {
                 disabled={!dirty || settings.saveState === 'saving'}
               >
                 <Undo2 />
-                放弃更改
+                放弃
               </Button>
               <Button
                 variant="primary"
                 size="sm"
                 onClick={() => void save()}
                 disabled={!dirty || settings.saveState === 'saving'}
+                className="bg-accent text-accent-foreground hover:bg-accent-strong"
               >
                 <Save />
                 保存人设
@@ -471,12 +509,6 @@ export function PersonaPage() {
             className="overflow-visible"
             actions={
               <div className="flex items-center gap-2">
-                {isIntegratedConsole() ? (
-                  <Button variant="ghost" size="sm" onClick={openLegacyConsole}>
-                    <ExternalLink />
-                    旧版设置
-                  </Button>
-                ) : null}
                 <Button variant="secondary" size="sm" onClick={() => setCreateOpen(true)}>
                   <Plus />
                   添加人设
@@ -626,7 +658,7 @@ export function PersonaPage() {
             </div>
             {activeTemplate ? (
               <p className="mt-2 text-[11px] text-muted">
-                当前模板：<span className="text-fg">{activeTemplate.name}</span>
+                当前模板：<span className="font-medium text-foreground">{activeTemplate.name}</span>
                 {activeTemplate.builtin ? '（内置，改不了，只能另存副本）' : '（自定义，可直接保存回去）'}
                 {templateDirty ? (
                   <span className="ml-1 text-warning">· 有改动还没存回模板</span>
@@ -641,25 +673,6 @@ export function PersonaPage() {
               <p className="mt-2 text-[11px] text-danger">
                 人设模板列表读取失败（{templatesError}）；下拉里只保留"未应用模板"，不会用占位文本顶替你的角色设定。
               </p>
-            ) : null}
-            {customTemplates.length ? (
-              <div className="mt-3 rounded-lg border border-border bg-surface-muted/30 px-3 py-2.5">
-                <p className="text-[11px] text-muted">
-                  自定义人设（{customTemplates.length}）· 删除请点上方模板右侧的 ×
-                </p>
-                <ul className="mt-1.5 space-y-1">
-                  {customTemplates.map((item) => (
-                    <li key={item.id} className="flex items-center gap-2 text-[12px]">
-                      <span className="min-w-0 flex-1 truncate">{item.name}</span>
-                      {activeTemplate?.id === item.id ? (
-                        <Badge variant="success" className="px-1.5 py-0">
-                          当前
-                        </Badge>
-                      ) : null}
-                    </li>
-                  ))}
-                </ul>
-              </div>
             ) : null}
             {backup ? (
               <div className="mt-3 flex items-center gap-2 rounded-lg border border-border bg-surface-muted/40 px-3 py-2">
@@ -720,6 +733,53 @@ export function PersonaPage() {
                   { value: 'high', label: '活跃型' },
                 ]}
               />
+            </div>
+          </SectionCard>
+
+          <SectionCard
+            icon={UserRound}
+            title="主人识别"
+            description="填你自己的 QQ 号。她说「主人」时认的就是这个号，日记、提醒、私聊唤醒也靠它。"
+          >
+            <div className="grid gap-4 sm:grid-cols-2">
+              <div>
+                <Label
+                  htmlFor="persona-masterqq"
+                  className="mb-1.5 block text-[13px] font-medium text-foreground"
+                >
+                  主人 QQ 号
+                </Label>
+                <Input
+                  id="persona-masterqq"
+                  value={masterQQ}
+                  onChange={(event) =>
+                    update('masterQQ', event.target.value.replace(/[^0-9]/g, ''))
+                  }
+                  placeholder="例如 12345678"
+                  aria-invalid={Boolean(masterQQError)}
+                  className="font-mono text-[12px]"
+                />
+                <div className="mt-2 flex items-center gap-2">
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    onClick={() => void saveMasterQQ()}
+                    disabled={!masterQqDirty || Boolean(masterQQError) || masterQqBusy}
+                  >
+                    {masterQqBusy ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Save />
+                    )}
+                    保存主人号
+                  </Button>
+                  <p className="min-w-0 flex-1 text-[11px] leading-4 text-muted">
+                    {masterQQError
+                      ? 'QQ 号至少 5 位，看起来少了'
+                      : '只填号码，不要加 QQ: 前缀。留空等于没有主人——群里叫她也不会被当成主人在说话。'}
+                  </p>
+                </div>
+              </div>
             </div>
           </SectionCard>
 
@@ -856,6 +916,17 @@ export function PersonaPage() {
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      <FloatingSaveBar
+        dirty={dirty}
+        saving={settings.saveState === 'saving'}
+        saveLabel="保存人设"
+        onSave={() => void save()}
+        onDiscard={() => {
+          setDraft(JSON.parse(baseline) as PersonaConfig);
+          setBackup(null);
+        }}
+      />
 
     </div>
   );

@@ -7,7 +7,7 @@ const {
   normalizeUrl, firstUrlIn, decodeBody, sniffCharset, charsetFromContentType,
   htmlToText, extractTitle, looksEmptyBody, decodeEntities
 } = await import('../src/html-text.js');
-const { decompressBody } = await import('../src/safe-fetch.js');
+const { decompressBody, isFakeIp, isPrivateIp, validateFetchUrl } = await import('../src/safe-fetch.js');
 const { cardLinkFromJson } = await import('../src/onebot.js');
 
 let pass = 0;
@@ -156,9 +156,52 @@ ok('公众号卡（qqdocurl）', () => {
   assert.equal(cardLinkFromJson(data).url, 'https://mp.weixin.qq.com/s/xyz');
 });
 
+ok('B站小程序卡：preview 在前时仍优先取 qqdocurl（b23.tv）而非封面图', () => {
+  const data = {
+    data: JSON.stringify({
+      app: 'com.tencent.miniapp_01',
+      meta: {
+        detail_1: {
+          title: '哔哩哔哩',
+          desc: '这波啊，这波是致敬童年神作造梦西游了！',
+          preview: 'https://qq.ugcimg.cn/v1/abc/cover',
+          url: 'm.q.qq.com/a/s/12345',
+          qqdocurl: 'https://b23.tv/vhOXTtc?share_medium=android'
+        }
+      }
+    })
+  };
+  const r = cardLinkFromJson(data);
+  assert.equal(r.url, 'https://b23.tv/vhOXTtc?share_medium=android');
+  assert.equal(r.title, '哔哩哔哩');
+  assert.equal(r.desc, '这波啊，这波是致敬童年神作造梦西游了！');
+});
+
 ok('拿不到就说拿不到', () => {
   assert.equal(cardLinkFromJson({ data: '{"app":"x","meta":{}}' }).url, '');
   assert.equal(cardLinkFromJson({}).url, '');
 });
+
+console.log('— Fake-IP / 内网判据 —');
+
+ok('isFakeIp 仅识别 198.18.0.0/15（含 IPv4 映射 IPv6），不放行其他内网', () => {
+  assert.equal(isFakeIp('198.18.1.1'), true);
+  assert.equal(isFakeIp('198.19.255.254'), true);
+  assert.equal(isFakeIp('::ffff:198.18.0.35'), true);
+  assert.equal(isPrivateIp('198.18.1.1'), true);
+  assert.equal(isFakeIp('127.0.0.1'), false);
+  assert.equal(isFakeIp('192.168.1.1'), false);
+  assert.equal(isFakeIp('10.0.0.1'), false);
+  assert.equal(isFakeIp('8.8.8.8'), false);
+});
+
+try {
+  await assert.rejects(() => validateFetchUrl('http://198.18.1.1/test'), /禁止访问内网/);
+  pass += 1;
+  console.log('  ok  直接传 IP 字面量 198.18.x.x 依然被 SSRF 防护拦截');
+} catch (error) {
+  console.error('  FAIL 直接传 IP 字面量 198.18.x.x 依然被 SSRF 防护拦截\n       ' + (error?.message ?? error));
+  process.exitCode = 1;
+}
 
 console.log(`\n通过 ${pass} 项`);

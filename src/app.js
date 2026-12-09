@@ -11,10 +11,19 @@ import os from 'node:os';
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { spawn } from 'node:child_process';
+import { spawn, execFileSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { getConfig, updateConfig as updateConfigRaw, ROOT, DATA_DIR, resolvePersona, getConfigIntegrity } from './config.js';
+import { getConfig, updateConfig as updateConfigRaw, ROOT, DATA_DIR, resolvePersona, getConfigIntegrity, ENGINE_ROOT } from './config.js';
+// 版本号只认 plugin-manifest.js 里的 HOST_VERSION（它和 package.json 的 version 必须同步，
+// 有测试钉着）。/api/health 要靠它对启动器自报"我这一个是哪一版"。
+import { HOST_VERSION } from './plugin-manifest.js';
 import { setRuntimeSecrets, collectSecretsFromConfig, maskSecrets } from './egress.js';
+import {
+  acquireInstanceLock,
+  beatInstanceLock,
+  LOCK_HEARTBEAT_MS,
+  LOCK_REFUSE_EXIT_CODE,
+} from './instance-lock.js';
 import { personaAliases } from './personas.js';
 import { customPersonaId, findCustomPersonaIndex, withStableIds } from './persona-store.js';
 import { qwenAsrConfig, transcribeSpeech } from './qwen-audio.js';
@@ -40,22 +49,40 @@ import { buildSnapshot, restoreSnapshot } from './identity.js';
 import { sweepStaleTmp } from './tmp-janitor.js';
 import { resetFactsCache } from './memory-facts.js';
 import { importFromDsh, currentProviders, setProviderKey, testAllProviders, testOneProvider, testModelChat, fetchModelsFrom, upsertProvider, addModelsToProvider, removeModelFromProvider, removeModelsFromProvider, reorderProviderModels, updateProviderMeta, deleteProvider } from './providers.js';
+// 本机 CLI 桥：把 yirenzheng94@gmail.com 登录的 agy CLI 包成 OpenAI 兼容端点，
+// 设置页「模型 API」里就能像别的提供商一样选它（见 cli-bridge.js 顶部注释）。
+import { startCliBridge, probeCliBridge, DEFAULT_PORT as CLI_BRIDGE_PORT, PROVIDER_ID as CLI_BRIDGE_PROVIDER_ID, PROVIDER_NAME as CLI_BRIDGE_PROVIDER_NAME } from './cli-bridge.js';
 import { scanModelsVision, visionResults } from './vision-scan.js';
 import { qwenVisionInfo, testQwenVision } from './qwen-vision.js';
 import { deepseekVisionInfo, testDeepseekVision, visionRoute } from './vision-client.js';
+import { tiebaCorpusSummary, tiebaCorpusText as buildTiebaCorpusText } from './tieba-corpus.js';
 import { qrInfo, readQrBuffer } from './napcat-qr.js';
 import { NapCatWebui } from './napcat-webui.js';
 import { QrRefreshGuard } from './qr-refresh-guard.js';
 import { OneBotHealth } from './onebot-health.js';
 import { isBanned, noteBan, banRemainingMs, clearBan } from './ban-state.js';
+import { sendStatic } from './static-compress.js';
 import { ScheduledTaskRunner } from './scheduled-tasks.js';
 import { loadVoiceBytes } from './tools.js';
+import { policyOf } from './tool-policy.js';
 import { ensureRvcService, rvcStatus, stopRvcService, restartRvcService, listRvcModels } from './rvc-voice.js';
-import { listGsvVoices, gsvHealth, gsvSpeak, ensureGsvService } from './gpt-sovits.js';
+import { seedVcHealth } from './seed-vc.js';
+import { ensureEngineScripts, engineLayout } from './engine-bootstrap.js';
+import { scanVoiceSets } from './voice-sets.js';
+import { listDdspModels } from './ddsp-voice.js';
+import { listGsvVoices, gsvHealth, gsvSpeak, ensureGsvService, stopGsvService, gsvServiceStatus } from './gpt-sovits.js';
+// 训练入口（webui.py :9874）：生命周期和 api_v2(:9880) 分开 ——
+// 那个要常驻给说话用，这个是给人手动训音色用的，随时起停、随时被关掉。
+import { trainingStatus, startTraining, stopTraining } from './gsv-training.js';
 import { resolveTone, formatToneHint, describeTone, toneCoverage } from './voice-delivery.js';
-import { stopNapcatProcesses, findQQExecutable, buildNapcatLaunchArgs } from './napcat-process.js';
+import { stopNapcatProcesses, stopNapcatProcessesAsync, findQQExecutable, buildNapcatLaunchArgs, listQQInstalls } from './napcat-process.js';
+import { detectQQVersion, ensurePatchManifest, manifestStatus, noteQQVersion } from './napcat-manifest.js';
+// findDesktopQQ 仍然留在 snowluma-target.js 里（独立预检 / 测试用），
+// 但启动路径不再调它：电脑版 QQ 预检已并入 stopNapcatProcessesAsync 的同一次扫描。
+import { resolveSnowlumaTarget, describeSnowlumaTarget, desktopQQConflict, sameQQInstall } from './snowluma-target.js';
 import { ensureOnebotConfigs } from './napcat-onebot-config.js';
 import { createEventBus, todayKey } from './util.js';
+import { dailyCacheStats } from './trace-stats.js';
 import { parsePokeEvent, pokeTextOf, shouldPokeBack, pokeStreak } from './gesture.js';
 import { listPending, confirmMeme, rejectMeme } from './memes.js';
 import { presetList, getPreset, presetPatch } from './brain-presets.js';
@@ -65,6 +92,7 @@ import { auditRisk } from './risk-audit.js';
 import { getExpressions } from './expression-learner.js';
 import { getMentionWait } from './action-planner.js';
 import { installNetProxy, netProxyStatus } from './net-proxy.js';
+import { buildCapabilitiesView } from './capabilities-view.js';
 
 // 全局出站网络：连接超时 + 海外域名走代理。
 // 两件事必须一起做，否则就是"配了 key 却连接超时"：
@@ -154,12 +182,17 @@ const MOBILE_CONFIG_GROUPS = {
   ],
   persona: ['botName', 'selfNickname', 'participation', 'roleText', 'customRules'],
   audio: ['enabled', 'voice', 'instruction', 'autoAsr'],
-  talk: ['enabled', 'windowMs'],
+  talk: ['enabled', 'windowMs', 'sustainMs'],
   gate: ['enabled', 'dryRun', 'probability'],
   proactive: ['enabled', 'probability'],
   sticker: ['enabled', 'maxPerRun'],
   mood: ['enabled'],
   diary: ['enabled'],
+  // 黑话参考：手机上只给开关（规则类参数留给 PC 控制台，改错会让整段变成词典）
+  jargon: ['enabled'],
+  // 贴吧语料库：手机能开关、能换模式/强度（这三个改了只是「味道」变，不会说错话）。
+  // maxSamples/chars 留在 PC 控制台 —— 调大就变成台词本，模型会逐条复述例句。
+  tiebaCorpus: ['enabled', 'mode', 'strength'],
   // 空间发布：手机能开能关、能改可见范围，但不能改「发什么」（内容只来自本地日记）
   qzone: ['enabled', 'autoPublishDiary', 'ugcRight'],
   memoryFacts: ['enabled'],
@@ -201,6 +234,32 @@ function pickMobileConfig(raw) {
     picked.qzone.ugcRight = normalizeUgcRight(picked.qzone.ugcRight);
   }
   return { picked, ignored };
+}
+
+/**
+ * 贴吧语料库的对外投影（GET 与 POST 共用，保证两边字段一字不差）。
+ *
+ * 为什么要给前端看 text 这一段：开关关上时它必须是空串 —— 用户能一眼确认
+ * 「提示词里现在到底有没有这段话」，而不是只看到一个关掉的开关自己猜。
+ * 这也是这个页面存在的意义：语料库是**可验证的**，不是装了就算。
+ */
+const TIEBA_MODES = ['hint', 'sample', 'both'];
+const TIEBA_STRENGTHS = ['light', 'medium', 'strong'];
+
+function tiebaCorpusPayload() {
+  const cfg = getConfig();
+  const opts = cfg.tiebaCorpus || {};
+  const summary = tiebaCorpusSummary();
+  const enabled = opts.enabled !== false;
+  return {
+    ...summary,
+    enabled,
+    mode: TIEBA_MODES.includes(String(opts.mode)) ? String(opts.mode) : 'both',
+    strength: TIEBA_STRENGTHS.includes(String(opts.strength)) ? String(opts.strength) : 'medium',
+    maxSamples: Number(opts.maxSamples) || 4,
+    // 实际会进提示词的段落（开关关了就是空串）
+    text: enabled ? buildTiebaCorpusText(cfg) : ''
+  };
 }
 
 
@@ -282,9 +341,10 @@ import { allowed as allowedIn, denyReason } from './whitelist.js';
 import { recordSkip, recentSkips, skipStats, SKIP_STAGES } from './skip-log.js';
 import { explainStats, summarizeStats, stageTable, describeStage } from './skip-labels.js';
 import { attachVoiceGateway } from './voice-gateway.js';
+import { synthesizeCall, synthesizeClip, warmupCallVoice, callTtsEngine } from './voice-call-tts.js';
 import { createCallWatcher, scanCallWindows, decideAnswer, invokeAnswer } from './qq-call-answer.js';
 import { listAudioDevices } from './audio-devices.js';
-import { findVideoUrl, videoConfig, watchVideo, canAutoWatch, noteAutoWatch, isQuietHour } from './video-intel.js';
+import { findVideoUrl, videoConfig, watchVideo, canAutoWatch, noteAutoWatch, isQuietHour, biliSearchBvid } from './video-intel.js';
 
 function allowed(kind, id, cfg) {
   return allowedIn(kind, id, cfg);
@@ -316,7 +376,43 @@ async function deskApi(pathname, method = 'GET', body) {
   return data?.data !== undefined ? data.data : data;
 }
 
-export function createApp({ log = console.log, restartHook = null } = {}) {
+// ── 本机 CLI 桥（agy CLI → OpenAI 端点）──────────────────────────────────
+// agy 是 `-p` 一次性 print 的子进程，不是 HTTP 服务；这里在进程内起个回环小服务
+// 把它翻成 /v1/chat/completions，然后在「模型 API」里登记成一个普通提供商。
+// 登记之后它对上层完全透明：选模型、测连通、路由、降级链全都走原有逻辑。
+let cliBridge = null; // { port, baseUrl, models, close }
+
+function ensureCliBridgeProvider(handle, log = console.log) {
+  const baseUrl = String(handle?.baseUrl || `http://127.0.0.1:${CLI_BRIDGE_PORT}/v1`);
+  const models = Array.isArray(handle?.modelEntries) && handle.modelEntries.length
+    ? handle.modelEntries
+    : (Array.isArray(handle?.models) && handle.models.length ? handle.models : [])
+      .map((id) => ({ id: String(id), name: String(id) }));
+  try {
+    const existing = currentProviders().find((p) => p.id === CLI_BRIDGE_PROVIDER_ID);
+    if (existing) {
+      // 端口被环境变量改过（QQAGENT_CLI_BRIDGE_PORT）时跟着改，否则保持用户改过的样子。
+      if (String(existing.baseURL || '').replace(/\/+$/, '') !== baseUrl.replace(/\/+$/, '')) {
+        try { updateProviderMeta(CLI_BRIDGE_PROVIDER_ID, { baseUrl }); } catch { /* 被别的提供商占用就留着旧的 */ }
+      }
+      return;
+    }
+    upsertProvider({
+      id: CLI_BRIDGE_PROVIDER_ID,
+      displayName: CLI_BRIDGE_PROVIDER_NAME,
+      baseUrl,
+      // 桥本身不校验密钥，但 providers 里空 key 会被当成"未配置"，
+      // 所以填个占位值，让测试/路由都按已配置处理。
+      apiKey: 'local-cli',
+      models
+    });
+  } catch (error) {
+    // 配置写失败不该挡住聊天：桥还在，用户手动加一次也能用。
+    try { log(`[模型] 登记 agy CLI 提供商失败：${error?.message ?? error}`); } catch { /* ignore */ }
+  }
+}
+
+export function createApp({ log = console.log, restartHook = null, showWindowHook = null } = {}) {
   const cfg = getConfig();
   const bus = createEventBus();
   const sseClients = new Set();
@@ -329,8 +425,10 @@ export function createApp({ log = console.log, restartHook = null } = {}) {
   // 本进程启动时刻：面板点"重启"后靠它判断新进程是否已经起来（毫秒时间戳，不会重复）
   const startedAt = Date.now();
   let onRestart = typeof restartHook === 'function' ? restartHook : null;
+  const onShowWindow = typeof showWindowHook === 'function' ? showWindowHook : null;
   let restarting = false;
   let tmpSwept = { removed: 0, freed: 0, failed: 0 };
+  let instanceLockState = null; // start() 里 acquire，stop() 里 release（P1-3）
 
   // ── 出口凭据闸门（egress.js）──────────────────────────────────────────
   // 把"本次生效的密钥值"装进运行时阻断集。必须在任何发送之前 ——
@@ -356,6 +454,10 @@ export function createApp({ log = console.log, restartHook = null } = {}) {
 
   // ── SnowLuma 程序目录与进程管理 ──
   function snowlumaDir() {
+    // 版本化安装里 snowluma 是共享目录（不在 versions/<v>/app 内），启动器用
+    // QQ_AGENT_SNOWLUMA_DIR 指过来；开发树没有这个变量，仍然走 ROOT/snowluma。
+    const fromEnv = String(process.env.QQ_AGENT_SNOWLUMA_DIR || '').trim();
+    if (fromEnv && fs.existsSync(fromEnv)) return fromEnv;
     const configured = String(getConfig().snowluma?.dir || '').trim();
     if (configured) return configured;
     const bundled = path.join(ROOT, 'snowluma');
@@ -374,6 +476,22 @@ export function createApp({ log = console.log, restartHook = null } = {}) {
   /** 机器人小号的 QQ 号：配置了就在启动 NapCat 时用 -q 快速登录（免扫码）。 */
   function snowlumaAccountQQ() {
     return String(getConfig().snowluma?.accountQQ || '').trim();
+  }
+
+  /** QQ.exe 路径：留空 = 自动探测。填了就是"另一份 QQ 安装"，用于和电脑版 QQ 共存。 */
+  function snowlumaQQPath() {
+    return String(getConfig().snowluma?.qqPath || '').trim();
+  }
+
+  /**
+   * 协议端所在机器（本机 / 远程）。
+   * 这个结论同时决定四件事：要不要在本机注入 QQ、要不要修补本机 NapCat 配置、
+   * 关闭时要不要杀本机进程、状态接口里 running 该探哪个地址。
+   * 判定本身在 src/snowluma-target.js（本机/远程只有一份口径）。
+   */
+  function snowlumaTarget() {
+    const c = getConfig().snowluma || {};
+    return resolveSnowlumaTarget({ wsUrl: c.wsUrl, httpUrl: c.httpUrl });
   }
 
   function snowlumaHttpPort() {
@@ -568,12 +686,31 @@ export function createApp({ log = console.log, restartHook = null } = {}) {
     }
   }
 
-  /** 快速关闭 SnowLuma/NapCat。既支持内置子进程，也支持手工启动并注入 QQ 的进程树。 */
-  function stopSnowluma() {
+  /**
+   * 快速关闭 SnowLuma/NapCat。既支持内置子进程，也支持手工启动并注入 QQ 的进程树。
+   *
+   * 🔴 2026-11-13：改成 async，内部走 stopNapcatProcessesAsync（spawn，不是 spawnSync）。
+   *   原来这里是同步的，后果是**面板「停止」按钮一点，整个服务就冻住**：
+   *     scanNativeSync  → wmic + netstat + tasklist 三个 spawnSync（各 8s 预算）
+   *     killNativeSync  → 每个目标一次 taskkill spawnSync（15s 预算）
+   *     spawnSync(powershell) → 原生扫描不可用时再 15s
+   *   加在一起最坏 30s+ 事件循环全冻：期间控制台所有请求、SSE、定时器、看门狗
+   *   一起停摆，用户看到的就是"窗口开着、点哪都没反应"。
+   *   异步版语义完全一致（同一套判据、同一条日志），只是不冻主线程。
+   *   调用方必须 await —— 前端 api.stopSnowluma 本来就是 await 的。
+   */
+  async function stopSnowluma() {
     if (snowlumaStopping) return { stopped: false, ids: [], killed: [], errors: ['关闭请求正在执行'] };
+    // 远程协议端：本机没有 NapCat/QQ 进程可杀（杀了只会误伤电脑版 QQ），直接说清楚。
+    const target = snowlumaTarget();
+    if (target.remote) {
+      const msg = `协议端配置为远程（${describeSnowlumaTarget(target)}），本机没有可关闭的协议端进程；请到 ${target.ws.host} 上关闭`;
+      pushSnowlumaLog(msg, 'stdout');
+      return { stopped: false, remote: true, ids: [], killed: [], errors: [msg] };
+    }
     snowlumaStopping = true;
     try {
-      const result = stopNapcatProcesses({
+      const result = await stopNapcatProcessesAsync({
         dir: snowlumaDir(),
         embeddedPid: snowlumaProc?.pid ?? null
       });
@@ -598,32 +735,106 @@ export function createApp({ log = console.log, restartHook = null } = {}) {
     }
   }
 
+  /**
+   * stopSnowluma 的异步版（历史名字，保留兼容）。
+   * 现在 stopSnowluma 本身就是异步的，两者是同一个实现 —— restart() 还在用这个名字，
+   * 留着它是为了让"重启路径必须异步"这件事在调用点上仍然可读，不必去改一处就动一片。
+   */
+  const stopSnowlumaAsync = stopSnowluma;
+
+  /**
+   * 原生 ffmpeg 插件的状态。**它是语音条的命门**：
+   *
+   * NapCat 把 wav/mp3 编成 QQ 的 SILK 语音，走的是 addon 里的定制 muxer `ntsilk_s16le`，
+   * 系统 ffmpeg（Gyan、BtbN、winget 里的都一样）根本没有这个 muxer。
+   * 插件一旦被停用（改名成 .bak），NapCat 会静默回落到 `ffmpeg -f ntsilk_s16le`
+   * 命令行适配器 → 每次发语音都报 `Requested output format 'ntsilk_s16le' is not known`，
+   * 于是"文字发出去了、语音条没了"。2026-11-20 17:20 就是这么哑掉的：
+   * 面板显示协议端在线、日志也在刷，只有语音条永远缺席。
+   */
+  function ffmpegAddonState(dir) {
+    const addonPath = path.join(dir, 'native', 'ffmpeg', 'ffmpegAddon.win32.x64.node');
+    const bakPath = `${addonPath}.bak`;
+    const state = fs.existsSync(addonPath) ? 'native' : (fs.existsSync(bakPath) ? 'disabled' : 'missing');
+    return { state, addonPath, bakPath };
+  }
+
+  /**
+   * 只有这些字符串才说明 addon 本身在原生层崩了（ABI 不匹配 / 缺依赖 / 不是合法 Win32 模块）。
+   * 判据必须这么窄：旧版自愈只要日志里出现过 `[FFmpeg]` 就改名停用插件，
+   * 结果 QQ 升级导致的任何一次秒退都顺手把语音条废掉，而面板上毫无提示。
+   */
+  const FFMPEG_ADDON_CRASH_RE =
+    /ffmpegAddon|ERR_DLOPEN_FAILED|NODE_MODULE_VERSION|was compiled against a different Node|not a valid Win32 application/i;
+
   /** 拉起 SnowLuma。优先用项目内置 node.exe；NapCat 版本则直接隐藏启动，不弹终端。 */
-  async function launchSnowluma() {
+  async function launchSnowluma({ retryAfterFfmpegCrash = false } = {}) {
+    // ① 远程协议端：本机什么都不该做。
+    //    以前这里直接往下走，会在本机注入一个 QQ 并改写本机 NapCat 端口配置 ——
+    //    用户以为自己在连另一台机器，实际本机又拉起一个客户端，两边互相顶号。
+    const target = snowlumaTarget();
+    if (target.remote) {
+      pushSnowlumaLog(`[远程协议端] WebSocket 地址是 ${target.ws.url}，协议端在另一台机器上，本机不注入 QQ、不改本机配置`, 'stdout');
+      return {
+        ok: false,
+        remote: true,
+        error: `协议端配置为远程（${describeSnowlumaTarget(target)}）：本机不应该启动 NapCat。请到 ${target.ws.host} 上启动协议端；要改回本机运行，把 WebSocket 地址改成 ws://127.0.0.1:${target.ws.port}。`
+      };
+    }
     const dir = snowlumaDir();
     if (!dir) return { ok: false, error: '找不到 SnowLuma 目录：请确认项目内 snowluma/ 文件夹存在，或在设置里填写 SnowLuma 目录' };
+    // 语音条自检：插件被停用时，文本一切正常、只有语音条会死，必须在这里喊一声，
+    // 否则用户听到的永远是"她说唱好了，却什么都没发"。
+    const addonState = ffmpegAddonState(dir);
+    if (addonState.state === 'disabled') {
+      pushSnowlumaLog(
+        `[语音] 原生 ffmpeg 插件处于停用状态（${addonState.bakPath}）：文字照常，但语音条会转码失败（Requested output format 'ntsilk_s16le' is not known）。点 /api/snowluma/ffmpeg-addon/restore 恢复后重启协议端即可。`,
+        'stderr'
+      );
+    } else if (addonState.state === 'missing') {
+      pushSnowlumaLog(`[语音] 找不到原生 ffmpeg 插件（${addonState.addonPath}）：语音条将无法编码成 SILK，只能退回系统 ffmpeg（不支持 ntsilk_s16le）`, 'stderr');
+    }
     repairOnebotConfigs('启动 QQ 前');   // 先保证端口配置在，协议端登录时才会开 3000/3001
     // 日志落盘 + 跟随：这样 NapCat 的输出进面板「运行日志」，不需要给它一个终端窗口。
     enableNapcatFileLog(dir);
     startSnowlumaLogTail(dir);
-    const wsPort = snowlumaWsPort();
-    if (await isPortOpen('127.0.0.1', wsPort)) {
+    const wsPort = target.ws.port;
+    if (await isPortOpen(target.ws.host, wsPort)) {
       pushSnowlumaLog(`SnowLuma 已在运行（端口 ${wsPort} 已就绪），无需重复启动`, 'stdout');
       return { ok: true, alreadyRunning: true };
     }
     // 单实例保证：先把可能残留的旧 NapCat/QQ 清掉。
     // 否则旧实例占着 3000（HTTP），新实例登录后 3001 起得来、3000 起不来 → 只能收消息、发不出、显示未登录。
-    try {
-      const stale = await stopNapcatProcesses({ dir });
-      if (stale.stopped) {
-        pushSnowlumaLog(`已清理残留的 NapCat/QQ 进程（PID ${stale.killed.join(', ')}），避免 3000 端口冲突`, 'stdout');
-      }
-    } catch (e) {
-      pushSnowlumaLog(`清理残留进程失败（忽略，继续启动）：${e && e.message ? e.message : e}`, 'stderr');
-    }
+    //
+    // 用异步版而不是 stopNapcatProcesses：同步版走 spawnSync，会把事件循环整段冻住
+    // （这条路径恰好发生在"点启动"那一刻，面板 SSE 全在等）。语义完全一样，只是不冻。
+    //
+    // desktopScan 把"电脑版 QQ 预检"并进同一次扫描：
+    // 两者原本各起一个 powershell.exe，而每次冷启动就要 0.8–1.1s ——
+    // 合成一次扫描后，启动路径上少一次进程创建，且模块枚举本来就要做（注入判据）。
+    // （现在默认走 wmic + netstat + tasklist 的原生并行扫描，实测 ~0.7–0.9s；
+    //   拿不到可信结果时 napcat-process 内部会自动回落 PowerShell，调用方不用管。）
+    const hookDll = path.join(dir, 'NapCatWinBootHook.dll');
     const indexMjs = path.join(dir, 'index.mjs');
     const nodeExe = path.join(dir, 'node.exe');
-    if (fs.existsSync(indexMjs) && fs.existsSync(nodeExe)) {
+    const embeddedMode = fs.existsSync(indexMjs) && fs.existsSync(nodeExe);
+    // 内置模式根本不注入 QQ，预检没用 —— 别白扫模块。
+    const scanStartedAt = Date.now();
+    const stale = await stopNapcatProcessesAsync({ dir, hookDll, desktopScan: !embeddedMode }).catch((e) => ({
+      ids: [], roots: [], killed: [], matched: [], ports: [], sources: [], stopped: false, desktop: [],
+      error: e && e.message ? e.message : String(e)
+    }));
+    // 这一步曾是启动路径上最大的单点（PowerShell 版实测 5.8s）。
+    // 耗时写进日志，以后再慢能一眼看出是它还是别的地方。
+    log(`[snowluma] 清残留 + 电脑版预检用时 ${Date.now() - scanStartedAt}ms`);
+    if (stale.stopped) {
+      pushSnowlumaLog(`已清理残留的 NapCat/QQ 进程（PID ${stale.killed.join(', ')}），避免 3000 端口冲突`, 'stdout');
+    } else if (stale.error) {
+      pushSnowlumaLog(`清理残留进程失败（忽略，继续启动）：${stale.error}`, 'stderr');
+    } else if (stale.errors && stale.errors.length) {
+      pushSnowlumaLog(`清理残留进程失败（忽略，继续启动）：${stale.errors.join('；')}`, 'stderr');
+    }
+    if (embeddedMode) {
       try {
         // 用 Windows 的 CREATE_NEW_PROCESS_GROUP + 独立进程方式启动，
         // 让 SnowLuma 真正独立于 Electron 主进程（Electron 退出时不会拖垮它）。
@@ -663,7 +874,6 @@ export function createApp({ log = console.log, restartHook = null } = {}) {
     }
     // NapCat 独立版：直接启动引导器并注入 Hook，完全绕过 launcher*.bat / cmd.exe。
     const launcherExe = path.join(dir, 'NapCatWinBootMain.exe');
-    const hookDll = path.join(dir, 'NapCatWinBootHook.dll');
     const patchPackage = path.join(dir, 'qqnt.json');
     const mainMjs = path.join(dir, 'napcat.mjs');
     const loadFile = path.join(dir, 'loadNapCat.js');
@@ -672,8 +882,92 @@ export function createApp({ log = console.log, restartHook = null } = {}) {
     if (missing.length) {
       return { ok: false, error: `SnowLuma/NapCat 文件不完整，缺少：${missing.join('、')}` };
     }
-    const qqExe = findQQExecutable();
-    if (!qqExe) return { ok: false, error: '找不到 QQ.exe，请确认 QQNT 已安装且安装信息可读取' };
+    const qqConfigured = snowlumaQQPath();
+    const qqExe = findQQExecutable(qqConfigured);
+    if (!qqExe) {
+      return {
+        ok: false,
+        error: qqConfigured
+          ? `配置的 QQ 程序路径不可用：${qqConfigured}（文件不存在）。请到 设置 → OneBot → QQ 程序路径 改正，或留空让程序自动探测。`
+          : '找不到 QQ.exe，请确认 QQNT 已安装且安装信息可读取；也可以在 设置 → OneBot → QQ 程序路径 手动指定'
+      };
+    }
+
+    // ①.5 注入清单对齐：**每次启动都做，不做就是"面板说已启动、3003 没人听"**。
+    //     上游 NapCatQQ 停更后，NapCat 版本永远停在本地这一份，QQ 每次自动升级
+    //     都会单独把 qqnt.json 变成过期状态，没有"跟着一起升"的版本能兜住。
+    //     所以这里从"记得手工重建"改成"启动前必然发生"。
+    //     对齐本身幂等：已经一致就一个字节都不写；不一致就把旧文件留成 .bak-<时间>。
+    //     失败不拦启动 —— 清单可能是对的而探测错（比如 QQ 装在非默认盘），
+    //     拦下去只会让人连"试着启一下"都做不到；失败原因进日志，下面 3003 的判据会兜底。
+    try {
+      const detected = detectQQVersion(qqExe);
+      if (detected.error) {
+        pushSnowlumaLog(`[注入清单] 探测本机 QQ 版本失败：${detected.error}；沿用现有 qqnt.json（若协议端起来后 3003 没人听，先查这里）`, 'stderr');
+      } else {
+        for (const note of detected.notes || []) pushSnowlumaLog(`[注入清单] ${note}`, 'stdout');
+        const r = ensurePatchManifest(dir, detected, { log: (line) => pushSnowlumaLog(line, 'stdout') });
+        if (!r.ok) {
+          pushSnowlumaLog(`[注入清单] 对齐失败：${r.error}；沿用现有 qqnt.json 继续启动`, 'stderr');
+        }
+        // 版本漂移单独记一笔：清单能自动修，但"新版 QQ 原生层已经不兼容"修不了。
+        // 有了这条，"3003 一直没人听"就能一眼区分成"清单过期"还是"QQ 换了底"。
+        noteQQVersion(path.join(DATA_DIR, 'napcat-qq-version.json'), detected.version, {
+          log: (line) => pushSnowlumaLog(line, 'stderr')
+        });
+      }
+    } catch (e) {
+      pushSnowlumaLog(`[注入清单] 对齐异常（忽略，继续启动）：${e && e.message ? e.message : e}`, 'stderr');
+    }
+
+    // ② 启动前确认没有"同一份 QQ 的电脑版客户端"在跑。
+    //    QQ NT 是单实例客户端：同目录再执行一次 QQ.exe 只会激活已开的窗口，
+    //    Hook 注入不上、引导进程直接退出 —— 面板显示"已启动"，账号永远离线。
+    //    这条预检就是为了把"启动成功但一直离线"变成一个能看懂的提示。
+    //
+    //    结果来自上面那次合并扫描（stale.desktop），已经跟"清残留"同时拿到，
+    //    这里不再额外起进程 —— 预检与清理共用一次 PowerShell 冷启动。
+    const desktopRaw = { items: stale.desktop || [], error: '' };
+    // 剔除刚被我们杀掉的 PID：别名查到的是"被杀那一刻还在"的注入态 QQ，
+    // 把它当电脑版 QQ 拦下来，会出现"清完残留反而起不来"。
+    // matched 里 via==='hook' 的 PID 必须一并剔除 —— 那是**协议端自己注入的 QQ**。
+    // tasklist /M 拿不到模块清单时（权限不足、位数不匹配），native 扫描会把它当电脑版，
+    // 于是"刚起来的协议端"被自己的预检判成冲突：用户看到的就是"我明明是另一份安装"。
+    const killedSet = new Set([...(stale.killed || []), ...(stale.roots || []), ...(stale.ids || [])]);
+    for (const m of stale.matched || []) {
+      if (String(m?.via || '') === 'hook' && Number(m?.pid) > 0) killedSet.add(Number(m.pid));
+    }
+    const desktop = {
+      items: (desktopRaw.items || []).filter((it) => !killedSet.has(Number(it.pid))),
+      error: desktopRaw.error
+    };
+    const conflict = desktopQQConflict({ desktopQQ: desktop.items, qqExe });
+    if (conflict) {
+      const who = conflict.items.map((it) => `PID ${it.pid}${it.path ? `（${it.path}）` : ''}`).join('、');
+      const why = conflict.reason === 'same-file'
+        ? '两边的 QQ.exe 是同一个磁盘文件（硬链接/同一目录的另一种写法）'
+        : '两边落在同一个 QQ 安装目录（已按 realpath 展开 junction / 8.3 短名 / 大小写）';
+      pushSnowlumaLog(`[预检] 电脑版 QQ 正在运行：${who}；协议端要注入的是 ${qqExe} —— 判定为同一份安装（${why}），注入不会成功`, 'stderr');
+      // 把"本机到底有几份 QQ"说清楚：有第二份就点名路径（填进 qqPath 即可共存），
+      // 没有就明说只能退出电脑版/复制一份目录，避免用户在"我明明用了另一份"里打转。
+      const others = listQQInstalls(conflict.items.map((it) => it.path)).filter((p) => !sameQQInstall(p, qqExe));
+      const otherHint = others.length
+        ? `本机还检测到另一份 QQ 安装：${others.join(' / ')} —— 把 设置 → OneBot → QQ 程序路径 指向它就能与电脑版共存。`
+        : `本机只找到这一份 QQ 安装 —— 要么先退出电脑版 QQ（托盘右键 → 退出），要么整目录复制一份 QQNT 给协议端用：robocopy "${path.dirname(qqExe)}" "${path.join(path.parse(path.dirname(qqExe)).root, 'QQNT-bot')}" /E /NFL /NDL /NJH /NJS /NP，再把这个目录里的 QQ.exe 填进 设置 → OneBot → QQ 程序路径。`;
+      pushSnowlumaLog(`[预检] ${otherHint}`, 'stdout');
+      const onQQConflict = String(getConfig().snowluma?.onQQConflict || 'block').toLowerCase();
+      if (onQQConflict !== 'warn') {
+        return {
+          ok: false,
+          desktopQQ: conflict.items,
+          error: `电脑版 QQ 正在运行（${who}），而 NapCat 要用的是同一份 QQ 安装（${qqExe}；判定依据：${why}）。QQ NT 是单实例客户端，再启动一个只会激活已有窗口、Hook 注入不上，结果就是"已启动但一直离线"。${otherHint}`
+        };
+      }
+      pushSnowlumaLog('[预检] config.snowluma.onQQConflict=warn：跳过拦截继续启动（注入大概率失败，失败原因会落在协议端日志里）', 'stdout');
+    }
+    if (desktop.items.length) {
+      pushSnowlumaLog(`[预检] 电脑版 QQ 在运行（PID ${desktop.items.map((it) => it.pid).join(', ')}），用的是另一份安装；NapCat 走 ${qqExe}，两边互不影响`, 'stdout');
+    }
 
     fs.writeFileSync(
       loadFile,
@@ -706,19 +1000,47 @@ export function createApp({ log = console.log, restartHook = null } = {}) {
       windowsHide: true
     });
     snowlumaProc = child;
+    const launchedAt = Date.now();
+    let ffmpegSeen = false;      // 引导日志里出现过 [FFmpeg]：只做诊断，不再当自愈判据
+    let addonCrashSeen = false;  // addon 在原生层崩了 —— 只有这个才允许停用插件
+    const noteLine = (line, stream) => {
+      if (line.includes('[FFmpeg]')) ffmpegSeen = true;
+      if (FFMPEG_ADDON_CRASH_RE.test(line)) addonCrashSeen = true;
+      pushSnowlumaLog(line, stream);
+    };
     child.stdout.on('data', (data) => {
-      for (const line of String(data).split(/\r?\n/)) {
-        if (line.trim()) pushSnowlumaLog(line, 'stdout');
-      }
+      for (const line of String(data).split(/\r?\n/)) if (line.trim()) noteLine(line, 'stdout');
     });
     child.stderr.on('data', (data) => {
-      for (const line of String(data).split(/\r?\n/)) {
-        if (line.trim()) pushSnowlumaLog(line, 'stderr');
-      }
+      for (const line of String(data).split(/\r?\n/)) if (line.trim()) noteLine(line, 'stderr');
     });
     child.on('exit', (code, signal) => {
       snowlumaProc = null;
       pushSnowlumaLog(`NapCat 引导进程已退出（code=${code ?? ''} signal=${signal ?? ''}）`, 'stderr');
+
+      // QQ 自动升级后，NapCat 自带的原生 ffmpeg 插件（native/ffmpeg/ffmpegAddon.win32.x64.node）
+      // 可能和新版 QQ 的 Electron ABI 对不上：require 它的时候直接在原生层崩掉，
+      // JS 的 try/catch 拦不住，日志只会停在 [FFmpeg] 这一行、进程凭空消失。
+      //
+      // ⚠️ 但停用这个插件是有代价的：**语音条彻底发不出去**（SILK 编码只认 addon）。
+      //    所以判据必须窄到"日志里真的出现了 addon 加载失败"，而不是"出现过 [FFmpeg]" ——
+      //    2026-11-20 的哑火就是旧判据太松：QQ 升级秒退顺手改了名，
+      //    之后文字一直正常、语音条全丢，面板上完全看不出来。
+      const addonPath = path.join(dir, 'native', 'ffmpeg', 'ffmpegAddon.win32.x64.node');
+      const diedFast = Date.now() - launchedAt < 90_000;
+      if (!retryAfterFfmpegCrash && addonCrashSeen && diedFast && fs.existsSync(addonPath)) {
+        try {
+          fs.renameSync(addonPath, `${addonPath}.bak`);
+          pushSnowlumaLog('[自愈] NapCat 的原生 ffmpeg 插件在当前 QQ 上崩在原生层（日志命中 addon 加载失败特征），已改名为 .bak 停用后重试。注意：停用期间语音条发不出去（SILK 编码只走这个插件），文本不受影响。', 'stderr');
+          setTimeout(() => {
+            launchSnowluma({ retryAfterFfmpegCrash: true }).catch((e) => {
+              pushSnowlumaLog(`[自愈] 停用插件后重试仍失败：${e?.message ?? e}`, 'stderr');
+            });
+          }, 1500);
+        } catch (e) {
+          pushSnowlumaLog(`[自愈] 停用原生 ffmpeg 插件失败：${e?.message ?? e}`, 'stderr');
+        }
+      }
     });
     child.on('error', (error) => {
       snowlumaProc = null;
@@ -753,14 +1075,62 @@ export function createApp({ log = console.log, restartHook = null } = {}) {
     return out;
   }
 
+  // 头像代理轻缓存（30 分钟 / 最多 200 条），避免 QQ 外链防盗链或重复拉取闪烁。
+  const avatarCache = new Map();
+  const AVATAR_TTL_MS = 30 * 60 * 1000;
+
+  async function fetchAvatarCached(kind, id) {
+    const key = `${kind}:${id}`;
+    const hit = avatarCache.get(key);
+    const now = Date.now();
+    if (hit && now - hit.at < AVATAR_TTL_MS) return hit;
+    const targetUrl =
+      kind === 'group'
+        ? `https://p.qlogo.cn/gh/${id}/${id}/160`
+        : `https://q1.qlogo.cn/g?b=qq&nk=${id}&s=160`;
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 5000);
+    try {
+      const resp = await fetch(targetUrl, { signal: ctrl.signal });
+      if (!resp.ok) return null;
+      const buf = Buffer.from(await resp.arrayBuffer());
+      if (!buf.length) return null;
+      const contentType = resp.headers.get('content-type') || 'image/jpeg';
+      const entry = { buf, contentType, at: now };
+      avatarCache.set(key, entry);
+      if (avatarCache.size > 200) {
+        const firstKey = avatarCache.keys().next().value;
+        if (firstKey) avatarCache.delete(firstKey);
+      }
+      return entry;
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  // 高频内部文本日志不塞满 500 条断线续传缓冲区，避免挤掉关键的状态/会话/点歌事件。
+  const SKIP_REPLAY_TYPES = new Set(['log', 'snowluma-log']);
   const emit = (type, payload) => {
     const safe = scrubPayload(payload);
     bus.emit(type, safe);
-    const line = `event: ${type}\ndata: ${JSON.stringify(safe ?? {})}\n\n`;
+    const frame = SKIP_REPLAY_TYPES.has(type)
+      ? formatSse({ type, payload: safe ?? {}, at: Date.now() })
+      : formatSse(eventLog.push(type, safe ?? {}));
     for (const res of sseClients) {
-      try { res.write(line); } catch { /* 客户端断开会由 close 清理 */ }
+      try { res.write(frame); } catch { /* 客户端断开会由 close 清理 */ }
     }
   };
+
+  // 每 25 秒发一次轻量心跳注释，防止 Electron / 代理静默掐断空闲 SSE 连接。
+  const sseHeartbeat = setInterval(() => {
+    if (sseClients.size === 0) return;
+    for (const res of sseClients) {
+      try { res.write(': ping\n\n'); } catch { /* ignore */ }
+    }
+  }, 25_000);
+  if (sseHeartbeat.unref) sseHeartbeat.unref();
 
   // ── 组件 ──
   const visionScan = { running: false };   // 模型图片输入能力扫描的运行状态
@@ -1041,6 +1411,15 @@ export function createApp({ log = console.log, restartHook = null } = {}) {
     if (isQuietHour(cfg)) return false;
     const hit = findVideoUrl(text);
     if (!hit) return false;
+    // ugcimg 卡片反查：搜索失败时 catch 里静默跳过（hit.url 直接给 watchVideo 会得乱码假总结，
+    // 所以这里要把反查做完、拿真 BV 链接再进主流程）
+    if (hit.ugcimg) {
+      const bvid = await biliSearchBvid(hit.title, { log });
+      if (!bvid) return false;
+      hit.url = `https://www.bilibili.com/video/${bvid}`;
+      hit.site = 'bilibili';
+      log(`[视频] 小程序卡反查命中 ${bvid}`);
+    }
     // 想让人唱歌/点歌的链接不自动总结 —— 那是点歌台和 sing_lyrics 的活，
     // 这时候插一句"这个视频讲了什么"会把对方的话头带跑。
     if (/翻唱|唱一(首|个|下|段)|用你的声音|点歌|歌单/.test(String(text || ''))) return false;
@@ -1061,8 +1440,8 @@ export function createApp({ log = console.log, restartHook = null } = {}) {
       log(`[视频] 没看懂：${e?.message ?? e}`);
       return false;
     }
-    if (!res?.ok || !res?.text) {
-      log(`[视频] 没看懂：${res?.error || '没拿到内容'}`);
+    if (!res?.ok || !res?.text || res?.summaryFailed) {
+      log(`[视频] 没看懂：${res?.summaryError || res?.error || '没拿到内容'}`);
       return false;
     }
     try {
@@ -1449,6 +1828,14 @@ export function createApp({ log = console.log, restartHook = null } = {}) {
         server,
         authorize,
         log,
+        // ── 通话的「嘴」：正文走角色本音（GSV），垫话/接话词走千问 ──────
+        // 为什么分成两个注入点（实测见 src/voice-call-tts.js 文件头）：
+        //   · 人味：GSV+聊天参考 dist 0.311 vs 千问 0.808 —— 差在语调起伏
+        //     （千问 f0_std 6.5~12.1，真人 3.24，听着就是念稿）
+        //   · 延迟：GSV 1.7~5.7s vs 千问 ~1s。短音（嗯/在呢）走 GSV 就失去意义
+        // 任一失败静默回落千问：通话里"没声音"比"声音差一点"严重得多。
+        synthesize: (args) => synthesizeCall({ ...args, log }),
+        synthesizeClip: (args) => synthesizeClip({ ...args, log }),
         config: {
           maxCallMs: vcfg.maxCallMs,
           maxTurns: vcfg.maxTurns,
@@ -1464,11 +1851,40 @@ export function createApp({ log = console.log, restartHook = null } = {}) {
           historyTurns: vcfg.historyTurns,
           ttsFormat: vcfg.ttsFormat,
           idleTimeoutMs: vcfg.idleTimeoutMs,
+          // ── 体验相关的开关，全部可从 config.voice 覆盖（默认值在 voice-gateway）──
+          // 分句流式：第一句成型就出声，不用等整段回答写完。
+          sentenceMaxChars: vcfg.sentenceMaxChars,
+          ttsMaxInFlight: vcfg.ttsMaxInFlight,
+          // 语义断句：尾巴挂着"因为/然后"就先等等，别抢话。
+          eotHold: vcfg.eotHold,
+          eotExtendMs: vcfg.eotExtendMs,
+          eotMaxHolds: vcfg.eotMaxHolds,
+          // 自适应打断：认出"嗯/好/对"就不作废上一轮。
+          smartBargeIn: vcfg.smartBargeIn,
+          bargeInMinMs: vcfg.bargeInMinMs ?? ccfg.bargeInMinMs,
+          // 垫话：模型慢的时候先说"嗯…"顶着；0 = 关闭。
+          fillerAfterMs: vcfg.fillerAfterMs,
+          // 接话词：听着的时候偶尔"嗯"一声。
+          backchannel: vcfg.backchannel,
+          backchannelAfterMs: vcfg.backchannelAfterMs,
+          backchannelProbability: vcfg.backchannelProbability,
+          // 自适应噪声底：嘈杂环境少误触（默认关）。
+          vadAdaptive: vcfg.vadAdaptive,
+          // 语气标签（实验性，默认关）。
+          toneTags: vcfg.toneTags,
           // 展示用：前端拿它显示「用哪个模型听懂你」
           asrModel: qwenAsrConfig().model || ''
         }
       });
       log('[语音] 通话网关已挂载：/voice/ws');
+      // 预热角色本音：拉起 GSV 服务 + 合成一句"在呢"把权重加载掉。
+      // 放在挂载之后、不 await —— 它要花十几秒，不能挡住启动；
+      // 用户真打进来时多半已经好了。失败只记一行，通话会回落千问。
+      if (vcfg.gsvWarmup !== false) {
+        warmupCallVoice({ log }).catch((error) => {
+          log(`[语音] 预热异常（已忽略）：${String(error?.message ?? error).slice(0, 100)}`);
+        });
+      }
     } catch (error) {
       voiceGatewayError = String(error?.message ?? error);
       log(`[语音] 通话网关挂载失败：${voiceGatewayError}`);
@@ -1568,13 +1984,31 @@ export function createApp({ log = console.log, restartHook = null } = {}) {
     res.end(JSON.stringify(data));
   }
 
-  /** 唱歌引擎状态：扫描 DiffSinger 声库 + Seed-VC 权重 + SVC 服务开关。 */
+  /**
+   * DiffSinger 声库目录（拼音）→ 角色。sing_engine.py 的 BANK_DIRS 是同一份映射的逆表，
+   * 改一边就要改另一边，否则控制台显示的名字和真唱出来的声音对不上。
+   */
+  const DS_BANK_META = {
+    hu2_tao2: { name: '胡桃', voice: 'hutao' },
+    hua1_huo3: { name: '花火', voice: 'sparkle' },
+    liu2_ying2: { name: '流萤', voice: 'liuying' },
+    na4_xi1_da2: { name: '纳西妲', voice: 'nahida' },
+    san1_yue4_qi1: { name: '三月七', voice: 'march7' },
+    shen2_li3_ling2_hua2: { name: '神里绫华', voice: 'ayaka' },
+    zhi1_geng4_niao3: { name: '知更鸟', voice: 'robin' },
+    yun2_li2: { name: '云璃', voice: 'yunli' },
+  };
+
+  /**
+   * 唱歌引擎状态：DiffSinger 声库 + Seed-VC 权重/常驻服务 + 换声引擎开关。
+   * ★ 2026-11-15 重写：以前只认 character.txt，而我们装的 ONNX 推理声库带的是
+   *   dsconfig.yaml + character.yaml —— 5 个声库全装好了，控制台却一直显示「未检测到」。
+   *   Seed-VC 同理：写死了 ..._ft_ema.pth 一个文件名，实际下到的是 ..._ft_ema_v2.pth，
+   *   于是 ready 恒为 false，用户以为模型没下下来。
+   */
   function singStatus() {
-    const dsDir = path.join(ROOT, 'diffsinger-hutao');
+    const dsDir = path.join(ENGINE_ROOT, 'diffsinger-hutao');
     const banks = [];
-    // 扫描 diffsinger-hutao/ 下所有带 character.txt 的声库目录。
-    // ★ 别再写死目录名：之前硬编码 ['hu2_tao2','na4_xi1_da2']，新装的知更鸟
-    //   （zhi1_geng4_niao3）怎么都不出现在唱歌音色列表里，看着像"装不上"。
     let dirs = [];
     try {
       dirs = fs.readdirSync(dsDir, { withFileTypes: true })
@@ -1582,24 +2016,184 @@ export function createApp({ log = console.log, restartHook = null } = {}) {
         .map((d) => d.name);
     } catch { dirs = []; }
     for (const d of dirs) {
-      const cp = path.join(dsDir, d, 'character.txt');
-      if (fs.existsSync(cp)) {
-        let name = d;
-        try {
-          const m = fs.readFileSync(cp, 'utf8').match(/^name=(.*)$/m);
-          if (m) name = m[1].trim();
-        } catch { /* 忽略 */ }
-        banks.push({ id: d, name });
-      }
+      const abs = path.join(dsDir, d);
+      // dsconfig.yaml = DiffSinger ONNX 推理声库（我们这 5 个就是这个）；
+      // character.txt = 老 UTAU 风格声库。两种都认，别再只认一种。
+      const hasOnnx = fs.existsSync(path.join(abs, 'dsconfig.yaml'));
+      const hasUtau = fs.existsSync(path.join(abs, 'character.txt'));
+      if (!hasOnnx && !hasUtau) continue;
+      const meta = DS_BANK_META[d] || {};
+      let name = meta.name || d;
+      // 声库自带的 character.yaml 只有 portrait/phonemizer 这些，没有名字，
+      // 所以名字优先查上面的映射表；表里没有才退回目录名。
+      try {
+        const yml = fs.readFileSync(path.join(abs, 'character.yaml'), 'utf8');
+        const m = yml.match(/^\s*(?:name|character_name)\s*:\s*(.+)$/m);
+        if (!meta.name && m) name = m[1].trim().replace(/^["']|["']$/g, '');
+      } catch { /* 没有 character.yaml 就用映射表 */ }
+      banks.push({
+        id: d,
+        name,
+        voice: meta.voice || '',
+        kind: hasOnnx ? 'onnx' : 'utau',
+        // 语种是声库目录里的 dictionary-zh.txt 决定的；列出来是为了让用户知道
+        // 「这个声库会不会唱中文/日文」，而不是等唱出来才发现是英文口音。
+        languages: ['zh', 'en', 'ja', 'ko'].filter((lang) => fs.existsSync(path.join(abs, 'dictionary-' + lang + '.txt'))),
+      });
     }
-    const seedCkpt = path.join(ROOT, 'seed-vc', 'checkpoints',
-      'DiT_seed_v2_uvit_whisper_base_f0_44k_bigvgan_pruned_ft_ema.pth');
+    // 权重实际落在 seed-vc-app/checkpoints（下载/HF 缓存在那边），不是 seed-vc/；
+    // 两个位置都扫一遍，谁有 DiT 模型就用谁 —— 只认一个目录就会出现「明明下好了却 ready=false」。
+    const ckptDirs = [
+      path.join(ENGINE_ROOT, 'seed-vc-app', 'checkpoints'),
+      path.join(ENGINE_ROOT, 'seed-vc', 'checkpoints'),
+    ];
+    let weights = [];
+    let ckptDir = ckptDirs[0];
+    for (const dir of ckptDirs) {
+      try {
+        const list = fs.readdirSync(dir).filter((f) => /\.(pth|pt|bin)$/i.test(f));
+        if (list.some((f) => /^DiT.*\.pth$/i.test(f))) {
+          weights = list;
+          ckptDir = dir;
+          break;
+        }
+        if (list.length && !weights.length) { weights = list; ckptDir = dir; }
+      } catch { /* 目录不存在就跳过 */ }
+    }
+    const seedReady = weights.some((f) => /^DiT.*\.pth$/i.test(f));
     const svc = (getConfig().audio || {}).svc || {};
-    return {
-      diffSinger: { ready: banks.length > 0, banks },
-      seedVc: { ready: fs.existsSync(seedCkpt) },
-      svc: { enabled: svc.enabled === true, model: svc.model || 'hutao', mixInstrumental: svc.mixInstrumental !== false },
+    const rvcModels = listRvcModels().map((m) => m.name);
+    const ddspModels = (() => { try { return listDdspModels() || []; } catch { return []; } })();
+    const engineOf = (v) => {
+      const s = String(v || '').toLowerCase();
+      return s === 'ddsp' || s === 'seedvc' || s === 'rvc' ? s : 'rvc';
     };
+    return {
+      diffSinger: { ready: banks.length > 0, banks, dir: dsDir },
+      seedVc: {
+        ready: seedReady,
+        weights,
+        dir: ckptDir,
+        url: 'http://127.0.0.1:3213',
+        service: { ok: false, reason: '未探测' },
+        target: '',
+        handover: true,
+      },
+      rvc: { ready: rvcModels.length > 0, models: rvcModels, note: rvcModels.length ? '' : 'rvc/models 下没有任何 .pth（2026-11-15 重装时被清空）' },
+      // 引擎可用性 + 不可用的**具体原因**：前端下拉要能显示「未安装：原因」，
+      // 而不是让用户选完得到一个语焉不详的「翻唱失败」。
+      engines: {
+        vc: engineOf(svc.vcEngine),
+        cover: engineOf(svc.coverEngine),
+        options: [
+          { value: 'seedvc', label: 'Seed-VC 零样本（推荐，无需训练）', available: seedReady, reason: seedReady ? '' : '缺少 checkpoints/DiT*.pth' },
+          {
+            value: 'rvc',
+            label: 'RVC（需要 rvc/models/*.pth）',
+            available: rvcModels.length > 0,
+            reason: rvcModels.length > 0 ? '' : 'rvc/models 里没有 .pth（没有为任何角色训练过 RVC 模型）',
+          },
+          {
+            value: 'ddsp',
+            label: 'DDSP-SVC（需要 ddsp-svc/models）',
+            available: ddspModels.length > 0 && fs.existsSync(path.join(ENGINE_ROOT, 'ddsp-svc', 'ddsp_service.py')),
+            reason: (ddspModels.length > 0 && fs.existsSync(path.join(ENGINE_ROOT, 'ddsp-svc', 'ddsp_service.py')))
+              ? ''
+              : 'ddsp-svc 引擎目录与 models/ 都在 2026-11-15 重装里被删除',
+          },
+        ],
+        // 引擎装配位置体检：安装包只带代码，引擎靠 tools/ai-engines.mjs --link/--apply 落地。
+        layout: engineLayout(),
+        // 当前实际会用的引擎 + 为什么（前端直接展示，避免"配置写 rvc、实际跑 seedvc"的困惑）。
+        effective: {
+          cover: seedReady ? 'seedvc' : (rvcModels.length > 0 ? 'rvc' : 'none'),
+          note: seedReady
+            ? 'Seed-VC 是唯一装得上的换声引擎：RVC/DDSP 没有训练权重，且 Seed-VC 不需要为每个角色训模型'
+            : '没有任何可用换声引擎：翻唱会直接报错（不会再产出"没换声"的成品）',
+        },
+      },
+      svc: { enabled: svc.enabled === true, model: svc.model || 'hutao', mixInstrumental: svc.mixInstrumental !== false },
+      // 训练集（voice-sets）：用户给的 .7z 是「音频 + .lab 标注」，不是成品权重。
+      // 报实情：几条 / 多少分钟 / 够不够训 RVC / 抽了几条参考音频。
+      datasets: scanVoiceSets(),
+    };
+  }
+
+  // Seed-VC(3213) 常驻服务管理。★ 别再走 powershell -File tools/start-seedvc.ps1：
+  // 控制台进程里 spawn 时 PATH/引号任何一处不对就静默失败（返回 ok:true 其实没起）。
+  // 这里直接 spawn venv 里的 python，日志落到 cache/，pid 写 voice-state/seedvc.pid。
+  const PS_EXE = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  // ★ 一律走 ENGINE_ROOT，不是 ROOT：安装后 ROOT = versions\<v>\app，引擎（seed-vc-app/venv、
+  // seed-vc/seedvc_service.py、cache/）都在安装根的 engines\ 下，用 ROOT 会报"缺少 venv python"。
+  const SEEDVC_PID = path.join(ENGINE_ROOT, 'voice-state', 'seedvc.pid');
+
+  /** 起 Seed-VC 常驻服务（3213）：直接 spawn venv python，脱离本进程生命周期。 */
+  function startSeedVcService() {
+    const py = path.join(ENGINE_ROOT, 'seed-vc-app', 'venv', 'Scripts', 'python.exe');
+    // ★ 先自举：补丁载荷（versions/<v>/app）里带着 seed-vc/*.py，
+    //   换机器/重装引擎后 engines/seed-vc 可能是空的 —— 那会让这里直接报"缺少服务脚本"。
+    const boot = ensureEngineScripts({ log: (m) => console.log(m) });
+    const svc = path.join(ENGINE_ROOT, 'seed-vc', 'seedvc_service.py');
+    if (!fs.existsSync(py)) return { ok: false, reason: '缺少 seed-vc-app/venv/Scripts/python.exe' };
+    if (!fs.existsSync(svc)) return { ok: false, reason: '缺少 seed-vc/seedvc_service.py（自举也失败：' + JSON.stringify(boot.failed) + '）' };
+    // 先清掉可能残留的旧进程（旧代码/旧端口占用会导致新进程 listen 失败）
+    try { killSeedVcSync(); } catch { /* ignore */ }
+    try {
+      const logDir = path.join(ENGINE_ROOT, 'cache');
+      fs.mkdirSync(logDir, { recursive: true });
+      const outFd = fs.openSync(path.join(logDir, 'seedvc-out.log'), 'a');
+      const errFd = fs.openSync(path.join(logDir, 'seedvc-err.log'), 'a');
+      const child = spawn(py, ['-X', 'utf8', svc, '--host', '127.0.0.1', '--port', '3213', '--no-preload'], {
+        cwd: path.join(ENGINE_ROOT, 'seed-vc-app'),
+        detached: true,
+        windowsHide: true,
+        stdio: ['ignore', outFd, errFd],
+        env: {
+          ...process.env,
+          PYTHONIOENCODING: 'utf-8',
+          PYTHONUNBUFFERED: '1',
+          TZ: 'Asia/Shanghai',
+          HF_ENDPOINT: 'https://hf-mirror.com',
+          HF_HUB_OFFLINE: '1',
+          TRANSFORMERS_OFFLINE: '1',
+          PYTORCH_CUDA_ALLOC_CONF: 'max_split_size_mb:128,garbage_collection_threshold:0.8',
+        },
+      });
+      child.on('error', () => {});
+      child.unref();
+      try {
+        fs.mkdirSync(path.dirname(SEEDVC_PID), { recursive: true });
+        fs.writeFileSync(SEEDVC_PID, String(child.pid || ''), 'utf8');
+      } catch { /* ignore */ }
+      return { ok: true, starting: true, pid: child.pid, script: 'seed-vc/seedvc_service.py' };
+    } catch (e) {
+      return { ok: false, reason: String(e?.message ?? e) };
+    }
+  }
+
+  /** 同步杀 seedvc 进程（起服务前清场；用完整路径的 powershell，避免 PATH 问题）。 */
+  function killSeedVcSync() {
+    try {
+      execFileSync(PS_EXE, ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command',
+        "Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" | Where-Object { $_.CommandLine -like '*seedvc_service.py*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }; exit 0",
+      ], { windowsHide: true, timeout: 20000 });
+    } catch { /* 没进程或 powershell 不可用都不影响后续 */ }
+  }
+
+  /** 停 Seed-VC 常驻服务：pid 文件 + CommandLine 双保险。 */
+  function stopSeedVcService() {
+    return new Promise((resolve) => {
+      const pid = (() => { try { return Number(fs.readFileSync(SEEDVC_PID, 'utf8').trim()); } catch { return 0; } })();
+      const cmd = "Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" | Where-Object { $_.CommandLine -like '*seedvc_service.py*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }; exit 0";
+      const ps = spawn(PS_EXE, ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', cmd], { windowsHide: true });
+      let err = '';
+      ps.stderr.on('data', (d) => { err += d.toString(); });
+      ps.on('error', (e) => resolve({ ok: false, reason: String(e?.message ?? e) }));
+      ps.on('exit', (code) => {
+        try { fs.rmSync(SEEDVC_PID, { force: true }); } catch { /* ignore */ }
+        resolve({ ok: true, code, stoppedPid: pid || undefined, note: err.slice(0, 200) || undefined });
+      });
+    });
   }
 
   async function readBody(req) {
@@ -1802,14 +2396,170 @@ export function createApp({ log = console.log, restartHook = null } = {}) {
       });
     }
 
+    // ── 健康探测（免鉴权，必须排在 authorize 之前）──────────────────────
+    // 给启动器用的：它要在"spawn 之后"判断这一版到底起没起来。
+    // 只回进程身份（ok / appId / version / pid / startedAt / port），
+    // 不碰 getConfig()、不回模型、不回白名单、不回任何令牌 ——
+    // 免鉴权端点一旦顺手多回一字段，就等于把面板的鉴权拆了一半。
+    if (pathname === '/api/health' && req.method === 'GET') {
+      const addr = server.address();
+      return json(res, 200, {
+        ok: true,
+        appId: 'com.qqagent.desktop',
+        version: HOST_VERSION,
+        pid: process.pid,
+        startedAt,
+        port: addr && typeof addr === 'object' ? addr.port : null,
+      });
+    }
+
+    // ── 唤醒主窗口（仅本机回环、无敏感返回，给 launcher 双击唤起托盘窗口用）──
+    // 🔴 事故（2026-12-09）：窗口关进托盘后，用户再双击桌面图标，launcher 发现端口
+    //   已在跑就直接 EXIT.ALREADY_RUNNING 退出，不唤起窗口 → 看起来像「启动不了」。
+    //   限定 loopback + POST，且只触发 showWindowHook，绝不返回配置或数据。
+    if (pathname === '/api/window/show' && req.method === 'POST') {
+      const remote = String(req.socket?.remoteAddress || '');
+      const isLoopback = remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1';
+      if (!isLoopback) return json(res, 403, { ok: false, error: '仅限本机调用' });
+      if (!onShowWindow) return json(res, 404, { ok: false, error: '当前实例无桌面窗口' });
+      try {
+        onShowWindow();
+        return json(res, 200, { ok: true, pid: process.pid });
+      } catch (error) {
+        return json(res, 500, { ok: false, error: String(error?.message || error) });
+      }
+    }
+
     if (pathname.startsWith('/api/')) {
       if (!authorize(req)) return json(res, 401, { error: '未授权' });
       const method = req.method;
       const cfgNow = getConfig();
 
+      // ── QQ 头像本地缓存代理（仅允许 5–15 位纯数字 ID，杜绝任意地址代理）──
+      const avatarHit = /^\/api\/avatar\/(user|group)\/(\d{5,15})$/.exec(pathname);
+      if (avatarHit && method === 'GET') {
+        const entry = await fetchAvatarCached(avatarHit[1], avatarHit[2]);
+        if (!entry) return json(res, 404, { error: '头像暂不可用' });
+        res.writeHead(200, {
+          'content-type': entry.contentType,
+          'cache-control': 'private, max-age=1800',
+          'content-length': entry.buf.length
+        });
+        return res.end(entry.buf);
+      }
+
+      // ── 伴侣首页聚合摘要（一次请求拿齐首页角色状态、引导进度、情绪、点歌队列与提醒）──
+      if (pathname === '/api/home-summary' && method === 'GET') {
+        const slTarget = snowlumaTarget();
+        const accountSnap = onebotHealth.snapshot();
+        const qqLoggedIn = Boolean(onebot.connected && accountSnap.online !== false);
+        const activeProvider = (cfgNow.api?.providers || []).find((p) => p.id === cfgNow.api?.provider);
+        const modelConfigured = Boolean(
+          (cfgNow.api?.apiKey && String(cfgNow.api.apiKey).trim()) ||
+            (activeProvider &&
+              ((activeProvider.apiKey && String(activeProvider.apiKey).trim()) ||
+                (activeProvider.apiKeyFrom && process.env[activeProvider.apiKeyFrom])))
+        );
+        const allowedGroups = Array.isArray(cfgNow.allow?.groups) ? cfgNow.allow.groups.length : 0;
+        const allowedFriends = Array.isArray(cfgNow.allow?.private) ? cfgNow.allow.private.length : 0;
+        const allowAllWhenEmpty = cfgNow.allowAllWhenEmpty === true;
+        const allowAllGroups = allowAllWhenEmpty && allowedGroups === 0 && allowedFriends === 0;
+        const allowAllFriends = allowAllWhenEmpty && allowedGroups === 0 && allowedFriends === 0;
+        const allowlistConfigured = Boolean(
+          allowAllWhenEmpty || allowedGroups > 0 || allowedFriends > 0
+        );
+        const botName = String(cfgNow.persona?.botName || onebot.selfNickname || 'QQ Agent').trim();
+        const roleText = String(cfgNow.persona?.roleText || '').trim();
+        const personaConfigured = Boolean(botName && roleText);
+
+        // 近期情绪前 4 条
+        const rawMoods = orchestrator.mood.list() || {};
+        const moods = Object.entries(rawMoods)
+          .map(([chatKey, m]) => {
+            const meta = store.getChatMeta(chatKey) || {};
+            return {
+              chatKey,
+              chatName: meta.chatName || chatKey,
+              label: m?.label || '平静',
+              score: Number(m?.score ?? 0),
+              lastInteractionAt: Number(m?.lastInteractionAt ?? 0),
+              unread: Number(meta.unread ?? 0),
+            };
+          })
+          .sort((a, b) => b.lastInteractionAt - a.lastInteractionAt)
+          .slice(0, 4);
+
+        // 点歌/翻唱任务
+        const recentJobs = listSongJobs({ limit: 8 }) || [];
+        const activeJobs = recentJobs.filter((j) => j.status === 'running' || j.status === 'queued');
+
+        // 待处理提醒（群梗 / 卡住的发送 / 风控）
+        let pendingMemes = 0;
+        try {
+          const mp = listPending();
+          pendingMemes = Array.isArray(mp?.items) ? mp.items.length : Array.isArray(mp?.pending) ? mp.pending.length : 0;
+        } catch { /* ignore */ }
+        const pendingSends = Number(sendLedger.stats()?.pending ?? 0);
+        let riskHigh = 0;
+        let riskMedium = 0;
+        try {
+          const stages = skipStats({ since: Date.now() - 24 * 60 * 60 * 1000 });
+          const audit = auditRisk(cfgNow, {
+            todaySent: sendStats.count,
+            toolDenied: Number(stages[SKIP_STAGES.TOOL_DENIED]) || 0,
+            sentQuotaBlocks: Number(stages[SKIP_STAGES.SEND_QUOTA]) || 0
+          });
+          for (const item of audit?.items || []) {
+            if (item.level === 'high' || item.severity === 'high') riskHigh += 1;
+            else if (item.level === 'medium' || item.severity === 'medium') riskMedium += 1;
+          }
+        } catch { /* ignore */ }
+
+        const userId = onebot.selfInfo ? String(onebot.selfId || '') : '';
+        return json(res, 200, {
+          ok: true,
+          botName,
+          roleSummary: roleText.replace(/\s+/g, ' ').slice(0, 120),
+          qq: {
+            connected: onebot.connected,
+            online: accountSnap.online !== false && onebot.connected,
+            userId,
+            nickname: onebot.selfInfo ? String(onebot.selfNickname || '') : '',
+            avatarUrl: userId && /^\d{5,15}$/.test(userId) ? `/api/avatar/user/${userId}` : '',
+            remote: slTarget.remote,
+          },
+          onboarding: {
+            qqLoggedIn,
+            modelConfigured,
+            allowlistConfigured,
+            personaConfigured,
+            ready: qqLoggedIn && modelConfigured && allowlistConfigured,
+          },
+          moods,
+          activeJobs,
+          recentJobs: recentJobs.slice(0, 4),
+          counts: {
+            pendingMemes,
+            pendingSends,
+            riskHigh,
+            riskMedium,
+            allowedGroups,
+            allowedFriends,
+            allowAllGroups,
+            allowAllFriends,
+          },
+          voice: {
+            ttsEnabled: cfgNow.audio?.enabled !== false,
+            singEnabled: cfgNow.audio?.rvc?.enabled === true || cfgNow.audio?.sing?.enabled === true,
+            gsvVoice: String(cfgNow.audio?.gsvVoice || cfgNow.audio?.voice || ''),
+          },
+        });
+      }
+
       if (pathname === '/api/status' && method === 'GET') {
         const dayKey = todayKey();
         const usage = sessions.todayUsage(dayKey);
+        const slTarget = snowlumaTarget();
         return json(res, 200, {
           // 进程身份：面板靠 startedAt 变化判断"重启完成"，pid 用于排查多实例
           startedAt,
@@ -1828,7 +2578,11 @@ export function createApp({ log = console.log, restartHook = null } = {}) {
           },
           snowluma: {
             dir: snowlumaDir(),
-            running: await isPortOpen('127.0.0.1', snowlumaWsPort()),
+            // 探的地址跟着配置走：远程协议端时这里探的是那台机器，
+            // 写死 127.0.0.1 会永远显示"未运行"，而日志里明明连上了。
+            running: await isPortOpen(slTarget.ws.host, slTarget.ws.port),
+            remote: slTarget.remote,
+            endpoint: slTarget.ws.url,
             webuiUrl: snowlumaWebuiUrl(),
             ...snowlumaStatus()
           },
@@ -1869,6 +2623,21 @@ export function createApp({ log = console.log, restartHook = null } = {}) {
         return json(res, 200, { ok: true, days: Math.min(365, Math.max(1, days || 30)), models: rows, total, price: priceOf(cfgNow.api?.model) });
       }
 
+      // 缓存命中率（P1-2）：cachedTokens 早就记在账本里，但从来没变成"命中率"
+      // 给人看。某次改提示词把前缀搞碎、命中率从 54% 掉到 5% 时，账单会翻倍
+      // 而没有任何数字报警 —— 命中率被看见，"必变段压到 system 最后一行"
+      // 那套前缀缓存纪律才有裁判。判据在 src/trace-stats.js（零依赖叶子）。
+      if (pathname === '/api/usage/cache-stats' && method === 'GET') {
+        const days = Number(url.searchParams.get('days') || 7);
+        const stats = dailyCacheStats(sessions.usageHistory(Math.min(180, Math.max(1, days || 7))));
+        return json(res, 200, {
+          ok: true,
+          days: Math.min(180, Math.max(1, days || 7)),
+          rows: stats.days,
+          overall: stats.overall
+        });
+      }
+
       // 用量历史：按天归档在 data/usage/<day>.json（不随 sessions 清理而丢）
       if (pathname === '/api/usage/history' && method === 'GET') {
         const days = Number(url.searchParams.get('days') || 7);
@@ -1881,9 +2650,12 @@ export function createApp({ log = console.log, restartHook = null } = {}) {
           promptTokens: acc.promptTokens + (d.promptTokens || 0),
           completionTokens: acc.completionTokens + (d.completionTokens || 0),
           totalTokens: acc.totalTokens + (d.totalTokens || 0),
+          // cachedTokens 每天的行里本来就有（sessions.js 的 usageHistory 会带出来），
+          // 但合计里一直没加 —— 于是界面上"缓存命中"只能一天天自己看，看不到总量。
+          cachedTokens: acc.cachedTokens + (d.cachedTokens || 0),
           runs: acc.runs + (d.runs || 0),
           cost: acc.cost + (d.cost || 0)
-        }), { promptTokens: 0, completionTokens: 0, totalTokens: 0, runs: 0, cost: 0 });
+        }), { promptTokens: 0, completionTokens: 0, totalTokens: 0, cachedTokens: 0, runs: 0, cost: 0 });
         total.cost = Math.round(total.cost * 100) / 100;
         return json(res, 200, {
           ok: true,
@@ -1969,6 +2741,35 @@ export function createApp({ log = console.log, restartHook = null } = {}) {
         }
       }
 
+      // ── 贴吧语料库（tieba-corpus.js）：只读摘要 + 开关/模式/强度 ────────
+      // GET 里的 text 是「按当前配置实际会进提示词的那一段」——关掉就是空串。
+      // 这样面板上的开关和提示词里的内容永远是同一件事，不靠人相信。
+      if (pathname === '/api/tieba-corpus' && method === 'GET') {
+        return json(res, 200, tiebaCorpusPayload());
+      }
+      if (pathname === '/api/tieba-corpus' && method === 'POST') {
+        try {
+          const body = await readBody(req);
+          const cur = getConfig().tiebaCorpus || {};
+          const patch = {};
+          if (body && typeof body === 'object') {
+            if ('enabled' in body) patch.enabled = body.enabled !== false;
+            if (TIEBA_MODES.includes(String(body.mode))) patch.mode = String(body.mode);
+            if (TIEBA_STRENGTHS.includes(String(body.strength))) patch.strength = String(body.strength);
+            if (body.maxSamples !== undefined && body.maxSamples !== null) {
+              const n = Math.floor(Number(body.maxSamples));
+              // 上限 8：再多就变成台词本，模型会逐条复述例句
+              if (Number.isFinite(n)) patch.maxSamples = Math.min(8, Math.max(1, n));
+            }
+          }
+          if (Object.keys(patch).length) {
+            updateConfig({ tiebaCorpus: { ...cur, ...patch } });
+          }
+          return json(res, 200, { ok: true, ...tiebaCorpusPayload() });
+        } catch (error) {
+          return json(res, 400, { ok: false, error: String(error?.message ?? error) });
+        }
+      }
       // ── "等被叫"状态（安静到什么时候、被谁叫会解除）────────────────
       if (pathname === '/api/mention-wait' && method === 'GET') {
         return json(res, 200, { items: getMentionWait().list() });
@@ -1976,7 +2777,14 @@ export function createApp({ log = console.log, restartHook = null } = {}) {
 
       // ── 风控自检（只读，不改配置）──────────────────────────────────
       if (pathname === '/api/risk/audit' && method === 'GET') {
-        return json(res, 200, auditRisk(getConfig(), { todaySent: sendStats.count }));
+        // 幻觉防线的三格要有数据才判（2026-10-31）：跳过记录里
+        // tool-denied / send-quota 各出现过几次，直接反映"它有没有被告知真实状态"。
+        const stages = skipStats({ since: Date.now() - 24 * 60 * 60 * 1000 });
+        return json(res, 200, auditRisk(getConfig(), {
+          todaySent: sendStats.count,
+          toolDenied: Number(stages[SKIP_STAGES.TOOL_DENIED]) || 0,
+          sentQuotaBlocks: Number(stages[SKIP_STAGES.SEND_QUOTA]) || 0
+        }));
       }
 
       // ── 闸门最后判定（"她刚才为什么回/不回"）─────────────────────
@@ -2056,6 +2864,10 @@ export function createApp({ log = console.log, restartHook = null } = {}) {
           },
           asrModel: acfg.model || '',
           ttsFormat: vcfg.ttsFormat || 'mp3',
+          // 报**实际**在用的引擎，不是配置里写的那一行。
+          // 为什么要报：GSV 挂了会自动回落千问，用户听到声音变了却看不出原因，
+          // 只会在"音色设置是不是坏了"上来回折腾。这里把结论直接摆出来。
+          ttsEngine: await callTtsEngine(vcfg),
           limits: { maxCallMs: vcfg.maxCallMs, maxTurns: vcfg.maxTurns, idleTimeoutMs: vcfg.idleTimeoutMs },
           stats: gw ? gw.stats() : null
         });
@@ -2321,7 +3133,7 @@ export function createApp({ log = console.log, restartHook = null } = {}) {
       }
 
       if (pathname === '/api/rvc/stop' && method === 'POST') {
-        return json(res, 200, { ok: true, stopped: stopRvcService({ force: true }) });
+        return json(res, 200, { ok: true, stopped: await stopRvcService({ force: true }) });
       }
 
       // —— 角色本音（GPT-SoVITS）：设置里选「用谁的声音」，顺带能试听 ——
@@ -2334,26 +3146,37 @@ export function createApp({ log = console.log, restartHook = null } = {}) {
       if (pathname === '/api/gsv/voices' && method === 'GET') {
         const cfg = getConfig();
         const service = await gsvHealth(1500);
+        // 详细状态：服务没起来时，前端要靠它区分「没启动 / 正在加载 / 上次挂在哪」，
+        // 否则设置页只会显示一句"没在跑"，用户没有任何自救线索。
+        const gsvStatus = await gsvServiceStatus().catch(() => null);
         const voices = listGsvVoices();
-        // 知更鸟没有 GPT-SoVITS 模型，说话走「千问 TTS → RVC(robin.pth)」。
-        // 它是一种合法选择，所以也列进来，只是版本标成 RVC 并注明依赖。
+        // 知更鸟曾经没有 GPT-SoVITS 模型，只能走「千问 TTS → RVC(robin.pth)」的兜底。
+        // ★ 2026-11-15 起它有了真的 v2ProPlus 语音包（gpt-sovits-models/robin/），
+        //   无条件追加会造成同一音色出现两次、而且第二次还把 available 覆盖成 false
+        //   （rvc/models 已被清空）—— 用户会看到「知更鸟存在但不可用」的假象。
+        //   所以只有真的没有 TTS 语音包时才补这条 RVC 兜底。
         const rvcNames = listRvcModels().map((m) => m.name.toLowerCase());
-        for (const [key, name] of [['robin', '知更鸟']]) {
-          const ok = rvcNames.includes(key);
-          voices.push({
-            key,
-            name,
-            version: 'RVC',
-            emotions: [],
-            speed: 1,
-            available: ok,
-            missing: ok ? [] : ['rvc/models/' + key + '.pth'],
-            loaded: false,
-          });
+        if (!voices.some((v) => v.key === 'robin')) {
+          for (const [key, name] of [['robin', '知更鸟']]) {
+            const ok = rvcNames.includes(key);
+            voices.push({
+              key,
+              name,
+              version: 'RVC',
+              emotions: [],
+              speed: 1,
+              available: ok,
+              missing: ok ? [] : ['rvc/models/' + key + '.pth'],
+              loaded: false,
+            });
+          }
         }
         return json(res, 200, {
           ok: true,
           service,
+          // service.ok=false 时前端能直接给出原因（端口被占 / 上次 OOM / 正在加载…）
+          status: gsvStatus,
+          hint: gsvStatus?.hint || '',
           current: String(cfg.audio?.gsvVoice || 'hutao'),
           allowModelPick: cfg.audio?.gsvAllowModelPick === true,
           autoStart: cfg.audio?.gsvAutoStart !== false,
@@ -2401,12 +3224,10 @@ export function createApp({ log = console.log, restartHook = null } = {}) {
           const body = await readBody(req);
           const voice = String(body?.voice || '').trim();
           const text = String(body?.text || '').trim() || '你好呀，今天想聊点什么？';
-          if (voice === 'robin') {
-            return json(res, 400, {
-              ok: false,
-              error: '知更鸟没有 GPT-SoVITS 模型，说话走「千问 TTS → RVC」，没法在这里试听。'
-            });
-          }
+          // 曾经这里写死「voice === 'robin' 直接返回 400，因为知更鸟没有 GPT-SoVITS 模型」。
+          // 2026-11-08 八个语音包装齐后知更鸟的模型也在 gpt-sovits-models/robin 下，
+          // 硬编码拦住反而让它在控制台里"不能用"。改成交给 applyVoice/ensureVoice 自己判：
+          // 真缺权重时 gsvSpeak 会返回明确原因，不用在这儿提前猜。
           const health = await gsvHealth(2000);
           if (!health.ok) {
             // 没在跑就顺手拉起来（gsvSpeak 内部会 ensure，这里只提示会慢）
@@ -2439,6 +3260,58 @@ export function createApp({ log = console.log, restartHook = null } = {}) {
             'x-gsv-speed': String(out.speed || '')
           });
           return res.end(out.buffer);
+        } catch (error) {
+          return json(res, 500, { ok: false, error: String(error?.message ?? error) });
+        }
+      }
+
+      // —— GPT-SoVITS 训练入口（webui.py :9874）——
+      // 为什么单独开一组路由，不并进 /api/gsv/*：
+      //   /api/gsv/* 是「角色本音」推理服务（api_v2.py :9880），给聊天和翻唱用，必须常驻；
+      //   webui.py 是给人**手动微调音色**的训练面板，起停随意，还可能被用户直接关窗口。
+      //   两者的失败语义完全不同（一个「说话没声音了」，一个「训练页打不开」），
+      //   混在一个接口里，前端就没法给出正确的自救提示。
+      if (pathname === '/api/gsv/training' && method === 'GET') {
+        try {
+          return json(res, 200, await trainingStatus());
+        } catch (error) {
+          return json(res, 500, { ok: false, error: String(error?.message ?? error) });
+        }
+      }
+
+      if (pathname === '/api/gsv/training/start' && method === 'POST') {
+        try {
+          const body = await readBody(req);
+          const waitMs = Math.min(300000, Math.max(10000, Number(body?.waitMs) || 150000));
+          const result = await startTraining({ log: (m) => log('[训练]', m), waitMs });
+          return json(res, result.ok ? 200 : 500, result);
+        } catch (error) {
+          return json(res, 500, { ok: false, error: String(error?.message ?? error) });
+        }
+      }
+
+      if (pathname === '/api/gsv/training/stop' && method === 'POST') {
+        try {
+          const result = await stopTraining({ log: (m) => log('[训练]', m) });
+          return json(res, result.ok ? 200 : 500, result);
+        } catch (error) {
+          return json(res, 500, { ok: false, error: String(error?.message ?? error) });
+        }
+      }
+
+      // 训练集落点：前端「训练集（voice-sets）」卡片点「打开训练页」时，先要知道
+      // 现在这批 .lab 数据集叫什么、够不够训。直接复用 /api/sing 里的 scanVoiceSets，
+      // 但只回训练相关字段 —— 前端不需要再为实现细节多拉一次全量状态。
+      if (pathname === '/api/gsv/training/datasets' && method === 'GET') {
+        try {
+          const sets = scanVoiceSets({ fresh: true });
+          return json(res, 200, {
+            ok: true,
+            ...sets,
+            // GPT-SoVITS 微调的最低门槛：≥1 分钟 + 至少一条 .lab。
+            // 和 voice-sets.js 里的 training.gptSovits 判定同源，别在这里另立标准。
+            trainable: (sets.sets || []).filter((s) => s.training?.gptSovits?.ok).map((s) => s.key),
+          });
         } catch (error) {
           return json(res, 500, { ok: false, error: String(error?.message ?? error) });
         }
@@ -2505,9 +3378,48 @@ export function createApp({ log = console.log, restartHook = null } = {}) {
         }
       }
 
-      // —— 唱歌引擎状态：DiffSinger 声库 / Seed-VC / SVC ——
+      // —— 唱歌引擎状态：DiffSinger 声库 / Seed-VC / 换声引擎 ——
+      // ★ 这里要探测 3213 的活体状态：只报"权重在磁盘上"是不够的 ——
+      //   控制台得能区分「已就绪 / 进程没起 / 正在转换」三种情况，否则用户
+      //   点翻唱只会拿到一句 fetch failed。
       if (pathname === '/api/sing' && method === 'GET') {
-        return json(res, 200, { ok: true, ...singStatus() });
+        const base = singStatus();
+        const health = await seedVcHealth(6000).catch(() => ({ ok: false, reason: '探测超时' }));
+        return json(res, 200, {
+          ok: true,
+          ...base,
+          seedVc: {
+            ...base.seedVc,
+            service: health.ok
+              ? {
+                ok: true,
+                device: health.device || '',
+                busy: health.busy === true,
+                converts: health.converts ?? 0,
+                ttsUp: health.tts_up !== false,
+                loadMs: health.load_ms ?? null,
+              }
+              : { ok: false, reason: health.reason || '服务未启动' },
+            target: health.target || '',
+          },
+        });
+      }
+
+      // —— Seed-VC 常驻服务（3213）：只用于唱歌换音色 ——
+      if (pathname === '/api/seedvc/status' && method === 'GET') {
+        const base = singStatus().seedVc;
+        const health = await seedVcHealth(6000).catch(() => ({ ok: false }));
+        return json(res, 200, { ok: true, ...base, health });
+      }
+
+      if (pathname === '/api/seedvc/start' && method === 'POST') {
+        const result = startSeedVcService();
+        return json(res, result.ok ? 200 : 500, result);
+      }
+
+      if (pathname === '/api/seedvc/stop' && method === 'POST') {
+        const result = await stopSeedVcService();
+        return json(res, result.ok ? 200 : 500, { ok: result.ok, ...result });
       }
 
       // ── SnowLuma 进程管理 ──
@@ -2526,6 +3438,67 @@ export function createApp({ log = console.log, restartHook = null } = {}) {
 
       // ── 登录二维码（未登录时展示，供扫码）──
       // NapCat 会把二维码写到它的 cache/qrcode.png，约每 2 分钟自动刷新。
+      // ── 一键拉起网关并等待扫码二维码就绪（新手引导用：把 4 次点击压缩成 1 次）──
+      if (pathname === '/api/snowluma/ensure-qr' && method === 'POST') {
+        try {
+          if (onebotHealth.snapshot().online === true) {
+            return json(res, 200, {
+              ok: true,
+              started: false,
+              alreadyLoggedIn: true,
+              self: onebot.selfInfo ? { userId: onebot.selfId, nickname: onebot.selfNickname } : null,
+              qr: { exists: false, qrAt: '', ageMs: 0 },
+            });
+          }
+          const slTarget = snowlumaTarget();
+          let started = false;
+          const alreadyUp = await isPortOpen(slTarget.ws.host, slTarget.ws.port);
+          if (!alreadyUp && !slTarget.remote) {
+            const launched = await launchSnowluma();
+            if (!launched.ok) {
+              return json(res, 400, {
+                ok: false,
+                started: false,
+                alreadyLoggedIn: false,
+                error: launched.error || 'QQ 连接服务启动失败',
+              });
+            }
+            started = true;
+          }
+          // 轮询最多 12 秒等待二维码落盘或直接自动登录完成
+          const deadline = Date.now() + 12_000;
+          let info = qrInfo(snowlumaDir());
+          let triedRefresh = false;
+          while (Date.now() < deadline) {
+            if (onebotHealth.snapshot().online === true) {
+              return json(res, 200, {
+                ok: true,
+                started,
+                alreadyLoggedIn: true,
+                self: onebot.selfInfo ? { userId: onebot.selfId, nickname: onebot.selfNickname } : null,
+                qr: { exists: false, qrAt: '', ageMs: 0 },
+              });
+            }
+            info = qrInfo(snowlumaDir());
+            if (info.exists && info.ageMs < 110_000) break;
+            if (!triedRefresh && Date.now() > deadline - 8000) {
+              triedRefresh = true;
+              await napcatWebui.refreshQr(snowlumaDir()).catch(() => {});
+            }
+            await new Promise((r) => setTimeout(r, 600));
+          }
+          return json(res, 200, {
+            ok: true,
+            started,
+            alreadyLoggedIn: onebotHealth.snapshot().online === true,
+            self: onebot.selfInfo ? { userId: onebot.selfId, nickname: onebot.selfNickname } : null,
+            qr: { exists: info.exists, qrAt: info.qrAt || '', ageMs: info.ageMs || 0 },
+          });
+        } catch (error) {
+          return json(res, 500, { ok: false, error: String(error?.message ?? error) });
+        }
+      }
+
       if (pathname === '/api/snowluma/qr' && method === 'GET') {
         const info = qrInfo(snowlumaDir());
         return json(res, 200, {
@@ -2730,9 +3703,40 @@ export function createApp({ log = console.log, restartHook = null } = {}) {
         }
       }
 
+      // ── 语音插件（原生 ffmpeg addon）：语音条的生死开关 ──
+      // 查状态：native=正常 / disabled=被 .bak 停用（语音条必挂）/ missing=文件没了
+      if (pathname === '/api/snowluma/ffmpeg-addon' && method === 'GET') {
+        const dir = snowlumaDir();
+        if (!dir) return json(res, 400, { ok: false, error: '找不到 SnowLuma 目录' });
+        const state = ffmpegAddonState(dir);
+        return json(res, 200, { ok: true, ...state, voiceUsable: state.state === 'native' });
+      }
+
+      // 从 .bak 恢复：恢复后必须重启协议端，NapCat 才会重新选 addon 适配器。
+      if (pathname === '/api/snowluma/ffmpeg-addon/restore' && method === 'POST') {
+        const dir = snowlumaDir();
+        if (!dir) return json(res, 400, { ok: false, error: '找不到 SnowLuma 目录' });
+        const before = ffmpegAddonState(dir);
+        if (before.state === 'native') {
+          return json(res, 200, { ok: true, alreadyNative: true, restartRequired: false, ...before });
+        }
+        if (before.state === 'missing') {
+          return json(res, 400, { ok: false, error: `没有可恢复的插件：${before.addonPath} 与 ${before.bakPath} 都不存在` });
+        }
+        try {
+          fs.copyFileSync(before.bakPath, before.addonPath);
+          pushSnowlumaLog('[语音] 已从 .bak 恢复原生 ffmpeg 插件。重启协议端（/api/restart）后语音条才会生效 —— 正在跑的 NapCat 已经把命令行适配器选死了，不会自己换回来。', 'stdout');
+          return json(res, 200, { ok: true, restored: true, restartRequired: true, ...ffmpegAddonState(dir) });
+        } catch (error) {
+          return json(res, 500, { ok: false, error: String(error?.message ?? error) });
+        }
+      }
+
       if (pathname === '/api/snowluma/stop' && method === 'POST') {
         try {
-          const result = stopSnowluma();
+          // 必须 await：stopSnowluma 已改为异步（内部 spawn 而非 spawnSync）。
+          // 不 await 拿到的是 Promise，result.stopped 恒为 undefined，面板会永远显示"没关掉"。
+          const result = await stopSnowluma();
           return json(res, 200, {
             ok: result.stopped,
             stopped: result.stopped,
@@ -3464,24 +4468,6 @@ export function createApp({ log = console.log, restartHook = null } = {}) {
         try {
           const { buildToolDefs } = await import('./tools.js');
           const defs = buildToolDefs();
-          const GROUP_RULES = [
-            ['消息与互动', /^(send_message|send_sticker|send_image|send_file|send_poke|receive_file|list_stickers|get_sticker_image|sticker_note|collect_sticker)$/],
-            ['信息获取', /^(get_recent_messages|get_active_members|get_message_detail|get_message_images|web_search|web_fetch)$/],
-            ['记忆', /^(memory_append|memory_query|memory_remove)$/],
-            ['主人专属', /^(dsh_task)$/],
-            ['其它', /.*/]
-          ];
-          const tools = defs.filter((d) => d && d.name).map((d) => {
-            let group = '其它';
-            for (const [g, re] of GROUP_RULES) { if (re.test(d.name)) { group = g; break; } }
-            return {
-              name: d.name,
-              group,
-              description: String(d.description || '').slice(0, 200),
-              masterOnly: !!d.masterOnly,
-              params: Object.keys(d.parameters?.properties || {})
-            };
-          });
           const cfg = getConfig();
           // 定时任务摘要
           let scheduled = { count: 0, items: [] };
@@ -3492,27 +4478,13 @@ export function createApp({ log = console.log, restartHook = null } = {}) {
           } catch (e) { scheduled = { count: 0, items: [], error: String(e?.message || e) }; }
           // 搜索引擎状态
           const hasAnyKey = !!(process.env.ANYSEARCH_API_KEY || process.env.ANYSEARCH_API_KEY_2);
-          const searchProvider = String(cfg.webSearch?.provider || 'auto');
-          return json(res, 200, {
-            tools,
-            total: tools.length,
-            features: {
-              identityModes: Object.entries(cfg.identityModes || {}).map(([k, v]) => ({ id: k, label: v?.label || k, enter: v?.enter || [], exit: v?.exit || [] })),
-              personaModes: cfg.personaModes || {},
-              customPersonas: (cfg.customPersonas || []).map((p) => p.name),
-              search: {
-                enabled: cfg.webSearch?.enabled !== false,
-                provider: searchProvider,
-                anysearchAvailable: hasAnyKey,
-                effective: searchProvider === 'bing'
-                  ? 'Bing 网页抓取'
-                  : (searchProvider === 'anysearch'
-                    ? (hasAnyKey ? 'AnySearch' : 'AnySearch（未配置 key，会失败）')
-                    : (hasAnyKey ? 'AnySearch（失败自动回退 Bing）' : 'Bing（未配置 AnySearch key）'))
-              },
-              scheduled
-            }
-          });
+          return json(res, 200, buildCapabilitiesView({
+            defs,
+            config: cfg,
+            scheduled,
+            hasAnyKey,
+            policyOf,
+          }));
         } catch (error) {
           return json(res, 502, { error: String(error?.message ?? error) });
         }
@@ -3707,8 +4679,7 @@ export function createApp({ log = console.log, restartHook = null } = {}) {
         }
 
         const headers = {
-          'content-type': types[ext] ?? 'application/octet-stream',
-          'cache-control': 'no-cache'
+          'content-type': types[ext] ?? 'application/octet-stream'
         };
         // 本机打开页面时自动带上凭证。
         // 原因：Electron 壳、系统浏览器、无痕窗口各有独立的 cookie 仓库 ——
@@ -3718,8 +4689,13 @@ export function createApp({ log = console.log, restartHook = null } = {}) {
         if (ext === '.html' && isLocalRequest(req) && consoleToken()) {
           headers['set-cookie'] = authCookieHeader(consoleToken(), 30 * 24 * 3600);
         }
-        res.writeHead(200, headers);
-        res.end(data);
+        // 交给静态发送器：协商 br/gzip + etag/304 + 内容哈希资源长缓存。
+        // 900KB 级的构建产物走这里才不至于每次刷新都原样重下。
+        let mtimeMs = 0;
+        try {
+          mtimeMs = fs.statSync(fullPath).mtimeMs;
+        } catch { /* 拿不到 mtime 就退回"无 etag 协商" */ }
+        sendStatic(req, res, { filePath: fullPath, data, mtimeMs, headers });
         return;
       } catch {
         res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' });
@@ -3747,6 +4723,14 @@ export function createApp({ log = console.log, restartHook = null } = {}) {
   }
 
   async function start() {
+    // 引擎脚本自举：安装包只带程序目录，<安装根>/engines/seed-vc 里的服务脚本
+    // 由 versions/<v>/app/seed-vc 同步过去（换机器/重装引擎后不需要手工拷）。
+    try {
+      const boot = ensureEngineScripts({ log: (m) => console.log(m) });
+      if (boot.copied.length) console.log('[engines] 已同步 ' + boot.copied.join(', ') + ' → ' + boot.engineRoot);
+    } catch (e) {
+      console.log('[engines] 自举失败（不影响启动）：' + String(e?.message ?? e));
+    }
     // 先扫一次陈年临时文件（data/tmp 与原子写残留）。
     // 放在最前面：清完再拉服务，免得清理的 I/O 拖慢首屏。
     try {
@@ -3755,6 +4739,30 @@ export function createApp({ log = console.log, restartHook = null } = {}) {
         console.log(`[qq] 启动清理：删掉 ${tmpSwept.removed} 个过期临时文件（${Math.round(tmpSwept.freed / 1024)}KB）`);
       }
     } catch { /* 清理失败绝不能挡住启动 */ }
+
+    // 单实例锁（P1-3，学自 Estrella bridge-lock）：headless 路径（npm run server）
+    // 没有 Electron 壳的 requestSingleInstanceLock，而下面的端口自适应会把第二个
+    // 实例静默放到 3211 —— 白跑定时器、抢同一条 OneBot WS、每次回复发两遍。
+    // 端口自适应防"旧实例没退干净"，锁文件防"双活"，两个需求要两道闸。
+    const lock = acquireInstanceLock(path.join(DATA_DIR, '.instance.lock'), { log });
+    if (lock.status === 'refused') {
+      // exit 3 而不是 1：调用方要能区分"自己崩了"（该重启）和"被拒绝"（不该重启，
+      // 否则两个实例会互相拉起）。Electron 壳有 requestSingleInstanceLock 在前面挡，
+      // 走到这里的一定是 headless。
+      console.error(`[qq] ${lock.reason}`);
+      process.exitCode = LOCK_REFUSE_EXIT_CODE;
+      // 🔴 返回明确对象而不是裸 return（undefined）。
+      //   裸 return 让调用方拿到 undefined：Electron 壳把它拼成
+      //   "http://127.0.0.1:undefined/console/" → ERR_INVALID_URL → 永久白屏
+      //   （2026-11-13 事故）。这里用 { ok:false, refused:true, port:null } 明确表态，
+      //   调用方据此去接已在跑的实例、或显示说明页，而不是拿 undefined 去拼 URL。
+      //   同时带出 owner pid，日志能指认是谁占着 data/。
+      return { ok: false, refused: true, port: null, ownerPid: lock.previous?.pid ?? null, reason: lock.reason };
+    }
+    if (lock.status === 'degraded') console.warn(`[qq] ${lock.reason}`);
+    instanceLockState = lock;
+    const lockBeat = setInterval(() => beatInstanceLock(lock.beat), LOCK_HEARTBEAT_MS);
+    if (lockBeat.unref) lockBeat.unref();
 
     // 先把 HTTP 服务拉起来，让窗口/浏览器立刻能加载页面（loading 壳）
     const basePort = Number(getConfig().server?.port) || 3210;
@@ -3771,6 +4779,18 @@ export function createApp({ log = console.log, restartHook = null } = {}) {
       }
     }
     if (port == null) throw lastError ?? new Error('无法监听端口');
+
+    // 本机 CLI 桥：把 yirenzheng94@gmail.com 登录的 agy CLI 挂成 127.0.0.1:8327/v1，
+    // 并自动登记进「模型 API」。不 await —— 它要 spawn 一次 CLI 探活，
+    // 没人愿意为首屏多等；桥晚一两秒就绪也完全不影响设置页。
+    if (!cliBridge) {
+      startCliBridge({ log })
+        .then((handle) => {
+          cliBridge = handle;
+          ensureCliBridgeProvider(handle, log);
+        })
+        .catch((error) => log(`[模型] agy CLI 桥未就绪（其它模型照常可用）：${error?.message ?? error}`));
+    }
 
     // 音频设备枚举预热：一次 PowerShell 要 3.5~4.1 秒。这里尽早（端口刚起来、
     // 窗口还在加载 loading 壳的时候）就在后台跑一遍把缓存填上，用户打开通话面板
@@ -3800,13 +4820,33 @@ export function createApp({ log = console.log, restartHook = null } = {}) {
     // 拉起 SnowLuma（如配置了自动启动）、连 OneBot。
     if (getConfig().snowluma?.autoLaunch) {
       try {
-        const wsPort = snowlumaWsPort();
-        if (!(await isPortOpen('127.0.0.1', wsPort))) {
+        const target = snowlumaTarget();
+        if (target.remote) {
+          // 远程协议端：本机自动拉起 NapCat 等于又开一个客户端去抢号，必须跳过。
+          log(`[snowluma] 协议端配置为远程 ${describeSnowlumaTarget(target)}，本机不自动启动 NapCat`);
+        } else if (!(await isPortOpen(target.ws.host, target.ws.port))) {
+          const launchStartedAt = Date.now();
           const r = await launchSnowluma();
           if (r.ok && r.launched) {
-            for (let i = 0; i < 20 && !(await isPortOpen('127.0.0.1', wsPort)); i++) {
-              await new Promise((resolve) => setTimeout(resolve, 1000));
+            // 等端口就绪：NapCat 登录后开 WS 通常 1–3s 就有，原来 1s 一跳平均多等半秒、
+            // 最坏多等近 1s 才轮到 onebot.connect()。改成 250ms 起步、逐步放宽到 1s 的退避，
+            // 总预算仍是 20s（慢机器上不比原来差），快机器上能早 0.5–0.9s 连上。
+            const deadline = launchStartedAt + 20000;
+            let wait = 250;
+            let ready = await isPortOpen(target.ws.host, target.ws.port);
+            while (!ready) {
+              if (Date.now() + wait > deadline) break;
+              await new Promise((resolve) => setTimeout(resolve, wait));
+              wait = Math.min(1000, Math.round(wait * 1.5));
+              ready = await isPortOpen(target.ws.host, target.ws.port);
             }
+            log(ready
+              ? `[snowluma] 协议端端口 ${target.ws.port} 就绪，等待 ${Date.now() - launchStartedAt}ms`
+              : `[snowluma] 协议端端口 ${target.ws.port} 20s 内未就绪，先继续启动其余部分（日志面板会显示 NapCat 进度）`);
+          } else if (!r.ok && r.error) {
+            // 预检拦下来的原因（电脑版 QQ 占着同一份安装等）必须进日志，
+            // 否则开机后只有"协议端没起来"，用户还得去面板里点一次才知道为什么。
+            log(`[snowluma] 自动启动跳过：${r.error}`);
           }
         } else {
           // 已经在跑（手工启动的也算）：直接跟随它的日志，面板不用等重启也有内容
@@ -3856,7 +4896,16 @@ export function createApp({ log = console.log, restartHook = null } = {}) {
   async function stop() {
     onebotHealth.stop();
     qrGuard.stop();
-    stopRvcService();
+    // CLI 桥是进程内的独立 http server：端口要自己放，否则 8327 一直悬着，
+    // 下次启动虽然会沿用旧监听（EADDRINUSE 容错），但语义上就是脏的。
+    try { await cliBridge?.close?.(); } catch { /* 退出时不必纠结 */ }
+    cliBridge = null;
+    // 停机路径也别用同步杀（会冻事件循环，退出前的 ws 收尾就没机会跑）
+    await stopRvcService();
+    // 角色本音必须一起收：Windows 上父进程退出不带子进程，漏了就会留孤儿 python
+    // 占住 9880；下次启动时旧进程还在加载（端口没绑上）→ 又拉起一个 →
+    // 两个 cold-start 抢 2~3GB → 一个 OOM、一个 [Errno 10048]。
+    try { await stopGsvService(); } catch { /* 退出时不必纠结 */ }
     // 通话网关先关：它有 ws 长连接，不主动断的话 server.close() 会一直等，
     // 端口释放不掉，重启时新进程撞 EADDRINUSE。
     try { voiceGateway?.close(); } catch { /* 退出时不必纠结 */ }
@@ -3868,6 +4917,7 @@ export function createApp({ log = console.log, restartHook = null } = {}) {
     try { orchestrator.stopReflectionLoop(); } catch { /* 同上 */ }
     await orchestrator.abortAll();
     onebot.close();
+    clearInterval(sseHeartbeat);
     // SSE 是长连接：不主动断，server.close() 会一直等它，端口就释放不掉（重启时新进程会撞 EADDRINUSE）
     for (const res of sseClients) {
       try { res.end(); } catch { /* ignore */ }
@@ -3883,20 +4933,34 @@ export function createApp({ log = console.log, restartHook = null } = {}) {
     stopSnowlumaLogTail();
     // 内置启动的 SnowLuma：QQ Agent 退出时一并关掉，避免留一个无窗口的后台进程
     try { snowlumaProc?.kill(); } catch { /* ignore */ }
+    // 释放单实例锁：只在自己仍是 owner（bootToken 匹配）时才删，误删不了后来者的锁。
+    try { instanceLockState?.release(); } catch { /* 退出时不必纠结 */ }
+    instanceLockState = null;
   }
 
   /**
    * 重启：停服务 → 关 NapCat 进程树 → 交给宿主重新拉起。
-   * 宿主（Electron 主进程）通过 createApp({ restartHook }) 或 setRestartHook() 注入；
-   * 没有宿主时（node src/server.js）就自己 spawn 一个新进程，再退出自己。
+   *
+   * 2026-11-01 真机事故改造 —— 核心思路："本进程随时可能死"。
+   * 旧流程是进程内清理完再调 restartHook/relaunchSelf，一旦主线程被 UIA
+   * 跨进程 RPC 死锁挂住（杀 QQ 进程树的瞬间高发），整个链路就断在半路：
+   * 窗口 hung、HTTP 不响应、restart 永远走不完。
+   * 新流程：先 spawn 一个 detached 看守进程，它 1.2 秒后无条件
+   * taskkill /F /T 本进程树 + start 启动QQagent.bat。本进程只负责"优雅收尾"，
+   * 能收完最好（正常路径 stop() 都是有界异步），30s 内收不完被看守杀掉也是预期内。
+   * 宿主注入了 restartHook（Electron）就先走 hook（app.relaunch + exit），
+   * 看守作为兜底：hook 没跑完/主线程挂死时由看守补刀。
    */
   async function restart({ reason = '面板按钮' } = {}) {
     if (restarting) return { ok: false, error: '重启已在进行中' };
     restarting = true;
     log(`[重启] ${reason}：正在停止服务…`);
-    // NapCat 是注入进 QQ.exe 的，只 kill 直接子进程会留下占着 3001 的孤儿
-    try { stopSnowluma(); } catch (error) { log('[重启] 关闭 SnowLuma 失败：', error?.message ?? error); }
-    try { await stop(); } catch (error) { log('[重启] 停止服务失败：', error?.message ?? error); }
+    // 先布看守：不管后面死在哪里，新实例都一定会起来。
+    armRestartWatchdog();
+    // NapCat 是注入进 QQ.exe 的，只 kill 直接子进程会留下占着 3001 的孤儿。
+    // 用异步版：spawnSync 冻事件循环 + 杀树瞬间的 UIA/COM 孤儿调用 = 卡死组合拳。
+    try { await stopSnowlumaAsync(); } catch (error) { log('[重启] 关闭 SnowLuma 失败：', error?.message ?? error); }
+    try { await withTimeout(stop(), 8000, '停止服务超时'); } catch (error) { log('[重启] 停止服务失败（看守会兜底）：', error?.message ?? error); }
     // 留一点时间让端口和 NapCat 进程真正释放，新的进程才抢得到 3001
     await new Promise((resolve) => setTimeout(resolve, 600));
     if (onRestart) {
@@ -3908,6 +4972,66 @@ export function createApp({ log = console.log, restartHook = null } = {}) {
       }
     }
     return relaunchSelf();
+  }
+
+  /** Promise 限时包装：超时不再等，继续往下走（重启链路上不允许无限等待）。 */
+  function withTimeout(promise, ms, label) {
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(label || `超时（>${ms}ms）`)), ms);
+      if (timer.unref) timer.unref();
+      promise.then(
+        (v) => { clearTimeout(timer); resolve(v); },
+        (e) => { clearTimeout(timer); reject(e); }
+      );
+    });
+  }
+
+  /**
+   * 外部看守：spawn 一个 detached Node 进程（src/restart-watchdog.mjs），30 秒后
+   * 强制收尾本进程 + 拉起新实例。
+   * detached + windowsHide：看守独立于本进程存活，本进程死了它照跑。
+   * 30s > 优雅路径最坏预算（异步杀树 15s + stop 8s + 600ms + hook），
+   * 正常路径下 Electron restartHook 会先 app.exit(0)，看守起来时发现目标 pid 已不在，
+   * 直接退出，什么都不做。主线程真被 UIA 死锁挂住时（这正是本函数存在的原因），
+   * 30s 后由看守强制重启。
+   *
+   * 2026-11-04 真机事故：以前这里 spawn 的是一条 cmd 命令串
+   *   timeout /t 30 /nobreak >nul & taskkill /F /PID <pid> /T ... & start "" wscript.exe QQAgent.vbs
+   * 两个坑同时踩中：
+   *   ① taskkill 的 /T 会沿 PPID 邻接表连看守自己一起杀（看守是本进程的 cmd 子进程，
+   *      detached 只改控制台/作业对象、不改父子关系），start 在同一条 & 链里永远轮不到；
+   *   ② cmd 的 timeout.exe 依赖控制台 stdin，detached + stdio:'ignore' 下会挂住不返回。
+   * 结果就是"点重启 → 一个进程都没有"，系统里还留下一堆僵尸 cmd（最早的一个挂了一天多）。
+   * 现在把看守本体换成 Node 脚本：定时用 setTimeout、杀进程用异步 taskkill 不带 /T、
+   * 拉起用 wscript 跑安装根 launcher，每一步都写 data/launcher-watchdog.log。
+   */
+  function armRestartWatchdog() {
+    if (process.platform !== 'win32') return;
+    try {
+      const pid = process.pid;
+      const installRoot = String(process.env.QQAGENT_INSTALL_ROOT || '').trim();
+      const script = path.join(__dirname, 'restart-watchdog.mjs');
+      if (!fs.existsSync(script)) {
+        log('[重启] 看守脚本缺失（src/restart-watchdog.mjs），只能靠进程内重启');
+        return;
+      }
+      const args = [script, '--pid', String(pid), '--wait', '30000'];
+      if (installRoot) args.push('--install-root', installRoot);
+      // Electron 壳里 process.execPath 是 QQ Agent.exe：要按 Node 模式跑脚本。
+      // headless（npm run server）时它本来就是 node.exe，这个变量无副作用。
+      const env = { ...process.env, ELECTRON_RUN_AS_NODE: '1' };
+      const child = spawn(process.execPath, args, {
+        cwd: installRoot || ROOT,
+        env,
+        detached: true,
+        stdio: 'ignore',
+        windowsHide: true
+      });
+      child.unref();
+      log(`[重启] 看守进程已布防 pid=${child.pid}（30s 后兜底重启，正常路径下用不到它）`);
+    } catch (error) {
+      log('[重启] 看守进程布置失败（继续走进程内重启）：', error?.message ?? error);
+    }
   }
 
   function setRestartHook(fn) {

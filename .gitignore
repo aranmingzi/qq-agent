@@ -59,7 +59,10 @@ data/*
 data/knowledge/
 
 # ---------- 协议端登录态 ----------
-snowluma/
+# ⚠️ 必须锚定根目录：写成 snowluma/ 会按"任意层级"匹配，
+# 把 console/src/features/snowluma/（控制台页面的真实源码）一起忽略掉。
+# 2026-11-10 修正：那份页面源码此前一直没进版本库，test-console-qq-path-field.mjs 因此读不到文件。
+/snowluma/
 qrcode-login.png
 /qqagent-qr-*.png
 /QQ二维码*.png
@@ -131,3 +134,66 @@ qqagent-qr-now*.png
 /HANDOVER-*.md
 # 发布用临时目录
 dist-github/
+
+# ---------- 本地调试/素材目录：都不是源码，量级 GB 级，绝不入库 ----------
+# 2026-11-10 补：这些以前既没忽略也没提交，一直挂在 git status 里干扰判断。
+/_scratch/
+/_scratch_tmpref.py
+/_dl/
+/_tmp_shots/
+/_scan/
+/swc_cache/
+/train-packs/
+/train-packs-clean/
+/train-packs-extra/
+/train-lists/
+/train-lists-gi/
+/undefined/
+/nul
+/tmp-sys.txt
+/pycharm-professional-*.exe
+/_p1.mjs
+/_t.bat
+/_t2.bat
+/build-full-*.err
+/D：QQagent_scanpeek3.txt
+
+# ---------- 架构转储副本与本地探针（不是源码）----------
+/dist-arch/
+/_probe/
+
+# ---------- 语音训练 / 声材库 / 引擎运行目录（GB 级本地数据，不入库）----------
+/rvc-train/
+/seed-vc-app/
+/voice-sets/
+/voice-state/
+
+# ---------- 本地分析 / 回归实验 / 临时目录与杂项 ----------
+__pycache__/
+/.pnpm-store/
+/.backup/
+/.probe/
+/.dsh_probe.txt
+/.probe2.txt
+/AGENTS.md
+/Microsoft/
+/Temp/
+/acl-report/
+/QQagentdsh-workzz.txt
+/t_d.txt
+/zz.json
+/_audio_analysis/
+/_audit/
+/_cleanup-20261120/
+/_ds8/
+/_ds8r/
+/_regress/
+/_research/
+/_uninstall_*/
+/_fix-prompt.mjs
+/_fix-title.mjs
+/_patch-prompt.mjs
+/_patch-title.mjs
+/_sync_installed.ps1
+/_trunc.mjs
+/_uninstall_voices.ps1

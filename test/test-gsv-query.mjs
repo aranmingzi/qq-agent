@@ -10,7 +10,7 @@
 //   ③ 脏输入一律当作"没配"，绝不产出 NaN 让服务端 400；
 //   ④ seed = -1 不下发（保住今天"每次随机"的行为）。
 import assert from 'node:assert';
-import { buildTtsQuery, voiceVersion, GSV_VOICES } from '../src/gpt-sovits.js';
+import { buildTtsQuery, voiceVersion, GSV_VOICES, checkSynthesizedAudio } from '../src/gpt-sovits.js';
 
 let pass = 0;
 function ok(name, fn) {
@@ -199,16 +199,24 @@ ok('② voiceVersion 能按权重路径判出版本', () => {
 });
 
 ok('② 全部真实音色的版本判定与配置一致', () => {
-  const v4 = ['hutao', 'nahida', 'furina', 'ayaka'];
-  const v2 = ['sparkle', 'liuying'];
-  for (const k of v4) {
-    assert.ok(GSV_VOICES[k], `缺音色 ${k}`);
-    assert.strictEqual(voiceVersion(GSV_VOICES[k]), 'v4', `${k} 应是 v4`);
+  // 别再写死角色名单：注册表会随语音包增减（2026-11-08 装成 8 个角色，
+  // 旧的 furina 包没给、xiaoyu 也没给）。这里改为从真实注册表反推：
+  //   · 路径里带 v2ProPlus → v2ProPlus
+  //   · 路径里带 weights_v2/ → v2
+  //   · 其余一律 v4
+  // 这样以后再加包，只要注册表对，测试就不会假失败。
+  const keys = Object.keys(GSV_VOICES);
+  assert.ok(keys.length >= 8, `注册表音色太少（${keys.length}）`);
+  const seen = { v4: 0, v2ProPlus: 0 };
+  for (const k of keys) {
+    const v = GSV_VOICES[k];
+    assert.ok(v?.gpt && v?.sovits, `缺音色 ${k} 的权重路径`);
+    const want = v.sovits.includes('v2ProPlus') ? 'v2ProPlus' : (v.sovits.includes('weights_v2/') ? 'v2' : 'v4');
+    assert.strictEqual(voiceVersion(v), want, `${k} 版本判定不对（应 ${want}）`);
+    seen[want] = (seen[want] || 0) + 1;
   }
-  for (const k of v2) {
-    assert.ok(GSV_VOICES[k], `缺音色 ${k}`);
-    assert.strictEqual(voiceVersion(GSV_VOICES[k]), 'v2ProPlus', `${k} 应是 v2ProPlus`);
-  }
+  // 目前真实分布：三个 v4（胡桃/纳西妲/绫华）+ 五个 v2ProPlus。允许以后变，但两边都得有。
+  assert.ok(seen.v4 > 0 && seen.v2ProPlus > 0, 'v4 和 v2ProPlus 两类都该有实际音色');
 });
 
 ok('② sample_steps + seed 可以同时下发，互不覆盖', () => {
@@ -225,6 +233,30 @@ ok('① 明确不发的四个参数：任何配置下都不出现', () => {
   for (const forbidden of ['aux_ref_audio_paths', 'streaming_mode', 'parallel_infer', 'batch_size']) {
     assert.strictEqual(r.query.get(forbidden), null, `${forbidden} 不该被下发`);
   }
+});
+
+ok('⑤ gsvSplitMethod=auto：短句 cut0（不切碎）、长句 cut3（按中文句号切）', () => {
+  assert.strictEqual(q({ text: '今天天气不错呀', audio: { gsvSplitMethod: 'auto' } }).query.get('text_split_method'), 'cut0');
+  const longText = '今天在外面逛了一整个下午，天气特别舒服，路过一家甜品店还买了你之前说过想吃的小蛋糕，回来记得尝尝看呀。';
+  assert.strictEqual(q({ text: longText, audio: { gsvSplitMethod: 'auto' } }).query.get('text_split_method'), 'cut3');
+  assert.strictEqual(q({ text: '短句', audio: { gsvSplitMethod: 'cut2' } }).query.get('text_split_method'), 'cut2');
+});
+
+ok('⑥ checkSynthesizedAudio：拦下空/过短/复读循环，放行正常语音', () => {
+  const mkWav = (sec, amp = 8000, sr = 32000) => {
+    const n = Math.round(sr * sec);
+    const b = Buffer.alloc(44 + n * 2);
+    b.write('RIFF', 0, 'ascii'); b.writeUInt32LE(36 + n * 2, 4); b.write('WAVE', 8, 'ascii');
+    b.write('fmt ', 12, 'ascii'); b.writeUInt32LE(16, 16); b.writeUInt16LE(1, 20); b.writeUInt16LE(1, 22);
+    b.writeUInt32LE(sr, 24); b.writeUInt32LE(sr * 2, 28); b.writeUInt16LE(2, 32); b.writeUInt16LE(16, 34);
+    b.write('data', 36, 'ascii'); b.writeUInt32LE(n * 2, 40);
+    for (let i = 0; i < n; i += 1) b.writeInt16LE(Math.round(Math.sin(i * 0.08) * amp), 44 + i * 2);
+    return b;
+  };
+  assert.strictEqual(checkSynthesizedAudio(mkWav(2.2, 8000), '今天天气真不错呀').ok, true);
+  assert.strictEqual(checkSynthesizedAudio(mkWav(0.15, 8000), '今天天气真不错呀').ok, false);
+  assert.strictEqual(checkSynthesizedAudio(mkWav(2.0, 20), '今天天气真不错呀').ok, false);
+  assert.strictEqual(checkSynthesizedAudio(mkWav(15.0, 8000), '嗯好的').ok, false);
 });
 
 console.log(`\n[gsv-query] ${pass} 组断言全部通过`);

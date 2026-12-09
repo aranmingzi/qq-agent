@@ -71,6 +71,29 @@ export function mergeWindowMs({
 }
 
 /**
+ * 锚点式重触发（改 #4，2026-11-20）：已经在防抖中的会话又来了消息，这次窗口该记多长？
+ *
+ * 旧行为是"每条消息都把窗口重置成完整长度"，代价体现在正常的一问一答上：
+ *   A 说一句 → 1 秒后 B 答一句 → 窗口又被重置成 1.8s → … 她的开口时间被别人的话一直往后推。
+ * 实测入站→首条 p50 5.26s / p90 9.62s 里有一大块不是模型慢，是窗口被反复顺延。
+ *
+ * 学 MaiBot `turn_trigger` 的四档防抖（续发 2s / 换人 0.5s / 整批 ≤8s / 被@ ≤1s）：
+ *   · 同一个人还在续发 → 用完整窗口（他那句还没说完，等他说完）
+ *   · 换了个人说话     → 短窗（otherSpeakerMs），让这句落进这一批就进场
+ *
+ * @returns {number|null} null = 按"完整窗口"算（调用方自己算）；
+ *                        数字 = 用这个毫秒数。
+ */
+export function retriggerWindowMs({
+  anchoring = true, pending = false, sameSpeaker = false, otherSpeakerMs = 500
+} = {}) {
+  if (!pending) return null;
+  if (!anchoring) return null;
+  if (sameSpeaker) return null;
+  return clampMs(otherSpeakerMs, 0, 60000);
+}
+
+/**
  * 最长等待兜底：**一堆人轮流 @ 它时，不能每一句都把计时器重置**。
  *
  * 现有防抖是"每来一条消息重置计时"，人多的时候这个性质会反过来咬人：

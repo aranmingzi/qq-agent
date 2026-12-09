@@ -11,8 +11,8 @@ export const Checkbox = forwardRef<
     ref={ref}
     className={cn(
       'focus-ring peer h-4 w-4 shrink-0 rounded border border-border-strong bg-surface transition-colors',
-      'data-[state=checked]:border-primary-strong data-[state=checked]:bg-primary-strong data-[state=checked]:text-white',
-      'data-[state=indeterminate]:border-primary-strong data-[state=indeterminate]:bg-primary-strong data-[state=indeterminate]:text-white',
+      'data-[state=checked]:border-primary-strong data-[state=checked]:bg-primary-strong data-[state=checked]:text-primary-foreground',
+      'data-[state=indeterminate]:border-primary-strong data-[state=indeterminate]:bg-primary-strong data-[state=indeterminate]:text-primary-foreground',
       'disabled:cursor-not-allowed disabled:opacity-50',
       className,
     )}

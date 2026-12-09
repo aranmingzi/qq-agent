@@ -40,6 +40,19 @@ export function createVad(options = {}) {
   const sampleRate = Number(options.sampleRate) > 0 ? Number(options.sampleRate) : DEFAULT_SAMPLE_RATE;
 
   let threshold = Number.isFinite(Number(options.threshold)) ? Number(options.threshold) : DEFAULT_THRESHOLD;
+  /**
+   * 自适应噪声底（可选）。
+   *
+   * 纯阈值的问题很具体：同一个 0.012 在安静的卧室里刚好，在开着风扇的房间里
+   * 每一帧都被判成"有声"，通话就变成"它一直以为你在说话"。业界的建议是
+   * **在上游降噪**，别靠抬阈值硬扛（Pipecat 文档明确这么写）；这里给一个
+   * 兜底：只在完全没在说话、而且当前帧也没超阈值时更新底噪，然后把判定阈值
+   * 抬到 `噪声底 × noiseRatio`（只抬高，不降低）。
+   */
+  const adaptive = options.adaptive === true;
+  const noiseAlpha = Math.min(0.5, Math.max(0.001, Number(options.noiseAlpha ?? 0.02)));
+  const noiseRatio = Math.max(1.5, Number(options.noiseRatio ?? 4));
+  let noiseFloor = 0;
   const minSpeechMs = Math.max(0, Number(options.minSpeechMs ?? 250));
   const silenceMs = Math.max(0, Number(options.silenceMs ?? 700));
   const preRollMs = Math.max(0, Number(options.preRollMs ?? 200));
@@ -90,6 +103,22 @@ export function createVad(options = {}) {
   }
 
   /**
+   * 这一段里**真正有人声**的时长（毫秒）。
+   *
+   * 为什么不能直接用 segment.length：出段里含 pre-roll（最多 200ms 的静音）
+   * 和 keep-tail（200ms），一声 300ms 的咳嗽拼出来就是 700–900ms。
+   * 上层用"说了多久"来判抢话（voice-gateway 的 bargeInMinMs），必须按真语音算，
+   * 否则 0.5s 的门槛实际只相当于两三百毫秒的话。
+   */
+  function voicedMsOf(list) {
+    let total = 0;
+    for (const f of list) {
+      if (f.voiced) total += f.ms;
+    }
+    return total;
+  }
+
+  /**
    * 收尾：丢掉结尾多余的静音，但保留 keepTailMs。
    *
    * 为什么不是「全丢掉」：能量判据对爆破音、齿音这类弱音不太敏感，
@@ -128,7 +157,15 @@ export function createVad(options = {}) {
     level = frameRms(buf);
     // 快升慢降：说话立刻抬起来，停下慢慢落，电平条才看得懂。
     smoothLevel = level > smoothLevel ? level : smoothLevel * 0.8 + level * 0.2;
-    const voiced = level >= threshold;
+    // 只在"没在说话 + 这帧也没超原始阈值"时更新噪声底。
+    // 拿说话帧去更新会把底噪抬到人声高度，等于把自己弄聋。
+    if (adaptive && state === 'idle' && level < threshold) {
+      noiseFloor = noiseFloor > 0 ? noiseFloor * (1 - noiseAlpha) + level * noiseAlpha : level;
+    }
+    const effThreshold = adaptive && noiseFloor > 0
+      ? Math.max(threshold, noiseFloor * noiseRatio)
+      : threshold;
+    const voiced = level >= effThreshold;
 
     if (state === 'idle') {
       preRoll.push({ buf, voiced, ms, at: t });
@@ -168,12 +205,13 @@ export function createVad(options = {}) {
       if (silenceRunMs >= silenceMs) {
         const kept = trimTail(frames);
         const segment = joinFrames(kept);
+        const voicedMs = voicedMsOf(kept);
         state = 'idle';
         frames = [];
         silenceRunMs = 0;
         voicedRunMs = 0;
         segmentStartedAt = null;
-        return { event: 'speech-end', segment, ms };
+        return { event: 'speech-end', segment, voicedMs, ms };
       }
     }
     return { event: null, segment: null, ms };
@@ -204,6 +242,11 @@ export function createVad(options = {}) {
     reset,
     setThreshold,
     get threshold() { return threshold; },
+    /** 当前生效的判定阈值（开了自适应时比 threshold 高）。 */
+    get effectiveThreshold() {
+      return adaptive && noiseFloor > 0 ? Math.max(threshold, noiseFloor * noiseRatio) : threshold;
+    },
+    get noiseFloor() { return noiseFloor; },
     get state() { return state; },
     get level() { return level; },
     get smoothLevel() { return smoothLevel; },

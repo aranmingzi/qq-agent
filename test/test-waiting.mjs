@@ -3,8 +3,8 @@
 // 这一层的判据全是"要等多久"，最容易被写成魔法数字散在调用点。
 // 断言的重点不是"等得准不准"，而是**边界**：0、空、已超时、有上限。
 import assert from 'node:assert';
-import { mergeWindowMs, typingExtraMs, shouldHold, describeWait, MERGE_DEFAULTS } from '../src/waiting.js';
-import { firstSendDelayMs } from '../src/rhythm.js';
+import { mergeWindowMs, typingExtraMs, shouldHold, describeWait, retriggerWindowMs, MERGE_DEFAULTS } from '../src/waiting.js';
+import { firstSendDelayMs, readingDelayMs, isNightHour, READING_DEFAULTS } from '../src/rhythm.js';
 
 let pass = 0;
 function ok(name, fn) { fn(); pass += 1; console.log('  ✓', name); }
@@ -51,6 +51,65 @@ ok('首条延迟：按字数附加也有上限（不会因为长消息等到十�
   assert.ok(a < 1200 + 2000 + 10);
 });
 
+ok('阅读基量：空触发文本=0 字但仍有固定基量；字数越多读得越久', () => {
+  const empty = readingDelayMs('');
+  const short = readingDelayMs('在吗');
+  const long = readingDelayMs('x'.repeat(60));
+  assert.ok(empty > 0, '再短的也要先看一眼（基量>0）');
+  assert.ok(short > empty && long > short);
+  assert.strictEqual(empty, READING_DEFAULTS.baseMs + 0 * READING_DEFAULTS.perCharMs);
+});
+
+ok('阅读基量：撞上限后不再增长（长文不该让人干等）', () => {
+  const a = readingDelayMs('x'.repeat(400));
+  const b = readingDelayMs('x'.repeat(4000));
+  assert.strictEqual(a, READING_DEFAULTS.maxMs);
+  assert.strictEqual(b, READING_DEFAULTS.maxMs);
+});
+
+ok('首条延迟：对方写了三行就比我方单句时更慢（以前两种完全一样）', () => {
+  const rng = () => 0;
+  const oneLine = firstSendDelayMs('direct', 0, rng, { trigger: '嗯' });
+  const threeLines = firstSendDelayMs('direct', 0, rng, { trigger: 'x'.repeat(80) });
+  assert.ok(threeLines > oneLine, `实际 ${threeLines} vs ${oneLine}`);
+});
+
+ok('首条延迟：不传 trigger（主动发言/错误回执）时不加阅读基量', () => {
+  const rng = () => 0;
+  assert.strictEqual(
+    firstSendDelayMs('direct', 0, rng, { trigger: undefined }),
+    firstSendDelayMs('direct', 0, rng)
+  );
+});
+
+ok('夜里区间跨零点：23 点到次日 7 点', () => {
+  assert.strictEqual(isNightHour(23), true);
+  assert.strictEqual(isNightHour(0), true);
+  assert.strictEqual(isNightHour(6), true);
+  assert.strictEqual(isNightHour(7), false);
+  assert.strictEqual(isNightHour(15), false);
+  assert.strictEqual(isNightHour(22), false);
+});
+
+ok('夜里只放大"读+打"，不放大目标区间本身', () => {
+  const rng = () => 0;                     // 目标区间取下界 1200
+  const day = firstSendDelayMs('direct', 0, rng, { trigger: 'x'.repeat(40), hour: 15 });
+  const night = firstSendDelayMs('direct', 0, rng, { trigger: 'x'.repeat(40), hour: 2 });
+  const bonus = readingDelayMs('x'.repeat(40));
+  assert.strictEqual(day, 1200 + bonus, `白天应为 目标 + 阅读（${day}）`);
+  assert.strictEqual(night, 1200 + Math.round(bonus * READING_DEFAULTS.nightFactor));
+  // 差值只来自"读 + 打"被放大：目标那 1200 一分没动。
+  assert.strictEqual(night - day, Math.round(bonus * (READING_DEFAULTS.nightFactor - 1)));
+});
+
+ok('夜里可以关掉（night.enabled=false）', () => {
+  const rng = () => 0;
+  const on = firstSendDelayMs('direct', 0, rng, { trigger: '嗯', hour: 2 });
+  const off = firstSendDelayMs('direct', 0, rng, { trigger: '嗯', hour: 2, pace: { night: { enabled: false } } });
+  assert.ok(off < on);
+  assert.strictEqual(off, firstSendDelayMs('direct', 0, rng, { trigger: '嗯', hour: 15 }));
+});
+
 ok('垫话：文案为空 = 关闭（默认关，属于风格决定）', () => {
   assert.strictEqual(shouldHold({ startedAt: 0, now: 999999, text: '' }), false);
   assert.strictEqual(shouldHold({ startedAt: 0, now: 999999, text: '   ' }), false);
@@ -77,6 +136,29 @@ ok('describeWait 只在有附加时多说一句（不刷日志）', () => {
   assert.ok(describeWait({ windowMs: 500, urgent: true }).includes('直通'));
   assert.ok(describeWait({ windowMs: 1800, charExtraMs: 60 }).includes('60ms'));
   assert.ok(!describeWait({ windowMs: 1800 }).includes('按字数'));
+});
+
+// ── 锚点式重触发（改 #4，2026-11-20）───────────────────────────────────
+// 这几条断言的是"谁在说"决定窗口要不要重算 —— 也就是 p90 9.62s 里那部分被顺延掉的时间。
+
+ok('锚点式：同一个人续发 → null（按完整窗口重算，等他说完）', () => {
+  assert.strictEqual(retriggerWindowMs({ pending: true, sameSpeaker: true }), null);
+});
+
+ok('锚点式：换了个人说话 → 短窗（默认 500ms，让这句落进这一批就进场）', () => {
+  assert.strictEqual(retriggerWindowMs({ pending: true, sameSpeaker: false }), 500);
+  assert.strictEqual(retriggerWindowMs({ pending: true, sameSpeaker: false, otherSpeakerMs: 300 }), 300);
+});
+
+ok('锚点式：短窗可以配 0，但关掉锚点 / 没在等 → null（退回旧行为）', () => {
+  assert.strictEqual(retriggerWindowMs({ pending: true, sameSpeaker: false, otherSpeakerMs: 0 }), 0);
+  assert.strictEqual(retriggerWindowMs({ pending: true, sameSpeaker: false, anchoring: false }), null);
+  assert.strictEqual(retriggerWindowMs({ pending: false, sameSpeaker: false }), null);
+});
+
+ok('锚点式：坏参数不产生负数窗口（宁可按 0 立刻跑，也不要 setTimeout 负值）', () => {
+  assert.strictEqual(retriggerWindowMs({ pending: true, sameSpeaker: false, otherSpeakerMs: -100 }), 0);
+  assert.strictEqual(retriggerWindowMs({ pending: true, sameSpeaker: false, otherSpeakerMs: 'x' }), 0);
 });
 
 ok('默认值与 config 同源（不另立一套数字）', () => {

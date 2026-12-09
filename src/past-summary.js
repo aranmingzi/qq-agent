@@ -223,7 +223,7 @@ export function normalizeSlots(text, opts = {}) {
   const maxLines = Math.max(1, Number(opts.maxLines) || 8);
   const maxChars = Math.max(120, Number(opts.maxChars) || 800);
   // 每槽限额（默认 3，0 = 不限 = 旧行为）。
-  // ⚠️ **这是必须的**：2026-10-26 真机发现 `group_20000001` 的摘要只剩一个槽 ——
+  // ⚠️ **这是必须的**：2026-10-26 真机发现 `group_10000003` 的摘要只剩一个槽 ——
   //    「谁在要什么」一个人一条写了 8 条，直接把 maxLines=8 的总配额吃满，
   //    【答应了什么】【定了什么】【发生了什么】一条都不剩。
   //    设计意图是"发生了什么最先丢"，实际变成"第一个槽把别人全挤死"。
@@ -419,6 +419,46 @@ export function renderItems(items, { slots = true } = {}) {
     const k = bySlot[it?.slot] ? it.slot : 'legacy';
     const t = String(it?.text || '').trim();
     if (t) bySlot[k].push(t);
+  }
+  return renderSlots(bySlot, { slots });
+}
+
+/**
+ * 条目 → 摘要文本，**每条尾部带上「（谁说的）」**。
+ *
+ * 为什么这条不改磁盘（2026-11-04）：`buildSummaryMessages` 从第一版起就在要求模型
+ * "每条尽量写明是谁说的"，`applyEdits` 也确实把来源消息 id 存进了 `src` —— 但
+ * `renderItems` 只输出 `text`，那层来源从来没进过提示词。结果是摘要读起来像一份
+ * 无人称的会议纪要：知道"有人在等回复"，不知道是**谁**在等。
+ *
+ * 为什么不把它写回 `summary`：磁盘上那份是**唯一真源**，编辑器/UI/预算裁剪全按它算。
+ * 往里塞人名的后果是同一句话第二次编辑时人名被当正文改掉、条目 id（内容寻址）全部漂移。
+ * 所以来源只活在渲染这一侧：`st.items` → 带人名的文本 → 进提示词，磁盘一个字节不动。
+ *
+ * ⚠️ 认不出来就什么都不加 —— 绝不写「（某人）」「（未知）」这种占位。
+ *    宁可少一个主语，也不要让模型以为说话人真叫"某人"。
+ */
+export function renderItemsWithSource(items, { slots = true, nameOf = null } = {}) {
+  const list = Array.isArray(items) ? items : [];
+  const whoOf = (it) => {
+    if (typeof nameOf !== 'function') return '';
+    const ids = Array.isArray(it?.src) ? it.src : [];
+    for (const id of ids) {
+      try {
+        const n = nameOf(Number(id));
+        const s = String(n ?? '').trim();
+        if (s) return s;
+      } catch { /* 单条查不到就当没来源 */ }
+    }
+    return '';
+  };
+  const bySlot = { asking: [], promised: [], decided: [], happened: [], legacy: [] };
+  for (const it of list) {
+    const k = bySlot[it?.slot] ? it.slot : 'legacy';
+    const t = String(it?.text || '').trim();
+    if (!t) continue;
+    const n = whoOf(it);
+    bySlot[k].push(n ? `${t}（${n}说）` : t);
   }
   return renderSlots(bySlot, { slots });
 }
@@ -800,12 +840,32 @@ export class PastSummaryStore {
    * 超预算时**按槽位丢**（先丢"发生了什么"，承诺最后才丢），而不是从末尾整条丢。
    * 旧摘要（磁盘上的平铺条目）解析不出槽位 → 全部进 legacy → 仍是按整条丢，与旧行为一致。
    */
-  formatForPrompt(chatKey, { maxChars = SUMMARY_DEFAULTS.maxChars, slotMode = true, perSlotMax = SUMMARY_DEFAULTS.perSlotMax } = {}) {
+  formatForPrompt(chatKey, {
+    maxChars = SUMMARY_DEFAULTS.maxChars,
+    slotMode = true,
+    perSlotMax = SUMMARY_DEFAULTS.perSlotMax,
+    // 带来源（2026-11-04）：从**条目**渲染、每条尾部加「（谁说的）」。
+    // 只影响进提示词的文本，磁盘上的 st.summary 一个字节都不动（理由见 renderItemsWithSource）。
+    // 缺省 false —— 不传这两个参数的既有调用逐位一致。
+    withSource = false,
+    nameOf = null
+  } = {}) {
     const st = this.#state(chatKey);
     if (st.disabled) return '';
     const s = String(st.summary || '').trim();
     if (!s) return '';
     const cap = Math.max(120, Number(maxChars) || 800);
+    // 带来源：先按 cap 渲染一遍（来源会占字数，所以留 15% 余量给「（张三说）」）。
+    if (withSource === true && typeof nameOf === 'function' && Array.isArray(st.items) && st.items.length) {
+      const list = st.items;
+      const full = renderItemsWithSource(list, { slots: slotMode !== false, nameOf });
+      if (full.length <= cap) return full;
+      // 超了：按整条丢（沿用"绝不切半句"的老纪律），先按八五折裁再渲染。
+      const pruned = pruneItems(list, { maxLines: 99, maxChars: Math.max(80, Math.round(cap * 0.85)), perSlotMax });
+      const text = renderItemsWithSource(pruned, { slots: slotMode !== false, nameOf });
+      if (text) return text;
+      // 裁没了（条目全是没人名的或极少）就退回下面的老路径，别让这段凭空消失。
+    }
     // 关掉槽位 = 退回**平铺条目**，且是**无条件**的：开关管的是输出形态，
     // 不只是"超预算时怎么丢"。⚠️ 不能只放在下面的 length<=cap 分支里 ——
     // 装得下时直接返回原文，磁盘上的槽位标题就原样进了提示词（实测踩到）。

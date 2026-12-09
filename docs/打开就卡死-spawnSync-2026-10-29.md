@@ -37,7 +37,7 @@
 包装 `setInterval`/`setTimeout` 给每个回调计时，慢回调只有一类：
 
 ```
-11× interval(600ms) @ at Object.start (file:///C:/QQagent/src/qq-call-answer.js:464:15)
+11× interval(600ms) @ at Object.start (file:///C:/QQAgent/src/qq-call-answer.js:464:15)
    最慢 1314 ms
 ```
 
@@ -165,3 +165,44 @@ async function check() {
 - **UIA 扫描一轮 1.4 秒**。异步化之后它不再阻塞进程，但来电检测的固有延迟仍有 1.4 秒 —— 想更快只能换成「事件钩子 + 只在有窗口变化时扫」，代价是复杂度和稳定性，这一轮不做。
 - **音频设备枚举一次 3.5~4.1 秒**，靠缓存遮住。真正的解法是换成 `MMDeviceEnumerator` 的 COM 调用或开机时枚举一次存盘，不在这一轮范围。
 - 只在**本机**验证过。其它机器上 PowerShell 的启动开销可能不同（尤其是装了杀毒软件实时扫描 `powershell.exe` 的），但「异步 vs 同步」的结论与机器无关。
+
+## 6. 2026-11-10 补记：两条被机器差异与一个假"干净"结论咬出来的红
+
+全量 `npm test` 跑出两条红，都在这条线上，都不是异步化本身的问题：
+
+### 6.1 并发用例写死了绝对阈值（换台机器就红）
+
+`test/test-powershell.mjs` 原来断言 `三条并发 < 2200ms`，那个 2200 是照着本文 §2.6 的
+884~1222ms 单次启动拍出来的。本机实测**单条冷启动 1920ms**，三条并发 2622ms
+（三条各自 2535~2603ms —— 明显是并行的，不是串行；串行会是约 5760ms），于是红的理由
+变成了"这台机器慢"，而不是"又退回 spawnSync"。
+
+改法：先在同机同脚本上量一条 `one`，再断言**三条并发 < one × 2**。
+串行必然是 3 倍，异步并发约 1.3~1.5 倍，2 倍这条线正好卡中间 —— 判据从"机器够快"
+回到"并发没串行"，而且 spawnSync 变异依然会被抓（它就是 3 倍）。
+事件循环最大停顿 `< 600ms` 那条判据原样保留，那才是真判据。
+
+### 6.2 `timeoutMs` 管不到粗筛，超时被伪装成"没有进程要杀"
+
+`stopNapcatProcessesAsync({timeoutMs:1})` 的路径是这样走歪的：
+
+1. `scanNative(..., timeoutMs:1)` —— wmic/netstat/tasklist 当场被掐死 → 返回 `null`（正确）；
+2. `quickNativeProbeAsync()` —— **固定 8s 预算，调用方给的 1ms 根本管不到它**，
+   于是它又花掉几百毫秒跑完两条命令（错误）；
+3. 结果拿到的是**空进程表**，`probe.needed === false` → 走进"快通道"，
+   返回 `errors: []`、`stopped: false` —— 一个没有任何超时痕迹的"干净"结论。
+
+问题不在少了条日志，在于**空进程表有两种含义**："确实没有 QQ 在跑"和"我根本没来得及看"。
+这一步之后是要杀 QQ 的，拿假的"干净"往下走，重启流程会以为环境已经就绪。
+
+改法（`src/napcat-process.js`）：
+
+- `quickNativeProbeAsync({ ports, timeoutMs })` 的预算取 `min(8000, timeoutMs)`，被掐死时记 `timedOut = true`；
+- 调用方先看 `probe.timedOut`：是 → 返回
+  `errors: ['杀进程超时（>Nms），没拿到可信的进程表，继续重启流程']`，不再走快通道。
+
+实测 `test/test-napcat-async.mjs`：`[2] 超时有界 OK（elapsed=124ms, errors=["杀进程超时（>1ms）…"]）`。
+
+### 6.3 复跑
+
+`npm test` → **EXIT=0，全绿**（`test-powershell` 5 项、`test-napcat-async` 4 项）。

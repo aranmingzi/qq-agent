@@ -35,7 +35,7 @@ const SECRET = 'sk-FAKE-THIS' + '-MUST-NEVER-' + 'LEAVE-THE-MA' + 'CHINE-0001';
 
 // ── 造一份"活着的"身份 ────────────────────────────────────────────────
 updateConfig({
-  persona: { botName: '小鲸鱼', roleText: ROLE, masterQQ: '10000001', customRules: '不许说自己是AI' },
+  persona: { botName: '小鲸鱼', roleText: ROLE, masterQQ: '', customRules: '不许说自己是AI' },
   // 故意放一把密钥进去，验证快照绝不外带
   providers: [{ name: 'test', baseURL: 'https://example.invalid/v1', apiKey: SECRET, model: 'm1' }]
 });
@@ -214,7 +214,7 @@ ok('㉙ 旧文件（无 schema 字段）视为 0 并迁移到当前版本', () =
 // 场景：从一台没配主人的机器导出快照，恢复到一台配好的机器。
 // 旧写法会把 '' 写进 config → 主人识别静默失效（比失忆更糟：她会把别人当主人）。
 ok('㉚ 快照里的空字段不会清空本机已有值（masterQQ / selfNickname）', () => {
-  updateConfig({ persona: { masterQQ: '10000001', selfNickname: '小鱼' } });
+  updateConfig({ persona: { masterQQ: '', selfNickname: '小鱼' } });
   const poor = {
     ...snap,
     rules: { ...snap.rules, persona: { ...snap.rules.persona, masterQQ: '', selfNickname: '' } },
@@ -232,7 +232,7 @@ ok('㉛ 但非空字段照常覆盖（别把"不覆盖"写成"永远不改"）',
   };
   restoreSnapshot(changed);
   assert.strictEqual(getConfig().persona.masterQQ, '10001');
-  updateConfig({ persona: { masterQQ: '10000001' } });   // 还原
+  updateConfig({ persona: { masterQQ: '' } });   // 还原
 });
 ok('㉜ 缺 memory 的快照必须说出来，不能静默报成功', () => {
   const bare = { ...snap, memory: {} };

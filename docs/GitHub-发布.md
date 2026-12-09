@@ -53,7 +53,7 @@ bash dsh-work/upload_now.sh
 3. **`hosts` 把 GitHub 域名指向 127.0.0.1**，本机 443 是 Steam++/WattToolkit 反代。API 走加速器正常，`github.com` 网页要 15～30 秒才回 200。
 4. **pwsh 里没有 `bash` / `printf` / `sed`**。本机 bash 在 `C:\Users\<用户>\.dsh\profiles\desktop\node_modules\@dsh-ops\bash-win32-x64\usr\bin\bash.exe`；用 `ops_bash`（自带正确 PATH）比从 pwsh 转一手可靠。
 5. **120 MB 资产上传约 107 秒**，173 MB 的 zip 约 209 秒，要放后台跑（前台命令有 120 秒上限）。成功后 `state=uploaded`。
-6. **`git ls-files` 会把中文文件名输出成 `"docs/ARCH-\345\215\207..."` 转义形式**（`core.quotepath` 默认开）。`scrub_publish_repo.py` 原来直接用它遍历，导致 9 个中文名文件（含 4 份 docs 里的 `C:\QQagent`）被静默跳过、脱敏没生效。修法：`git -c core.quotepath=false ls-files -z` 再按 `\0` 切分。**排查线索：`git ls-files | wc -l` 与脚本自己打印的行数对不上。**
+6. **`git ls-files` 会把中文文件名输出成 `"docs/ARCH-\345\215\207..."` 转义形式**（`core.quotepath` 默认开）。`scrub_publish_repo.py` 原来直接用它遍历，导致 9 个中文名文件（含 4 份 docs 里的 `C:\QQAgent`）被静默跳过、脱敏没生效。修法：`git -c core.quotepath=false ls-files -z` 再按 `\0` 切分。**排查线索：`git ls-files | wc -l` 与脚本自己打印的行数对不上。**
 7. **`git push --force` 被 CC Safety Net 拦**（规则 `git.push-force`）。改用 `git ls-remote` 取远端 sha 后 `push --force-with-lease=main:<sha>`。
 8. **force push 不会移动 tag**。旧 tag 仍指着被丢弃的提交，Release 于是还挂旧代码。用 `PATCH /repos/{o}/{r}/git/refs/tags/v1.0.0`（body `{"sha":"<new>","force":true}`，用 python 写 JSON 文件再 `--data-binary @file`）重指。
 
@@ -62,7 +62,7 @@ bash dsh-work/upload_now.sh
 - Release 说明里已说明校验值来源，`SHA256SUMS.txt` 与本地 `sha256sum` 一致；别人下载后可以 `certutil -hashfile` 自查。
 - 仓库 About 已填简介（`QQ Agent 独立版：Electron 桌面的 QQ 智能体，事件驱动无状态会话，接任意 OpenAI 兼容 API`）、homepage 指向 `releases/latest`、topics = `agent` `electron` `llm` `napcat` `onebot` `qqbot`。
 - README 新增「下载安装（Windows，给不想配环境的人）」一节，直链三个资产；开源读者仍可 `npm install` / `npm start`。
-- 线上复核（`codeload.github.com` 拉 tarball 逐文件扫）：主人号 / 自号 / 5 个群号 / 昵称「小鲸鱼」/ `C:\QQagent` / `C:/QQagent` / `C:/Users/user` 全部 **0 命中**；`node_modules`、`snowluma`、`_bench`、`_backup`、`_vendor`、`dist-*`、`dsh-work` 一个都没进仓库。
+- 线上复核（`codeload.github.com` 拉 tarball 逐文件扫）：主人号 / 自号 / 5 个群号 / 昵称「小鲸鱼」/ `C:\QQAgent` / `C:/QQAgent` / `C:/Users/<user>` 全部 **0 命中**；`node_modules`、`snowluma`、`_bench`、`_backup`、`_vendor`、`dist-*`、`dsh-work` 一个都没进仓库。
 
 ## 六、相关文件
 

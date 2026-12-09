@@ -1,17 +1,10 @@
-import { useEffect, useRef } from 'react';
-import {
-  AlertTriangle,
-  Inbox,
-  RefreshCw,
-  Search,
-  SearchX,
-  X,
-} from 'lucide-react';
-import type { SessionFilter, SessionSummary } from '@/types';
+import { memo, useCallback, useEffect, useRef } from 'react';
+import { AlertTriangle, Inbox, RefreshCw, Search, SearchX, X } from 'lucide-react';
+import type { DataMode, SessionFilter, SessionSummary } from '@/types';
 import { formatDateTime, formatTokens } from '@/lib/format';
 import { cn } from '@/lib/utils';
-import type { DataMode } from '@/types';
 import { StatusBadge } from '@/components/status-badge';
+import { SensitiveText } from '@/components/sensitive-text';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Skeleton } from '@/components/ui/skeleton';
@@ -60,7 +53,75 @@ function SessionSkeleton() {
   );
 }
 
-export function ConversationList({
+/**
+ * 单个会话行。memo 化是「点击不卡顿」的关键：
+ * 列表最多 80 行，每一行的渲染要格式化时间、token、状态徽章，
+ * 之前点一下或筛选一下都要把 80 行全部重算一遍。
+ * 现在只有 session / active 真变了的行才重画。
+ */
+const SessionRow = memo(function SessionRow({
+  session,
+  active,
+  onSelect,
+}: {
+  session: SessionSummary;
+  active: boolean;
+  onSelect: (id: string) => void;
+}) {
+  const startedAt = session.startedAt;
+  return (
+    <li>
+      <button
+        type="button"
+        data-session-item
+        onClick={() => onSelect(session.id)}
+        aria-current={active ? 'true' : undefined}
+        className={cn(
+          'focus-ring group relative block w-full px-4 py-3.5 text-left transition-colors',
+          active ? 'bg-primary-soft/55' : 'hover:bg-surface-muted/70 focus-visible:bg-surface-muted/70',
+        )}
+      >
+        {active ? (
+          <span
+            className="absolute bottom-2.5 left-0 top-2.5 w-[3px] rounded-r-full bg-accent"
+            aria-hidden="true"
+          />
+        ) : null}
+        <div className="flex items-baseline justify-between gap-3">
+          <span className="min-w-0 truncate text-[13.5px] font-semibold tracking-[-0.01em] text-foreground">
+            <SensitiveText
+              value={session.chatName}
+              stableKey={session.chatKey}
+              kind={session.chatKey.startsWith('group:') ? 'group' : 'friend'}
+            />
+          </span>
+          <time
+            className="shrink-0 text-[10.5px] tabular-nums text-muted"
+            dateTime={new Date(startedAt).toISOString()}
+          >
+            {formatDateTime(startedAt)}
+          </time>
+        </div>
+        <p className="mt-1 line-clamp-2 min-h-[2.5rem] text-[12.5px] leading-5 text-muted">
+          <SensitiveText
+            value={session.triggerSummary || '（无触发内容）'}
+            mode="message"
+          />
+        </p>
+        <div className="mt-2 flex items-center gap-2">
+          <StatusBadge status={session.status} />
+          <span className="text-[10.5px] tabular-nums text-muted">
+            {formatTokens(session.usage.totalTokens)} tok
+          </span>
+          <span className="h-1 w-1 rounded-full bg-border-strong" aria-hidden="true" />
+          <span className="text-[10.5px] tabular-nums text-muted">{session.rounds} 轮</span>
+        </div>
+      </button>
+    </li>
+  );
+});
+
+function ConversationListInner({
   sessions,
   counts,
   query,
@@ -92,16 +153,18 @@ export function ConversationList({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
-  const moveFocus = (event: React.KeyboardEvent<HTMLButtonElement>, direction: 1 | -1) => {
+  // 键盘上下移动用事件委托挂在列表容器上：每行不再各自带一个 onKeyDown 闭包。
+  const onListKeyDown = useCallback((event: React.KeyboardEvent<HTMLUListElement>) => {
     if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
+    const current = (event.target as HTMLElement).closest<HTMLButtonElement>('[data-session-item]');
+    if (!current) return;
     event.preventDefault();
     const buttons = Array.from(
       listRef.current?.querySelectorAll<HTMLButtonElement>('[data-session-item]') ?? [],
     );
-    const index = buttons.indexOf(event.currentTarget);
-    const next = buttons[index + direction];
+    const next = buttons[buttons.indexOf(current) + (event.key === 'ArrowDown' ? 1 : -1)];
     next?.focus();
-  };
+  }, []);
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
@@ -109,7 +172,7 @@ export function ConversationList({
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <h2 className="text-[13px] font-semibold tracking-[-0.01em] text-foreground">
-              最近会话
+              思考记录
             </h2>
             <span className="rounded-md border border-border bg-surface px-1.5 py-0.5 text-[10.5px] tabular-nums text-muted">
               {counts.all}
@@ -159,11 +222,7 @@ export function ConversationList({
           )}
         </div>
 
-        <div
-          className="mt-2.5 grid grid-cols-6 gap-1"
-          role="group"
-          aria-label="按状态筛选"
-        >
+        <div className="mt-2.5 grid grid-cols-6 gap-1" role="group" aria-label="按状态筛选">
           {filters.map((item) => {
             const active = filter === item.id;
             const count = counts[item.id] ?? 0;
@@ -246,66 +305,21 @@ export function ConversationList({
             }
           />
         ) : (
-          <ul aria-label="会话列表" className="divide-y divide-border/70">
-            {sessions.map((session) => {
-              const active = session.id === selectedId;
-              return (
-                <li key={session.id}>
-                  <button
-                    type="button"
-                    data-session-item
-                    onClick={() => onSelect(session.id)}
-                    onKeyDown={(event) => moveFocus(event, event.key === 'ArrowDown' ? 1 : -1)}
-                    aria-current={active ? 'true' : undefined}
-                    className={cn(
-                      'focus-ring group relative block w-full px-4 py-3.5 text-left transition-colors',
-                      active
-                        ? 'bg-primary-soft/55'
-                        : 'hover:bg-surface-muted/70 focus-visible:bg-surface-muted/70',
-                    )}
-                  >
-                    {active ? (
-                      <span
-                        className="absolute bottom-2.5 left-0 top-2.5 w-[3px] rounded-r-full bg-primary"
-                        aria-hidden="true"
-                      />
-                    ) : null}
-                    <div className="flex items-baseline justify-between gap-3">
-                      <span className="min-w-0 truncate text-[13.5px] font-semibold tracking-[-0.01em] text-foreground">
-                        {session.chatName}
-                      </span>
-                      <time
-                        className="shrink-0 text-[10.5px] tabular-nums text-muted"
-                        dateTime={new Date(session.startedAt).toISOString()}
-                      >
-                        {formatDateTime(session.startedAt)}
-                      </time>
-                    </div>
-                    <p className="mt-1 line-clamp-2 min-h-[2.5rem] text-[12.5px] leading-5 text-muted">
-                      {session.triggerSummary || '（无触发内容）'}
-                    </p>
-                    <div className="mt-2 flex items-center gap-2">
-                      <StatusBadge status={session.status} />
-                      <span className="text-[10.5px] tabular-nums text-muted">
-                        {formatTokens(session.usage.totalTokens)} tok
-                      </span>
-                      <span className="h-1 w-1 rounded-full bg-border-strong" aria-hidden="true" />
-                      <span className="text-[10.5px] tabular-nums text-muted">
-                        {session.rounds} 轮
-                      </span>
-                    </div>
-                  </button>
-                </li>
-              );
-            })}
+          <ul aria-label="会话列表" className="divide-y divide-border/70" onKeyDown={onListKeyDown}>
+            {sessions.map((session) => (
+              <SessionRow
+                key={session.id}
+                session={session}
+                active={session.id === selectedId}
+                onSelect={onSelect}
+              />
+            ))}
           </ul>
         )}
       </div>
 
       <div className="flex shrink-0 items-center justify-between border-t border-border px-4 py-2 text-[10.5px] text-muted">
-        <span className="tabular-nums">
-          显示 {sessions.length} 条 · 最近 80 条
-        </span>
+        <span className="tabular-nums">显示 {sessions.length} 条 · 最近 80 条</span>
         <span className="flex items-center gap-1.5">
           <span
             className={cn(
@@ -320,3 +334,6 @@ export function ConversationList({
     </div>
   );
 }
+
+// 搜索框打字只该重画输入框与列表，不该带着详情面板一起走。
+export const ConversationList = memo(ConversationListInner);

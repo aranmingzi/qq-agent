@@ -1,6 +1,6 @@
 // 识人（speaker.js）的单元自测 —— 2026-10-25 修「QQ 群里不认识主人」的回归网。
 //
-// 现场故障（真实会话 group:20000005）：
+// 现场故障（真实会话 group:10000007）：
 //   主人 @ 它 → 后面又有人插了两句 → 这轮提示词写的是
 //   「正在跟你说话的是 QQ 2423123586……他**不是**你的主人」，
 //   主人被彻底抹掉，于是它当着主人的面回了一句「我哪来的主人」。
@@ -44,6 +44,7 @@ const entry = (o) => ({
   text: o.text,
   self: false,
   ...(o.atSelf ? { atSelf: true } : {}),
+  ...(o.atOthers ? { atOthers: o.atOthers } : {}),
   ...(o.reply ? { reply: o.reply } : {})
 });
 
@@ -51,9 +52,9 @@ function promptFor(entries, extra = {}) {
   const store = new ChatStore(0);
   const memory = new MemoryStore();
   return buildUserPrompt({
-    chatKey: 'group:20000005',
+    chatKey: 'group:10000007',
     kind: 'group',
-    chatId: '20000005',
+    chatId: '10000007',
     chatName: '测试群',
     triggerEntries: entries,
     store,
@@ -77,7 +78,7 @@ const batchA = [
   entry({ mid: 12, senderId: '2423123586', senderName: '早睡早起', text: '#sl' }),
   entry({ mid: 13, senderId: '3982107144', senderName: '疯狂的鹿', text: '真人假扮的吗' })
 ];
-const spA = primarySpeaker(batchA, { kind: 'group', chatId: '20000005', selfIds: [SELF_ID] });
+const spA = primarySpeaker(batchA, { kind: 'group', chatId: '10000007', selfIds: [SELF_ID] });
 assert.strictEqual(spA?.id, MASTER, '被 @ 的是主人，说话人就不该是后面插话的人');
 
 const promptA = promptFor(batchA);
@@ -90,7 +91,7 @@ const batchB = [
   entry({ mid: 21, senderId: MASTER, senderName: '岁月永恒喵', text: '难道这是真鱼？' }),
   entry({ mid: 22, senderId: '2423123586', senderName: '早睡早起', text: '@我 小鲸鱼你是真鱼吗', atSelf: true })
 ];
-const spB = primarySpeaker(batchB, { kind: 'group', chatId: '20000005', selfIds: [SELF_ID] });
+const spB = primarySpeaker(batchB, { kind: 'group', chatId: '10000007', selfIds: [SELF_ID] });
 assert.strictEqual(spB?.id, '2423123586', '没人 @ 时说话人应是真正在叫它的那个陌生人');
 
 const promptB = promptFor(batchB);
@@ -134,10 +135,10 @@ assert.strictEqual(mp.entries.length, 1, '只认号码，不认同名');
 assert.deepStrictEqual(mp.mids, ['51']);
 
 // ── 6. 主人在场 → 主人专属工具可以挂；主人不在场 → 不挂 ────────────────
-assert.strictEqual(batchHasMaster(batchB, { kind: 'group', chatId: '20000005', persona: cfg.persona }), true, '主人不在第一条也要算在场');
+assert.strictEqual(batchHasMaster(batchB, { kind: 'group', chatId: '10000007', persona: cfg.persona }), true, '主人不在第一条也要算在场');
 assert.strictEqual(
   batchHasMaster([entry({ mid: 61, senderId: '2423123586', senderName: '早睡早起', text: '在吗' })],
-    { kind: 'group', chatId: '20000005', persona: cfg.persona }),
+    { kind: 'group', chatId: '10000007', persona: cfg.persona }),
   false, '主人没说话就不该挂主人工具'
 );
 
@@ -156,5 +157,40 @@ assert.ok(crowdText.includes('（你的主人）'), `多人段里应标出主人
 const spPrivate = primarySpeaker([{ mid: 81, ts: now, senderName: '主人', text: '在吗' }], { kind: 'private', chatId: MASTER });
 assert.strictEqual(spPrivate?.id, MASTER, '私聊应直接拿会话号认人');
 assert.strictEqual(batchHasMaster([], { kind: 'private', chatId: MASTER, persona: cfg.persona }), true, '私聊对端是主人');
+
+// ── 9. 主人没 @、没叫名字，直接问一句：那是在跟它说话，不是旁听 ────────
+// 现场（2026-10-31 21:52，group:10000003）：主人「我要学习，你告诉我启示的知识就行了」
+// 以前 addressee 判 NONE → primarySpeaker 回退 addressed:false →
+// 提示词写「这一批里没有人在跟你说话」「你现在的身份是旁听者」，
+// 她于是只发了两句预告就收尾，正文一个字都没写。
+const batchDirect = [entry({ mid: 91, senderId: MASTER, senderName: '岁月永恒喵', text: '我要学习，你告诉我启示的知识就行了' })];
+const spDirect = primarySpeaker(batchDirect, { kind: 'group', chatId: '10000007', selfIds: [SELF_ID], masterQQ: MASTER });
+assert.strictEqual(spDirect?.id, MASTER, '主人直接提问，说话人就是主人');
+assert.strictEqual(spDirect?.addressed, true, '不能被判成"没人跟你说话"');
+assert.strictEqual(spDirect?.masterDirect, true, '要能标出"这是冲你说的"');
+
+const promptDirect = promptFor(batchDirect);
+assert.ok(!promptDirect.includes('这批没有叫你'), '主人直接提问时不能说"这批没有叫你"');
+assert.ok(!promptDirect.includes('旁听者'), '更不能说自己是旁听者');
+assert.ok(promptDirect.includes('直接冲你说的'), `要明说这句是对它说的：\n${promptDirect.slice(0, 800)}`);
+
+// 不传 masterQQ 时行为必须与以前一模一样（老调用点全靠这条兼容）
+const spNoMaster = primarySpeaker(batchDirect, { kind: 'group', chatId: '10000007', selfIds: [SELF_ID] });
+assert.strictEqual(spNoMaster?.addressed, false, '没传 masterQQ 就不该改变旧行为');
+
+// 主人在跟别人说话（@ 了别人）→ 不算在跟它说话
+const batchToOther = [
+  entry({ mid: 92, senderId: MASTER, senderName: '岁月永恒喵', text: '你帮我看看这个', atOthers: ['3982107144'] })
+];
+const spToOther = primarySpeaker(batchToOther, { kind: 'group', chatId: '10000007', selfIds: [SELF_ID], masterQQ: MASTER });
+assert.strictEqual(spToOther?.addressed, false, '主人在问别人时不能抢答');
+
+// 主人夹在群里闲聊中间、最后一条是别人 → 也不该硬判成在跟它说
+const batchChitchat = [
+  entry({ mid: 93, senderId: MASTER, senderName: '岁月永恒喵', text: '今天想吃火锅' }),
+  entry({ mid: 94, senderId: '3982107144', senderName: '疯狂的鹿', text: '那走啊' })
+];
+const spChitchat = primarySpeaker(batchChitchat, { kind: 'group', chatId: '10000007', selfIds: [SELF_ID], masterQQ: MASTER });
+assert.strictEqual(spChitchat?.addressed, false, '最后说话的不是主人，仍然是插话场景');
 
 console.log('speaker 识人自测通过 ✅');

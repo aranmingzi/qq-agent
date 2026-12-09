@@ -13,6 +13,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { DATA_DIR, getConfig } from './config.js';
+import { writeJsonAtomic } from './atomic-write.js';
 
 const FILE = path.join(DATA_DIR, 'scheduled-tasks.json');
 
@@ -34,10 +35,8 @@ function load() {
 
 function save(tasks) {
   try {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
-    const tmp = FILE + '.' + process.pid + '.tmp';
-    fs.writeFileSync(tmp, JSON.stringify({ tasks, updatedAt: Date.now() }, null, 1), 'utf8');
-    fs.renameSync(tmp, FILE);
+    // P0-3：改用唯一实现（原来无重试）。
+    writeJsonAtomic(FILE, { tasks, updatedAt: Date.now() }, { pretty: 1 });
   } catch { /* 落盘失败不影响内存态 */ }
 }
 

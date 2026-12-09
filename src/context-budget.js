@@ -45,6 +45,9 @@ export const SYSTEM_ORDER = [
   // 说话分寸（2026-10-24 剃刀：antiAi/contrast/subjectivity/notAQueue/humanRhythm/
   // notModerator/memes 七段并入 humanVoice 一段，system −29%）
   'humanVoice',
+  // 情绪分寸（2026-11-10）：紧跟 humanVoice —— 一段管"怎么说像人"，一段管"这一句该不该有温度"。
+  // 两段都是静态层（不随轮次变），且必须挨着：中间夹 quoteAt 之类的段，模型只会记住后一段。
+  'emotion',
   'speakOrNot',
   'quoteAt',
   'identity',
@@ -58,7 +61,15 @@ export const SYSTEM_ORDER = [
   'commitment',
   // 外来内容永远压最后（管理员附加规则、扩展包声明）
   'adminRules',
-  'extensions'
+  'extensions',
+  // 技能 SOP（媒体：链接/唱歌/视频）—— **必变层的唯一成员**，必须排在 extensions 之后。
+  // 它在 2.3% 的轮次才出现（只有本轮装了 song / webRead 工具包时），一旦出现就是
+  // "这段内容随本轮变"的东西；放进静态层中间会让它后面的所有段每轮废一次缓存。
+  // 2026-10-31 补登记：prompt.js:541 早就 push 了这一段，但这里没登记
+  //   → 顺序不可控（实际靠 push 先后意外排到最后，test-prompt.mjs 那条断言是"意外成立的"）
+  //   → 配额走 quotaOf 兜底 4000（实测 1401 字，等于没有上限）
+  // 教训与第 ④ 条纪律同源：**建了段就必须登记**，这件事只能靠扫描器守，靠记性守不住。
+  'mediaSOP'
 ];
 
 export const USER_ORDER = [
@@ -69,6 +80,9 @@ export const USER_ORDER = [
   'role',
   'state',
   'vibe',
+  // 精力/社交意愿（vibe.js，默认关）：和 vibe 同源同时机，说的是"有多少力气接话"。
+  // 紧贴 vibe：两段都是"此刻状态"，中间夹别的东西会被读成两件事。
+  'social',
   // 此刻的语气（voice-delivery.js）：紧跟 vibe —— 它就是"心情怎么说出口"，
   // 也是 send_voice 的 emotion 参数依据。被砍掉时语音会退回中性档，不影响正确性。
   'tone',
@@ -95,19 +109,43 @@ export const USER_ORDER = [
   'pushTask',
   // 旁路参考
   'style',
+  // 贴吧语料库（tieba-corpus.js）：跨群通用的"贴吧说话习惯"画像 + 例句。
+  // 紧跟 style —— 一个量"这个群的分量"，一个量"贴吧的节奏"，都是语感层。
+  'tiebaCorpus',
   'participation',
   // 口头禅：紧跟 style/participation —— 三件事都是"她该怎么说"，量完语感量重复。
   'phraseGuard',
+  // 自我节奏（self-rhythm.js）：量她自己最近的反问率/长条占比。
+  // 紧跟 phraseGuard —— 一个管用词、一个管句式，都在说"你刚才那样不对"，
+  // 中间夹别的东西模型只记得住后一段。
+  'selfRhythm',
   'memory',
   // 群级记忆（group-facts.js）：这个群是什么地方、有什么规矩、他们的梗。
   // 紧跟【记忆】—— 两段都在说"这里是什么语境"，一个按会话、一个按群本身。
   'groupFacts',
+  // 黑话参考（jargon.js，2026-11-04）：这批消息里出现的已知词条 + 释义。
+  // 紧跟 groupFacts：群印象说"这个群什么调性"，黑话参考说"这几个词大概是这个意思"，
+  // 两段合起来才是"看懂现在在聊什么"。它比 groupFacts 更容易被砍（纯锦上添花）。
+  'jargon',
   'facts',
   // 关系记忆（facts 里的 kind='relation'）：跨群、长期、覆盖式更新。
   // 排在 facts 之后：先"他是谁"，再"我们之间怎样"。
   'relation',
+  // 群友人格画像（member-profile.js）：MaiBot"心理学人格模型"的本地降维版。
+  // 排在 relation 之后：先"他是谁"、"我们什么关系"，再"他这人什么性子、该怎么火候"。
+  'memberProfile',
+  // 你跟他现在怎样（affinity.js）：一句定性说法，没有数字。
+  // 排在 memberProfile 之后 —— 三件事依次是"他是谁 → 他什么性子 → 你此刻怎么看他"。
+  'affinity',
+  // 顶用教训（promotion.js）：和 affinity 一样是"这一群里的关系经验"，
+  // 但它是稀疏的（只有攒够证据、人批过的那几条），砍了也不影响正确性。
+  'lessons',
   'diary',
   'stickers',
+  // 本轮事实账本（turn-facts.js，2026-10-31 降幻觉第二步）：这一分钟的发送额度还剩几条。
+  // 位置在 actionPlan 之前 —— 先告诉它"资源够不够"，再说"能做什么动作"。
+  // 只给群聊、只在额度紧（≤2 条）时出现；私聊永远是空段（私聊提示词一个字节都不许变）。
+  'turnFacts',
   // 本轮边界与语感（2026-10-22 生态调研：动作集 / 表达 / 条件扩展段）
   'actionPlan',
   // 按需工具（tool-scene.js）：哪些工具包没挂出来、要用就 load_tools。
@@ -135,18 +173,34 @@ export const SYSTEM_BUDGET = {
   security: 2000,
   tools: 6000,
   humanVoice: 2000,
+  // 【情绪】（2026-11-10）实测约 1100 字，×2 余量 = 2200。
+  // 不登记的话 quotaOf 兜底 4000，等于这段没有上限；被截断时最坏情况是"不过敏"那几条
+  // 被砍掉、只剩"要共情" —— 那正好会把她变成玻璃心，所以配额要留够。
+  emotion: 2200,
   speakOrNot: 1400,
   quoteAt: 700,
   identity: 1400,
   quality: 1100,
   memoryRules: 900,
   stickerRules: 2600,
-  voice: 1500,
+  // 语音段（2026-11-10 提到 2000）：加了情绪场景速查、文本随情绪变短、别念旁白、
+  // 音色缺档正常降级这几条之后实测 1526 字，1500 的老配额会**静默裁掉尾巴**（clipped 记录里能看到）。
+  // 这段是"语音怎么说才像人"的全部依据，被裁就等于白写，所以配额跟着实测走。
+  voice: 2000,
   scene: 4500,
   reportBan: 1300,
   commitment: 900,
   adminRules: 4000,
-  extensions: 2000
+  extensions: 2000,
+  // 技能 SOP（mediaSOP）：2026-11-16 实测 2724 字（规则从 9 条长到 13 条：找歌六源退让、
+  // 押后换原唱、不许要链接都写进去了），×1.2 余量 = 3200。
+  // ⚠️ 配额是**硬截断**：2026-11-16 实测配额还停在 2100 时，第 12 条「说停就真停」和
+  // 第 13 条「等待时间要说准」被整条裁掉了 —— 提示词里根本没有"别唱了要真取消"这条规矩，
+  // 表现成"嘴上答应不唱、队列里的歌照样发出来"。改媒体规则就同步看一眼这里。
+  // 不登记的话 quotaOf 兜底 4000，等于"这段没有上限"——那正是本文件第 ② 条纪律要防的。
+  // **刻意不进 EVICTION_ORDER**：它只在 2.3% 的轮次出现，且出现时就是"这轮要用唱歌/看视频"，
+  // 整段砍掉 = 白按需装载（模型会以为自己不会唱）。超总量时先砍别的，它只受单段配额钳制。
+  mediaSOP: 3200
 };
 
 export const USER_BUDGET = {
@@ -156,6 +210,8 @@ export const USER_BUDGET = {
   role: 8000,
   state: 800,
   vibe: 900,
+  // 精力/社交意愿最多两行（一档一句），300 字足够。
+  social: 300,
   talk: 600,
   // ⚠️ `past` / `pastSummary` / `digest` **刻意不在这里登记**：它们的上限在生产侧
   //    （store.pastState*MaxChars / pastSummary.maxChars / digest.maxChars），由 prompt.js 派生后覆盖进来。
@@ -169,14 +225,28 @@ export const USER_BUDGET = {
   taskContext: 3000,
   pushTask: 1500,
   style: 800,
+  // 贴吧语感：段头 + 3~4 条规则 + 最多 4 条例句 + 尾注，420 字够用且不至于变成台词本。
+  tiebaCorpus: 420,
   participation: 400,
   phraseGuard: 500,
+  // 自我节奏：段头 + 最多两条判定 + 尾注，实测 260 字上下，500 留余量。
+  selfRhythm: 500,
   memory: 3000,
   groupFacts: 700,
+  // 黑话参考（jargon.js）：段头两行 + 最多 4 条「词：释义」，每条释义截 60 字，700 字够。
+  jargon: 700,
   facts: 2000,
   relation: 300,
+  memberProfile: 300,
+  // 好感度只有一句话（「跟他挺熟了，说话可以随便点」这类），200 字足够。
+  affinity: 200,
+  // 顶用教训最多三条，每条一句（<50 字）+ 段头 + 尾注，400 字够用。
+  lessons: 400,
   diary: 1200,
   stickers: 2000,
+  // 本轮事实账本（turn-facts.js）：首轮只放"这一分钟还剩几条"，几百字上限足够。
+  // 它只在额度紧时出现，不是每轮都有；砍掉不会回错话，但会让"空跑一轮"的老毛病复发。
+  turnFacts: 400,
   actionPlan: 600,
   toolPacks: 400,
   expressions: 200,
@@ -205,13 +275,17 @@ export const NEVER_DROP = new Set([
  */
 export const EVICTION_ORDER = [
   // 再砍旁路参考（都能重算，下次还在）
-  'style', 'diary', 'stickers', 'participation',
+  'style', 'tiebaCorpus', 'diary', 'stickers', 'participation',
   // 往事摘要先于 recent 丢：它已经压过一轮且磁盘有原文，近期原文才是"接话"的依据
   // 时段摘要同理，且更safe —— 它的片键永久有效、磁盘上有原文，下次一轮就能重算。
   'pastSummary', 'digest',
   // 再砍历史与记忆（本次少一点，下次还能取回来的）
-  // groupFacts / relation 先于 facts：他本人的属性比"这个群的脾气"更不可替代
-  'past', 'memory', 'groupFacts', 'relation', 'facts', 'talk', 'tone', 'vibe',
+  // groupFacts / relation / memberProfile 先于 facts：他本人的属性比"这个群的脾气"更不可替代
+  // jargon 紧跟 groupFacts 之后砍：黑话参考是同档的"语境说明"，而且它是最纯的锦上添花
+  // （没它最多是把"典"读成"典型"，不至于说错话）。
+  'past', 'memory', 'groupFacts', 'jargon', 'relation', 'memberProfile', 'facts', 'talk', 'tone', 'vibe',
+  // lessons 排在 affinity 之后砍：好感度是每轮都在用的底色，教训是稀疏的补充。
+  'lessons',
   // 再砍一次性回执
   'taskContext', 'pushTask',
   // 再砍协议细则（humanVoice 在此：砍了只是"话少一点味道"，不影响正确性）
@@ -220,6 +294,10 @@ export const EVICTION_ORDER = [
   // 【这批没有叫你】先于 crowd 砍：crowd 是"怎么同时应付几拨人"的做法，这条只是背景说明。
   'notAddressed',
   'crowd',
+  // 本轮事实账本最后才砍（比 crowd 还晚）：它是"我到底发出去没有"的唯一真源，
+  // 砍掉它，模型就会回到"凭上下文猜自己说过什么"——那正是要治的病。
+  // 但也不能进 NEVER_DROP：额度紧张时它值几百字，不是非有不可。
+  'turnFacts',
   // 外来内容（顺序明确写在标题里，砍掉时提示词本身已说明优先级）
   'extensions', 'adminRules'
 ];

@@ -10,11 +10,15 @@
 //
 // 用法：
 //   node tools/build-meme-wiki.mjs                 # 用 _vendor 里的 memes.db 导出
-//   node tools/build-meme-wiki.mjs --db D:\x\memes.db
+//   node tools/build-meme-wiki.mjs --db D:\\x\\memes.db
 //   node tools/build-meme-wiki.mjs --check         # 只看现有导出是否可用，不写盘
 //
 // ⚠️ 别在服务运行中直接覆盖 wiki.json：node 里读了一半被换掉会解析失败。
 //    这里先写 .tmp 再 rename（和 json-store 的 writeJsonAtomic 同一套做法）。
+//
+// 词表来源（2026-11-07）：_vendor/memewiki/data/memes.db 已换成 dsh-memewiki 插件那份
+// （6792 条、带 aliases 列，补上了 YYDS 这类以前查不到的）。老快照 6668 条、无别名，已弃用。
+//   node tools/build-meme-wiki.mjs --db <别的库>   # 想换库时才用
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -40,6 +44,25 @@ function clip(s, n) {
   return t.length > n ? t.slice(0, n) : t;
 }
 
+/**
+ * 别名串 → 数组。
+ * 上游存的是逗号分隔（`暴漫,暴走漫畫,Rage comic`），但 cnmeme 自己偶尔也写「、」，
+ * 所以两种分隔符都认；去重、丢掉等于标题本身的项（那是重复，不是别名）。
+ */
+export function splitAliases(raw, title = '') {
+  const out = [];
+  const seen = new Set([String(title ?? '').trim().toLowerCase()]);
+  for (const part of String(raw ?? '').split(/[,，、]/)) {
+    const a = part.trim();
+    if (!a) continue;
+    const key = a.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(a);
+  }
+  return out;
+}
+
 /** memes.db → wiki 对象。字段与 meme-wiki.js 的 item 形状一一对应。 */
 export function rowsToWiki(rows, { builtAt = '', source = 'memes.db' } = {}) {
   const items = [];
@@ -55,15 +78,19 @@ export function rowsToWiki(rows, { builtAt = '', source = 'memes.db' } = {}) {
     if (!usage && !origin) usage = clip(r.other || r.summary, USAGE_MAX);
     if (!usage && !origin) continue;
 
-    items.push({
+    const item = {
       t: title,
       g: String(r.tags ?? '').split('、').map((x) => x.trim()).filter(Boolean),
       u: usage,
       o: origin
-    });
+    };
+    // 别名只在有值时才写：6792 条里只有 55 条有别名，空数组会把 JSON 撑大 100KB+。
+    const aliases = splitAliases(r.aliases, title);
+    if (aliases.length) item.a = aliases;
+    items.push(item);
   }
   return {
-    schema: 1,
+    schema: 2, // 2 = 词条多了可选的 a（别名）字段；1 的旧文件照旧能读
     built_at: builtAt,
     count: items.length,
     source,
@@ -86,7 +113,10 @@ async function readDb(dbPath) {
   // 只读打开、用完即关：Windows 上常驻句柄会把 memes.db 锁住（上游 1.5.2 踩过）。
   const db = new DatabaseSync(dbPath, { readOnly: true });
   try {
-    const rows = db.prepare('SELECT title, tags, usage, origin, other, summary FROM memes').all();
+    // aliases 列是 cnmeme 后加的：老库没有它，SELECT 会直接报错 —— 所以先探列。
+    const cols = new Set(db.prepare('PRAGMA table_info(memes)').all().map((c) => c.name));
+    const aliasCol = cols.has('aliases') ? 'aliases' : "'' AS aliases";
+    const rows = db.prepare(`SELECT title, tags, usage, origin, other, summary, ${aliasCol} FROM memes`).all();
     let builtAt = '';
     try {
       const meta = db.prepare('SELECT key, value FROM meta').all();
@@ -109,7 +139,8 @@ function writeAtomic(file, text) {
 
 function summarize(wiki) {
   const bytes = Buffer.byteLength(JSON.stringify(wiki));
-  return `${wiki.count} 条 · ${(bytes / 1024 / 1024).toFixed(2)}MB · 生成于 ${wiki.built_at || '未知'}`;
+  const aliasCount = wiki.items.filter((it) => Array.isArray(it.a) && it.a.length).length;
+  return `${wiki.count} 条（${aliasCount} 条带别名）· ${(bytes / 1024 / 1024).toFixed(2)}MB · 生成于 ${wiki.built_at || '未知'}`;
 }
 
 async function main() {

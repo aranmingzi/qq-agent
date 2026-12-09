@@ -347,9 +347,12 @@ refs:
   pass('OneBot WebSocket 已连接并取得登录信息', `self=${app.onebot.selfId}`);
 
   // ── 场景 1：消息触发运行，模型用工具发言 ──
+  // 2026-11-20（改 #1）：send_message 成功即收尾 —— 这一轮只会发 1 次模型请求。
+  // 以前这里还排了一条「（第一轮处理完毕）」，用来喂"发完话以后再问一次收尾"那一轮；
+  // 那条脚本现在永远不会被消费，留着会把后面所有场景的 script 索引整体错开一位
+  // （索引 = llm.state.requests.length，见本文件 mock 的 step 注释）。
   llm.state.script.push(
-    { delayMs: 400, toolCalls: [{ name: 'send_message', args: { messages: ['在的', '咋了 [CQ:at,qq=1]'] } }] },
-    { content: '（第一轮处理完毕）' }
+    { delayMs: 400, toolCalls: [{ name: 'send_message', args: { messages: ['在的', '咋了 [CQ:at,qq=1]'] } }] }
   );
   pushGroupMsg(111, '张三', '在吗？', 9001);
 
@@ -376,7 +379,12 @@ refs:
   pass('发送：分条 + 顺序 + CQ 转义正确');
 
   assert.ok(session1.status === 'done', `运行 1 状态应为 done，实际 ${session1.status}`);
-  assert.strictEqual(session1.usage.totalTokens, 250, 'usage 已累计两次调用（120+130）');
+  // 2026-11-20（改 #1）：发出去就等于说完 —— 只有一次模型调用（120），不再有 130 那笔收尾轮。
+  // 这条断言同时是"省一次往返"的守门人：它一旦回到 250，说明又有人在 send_message
+  // 之后多问了一遍模型（每次发言的延迟和 ~9.6K prompt tokens 都会跟着回来）。
+  assert.strictEqual(session1.usage.totalTokens, 120, '说完即收尾 → 只有一次调用（120），不该有收尾轮');
+  assert.strictEqual(llm.state.requests.length, 1, 'send_message 成功后不该再发第二次请求');
+  assert.strictEqual(session1.finishReason, 'sent', '结束原因应记为 sent（不是 provider 的 tool_calls）');
   assert.strictEqual(session1.sent.length, 2, '会话记录了 2 条已发送');
   assert.ok(session1.systemPrompt && session1.userPrompt, '会话记录含完整提示词');
   pass('会话记录：状态/用量/已发送/提示词留档完整', `totalTokens=${session1.usage.totalTokens}`);
@@ -424,9 +432,9 @@ refs:
   pass('白名单：群 999 被完全忽略');
 
   // ── 场景 4：引用消息解析 + reply 段 ──
+  // 改 #1 之后：send_message 成功即收尾 → 这一轮只有 1 次请求，末尾那条"ok"不再消费。
   llm.state.script.push(
-    { toolCalls: [{ name: 'send_message', args: { messages: ['收到'], replyToMessageId: 9001 } }] },
-    { content: 'ok' }
+    { toolCalls: [{ name: 'send_message', args: { messages: ['收到'], replyToMessageId: 9001 } }] }
   );
   onebotWs.push({
     post_type: 'message', message_type: 'group', group_id: 456, user_id: 113, self_id: 888,
@@ -443,14 +451,13 @@ refs:
   assert.strictEqual(send3.body.message[0].type, 'reply', '第一条带 reply 段');
   assert.strictEqual(send3.body.message[0].data.id, '9001');
   assert.strictEqual(send3.body.message[1].data.text, '收到');
-  const replyRunReq = llm.state.requests.at(-2);
+  const replyRunReq = llm.state.requests.at(-1);
   assert.ok(replyRunReq.messages[1].content.includes('[引用 被引用者：被引用的原话]'), '引用原文被解析进上下文');
   pass('引用解析与 reply 段发送正确');
 
   // ── 场景 5：记忆跨运行持久（无状态但记忆保留） ──
   llm.state.script.push(
-    { toolCalls: [{ name: 'memory_append', args: { category: 'activeTopic', content: '今晚吃什么' } }, { name: 'send_message', args: { messages: ['记下了'] } }] },
-    { content: 'ok' }
+    { toolCalls: [{ name: 'memory_append', args: { category: 'activeTopic', content: '今晚吃什么' } }, { name: 'send_message', args: { messages: ['记下了'] } }] }
   );
   pushGroupMsg(111, '张三', '帮我记一下今晚吃什么', 9004);
   const session5 = await waitSessionDone('帮我记一下');
@@ -503,6 +510,9 @@ refs:
   await sleep(80);
   llm.state.script.push(
     { toolCalls: [{ name: 'send_message', args: { messages: ['一条', '两条', '三条'] } }] },
+    // 这一场是"额度只剩 1 条"：三条里只发得出去一条、其余被省略，
+    // 但这里刻意保留第二条脚本 —— 说明这一轮到底几次请求不归本文件管，
+    // 只要发了话就该收尾（改 #1 的断言在场景 1，这里只管限频行为本身）。
     { content: 'ok' }
   );
   pushGroupMsg(111, '张三', '刷屏测试', 9007);
@@ -542,8 +552,7 @@ refs:
 
   // ── 场景 9：私聊 ──
   llm.state.script.push(
-    { toolCalls: [{ name: 'send_message', args: { messages: '私聊回复' } }] },
-    { content: 'ok' }
+    { toolCalls: [{ name: 'send_message', args: { messages: '私聊回复' } }] }
   );
   onebotWs.push({
     post_type: 'message', message_type: 'private', user_id: 777, self_id: 888,
@@ -691,8 +700,7 @@ refs:
   const reqsBeforeTrunc = llm.state.requests.length;
   llm.state.script.push(
     { content: null, finishReason: 'length', usage: { prompt_tokens: 9000, completion_tokens: 320, total_tokens: 9320 } },
-    { toolCalls: [{ name: 'send_message', args: { messages: '这题我给你写' } }] },
-    { content: 'ok' }
+    { toolCalls: [{ name: 'send_message', args: { messages: '这题我给你写' } }] }
   );
   pushGroupMsg(111, '张三', '帮我写个快速排序', 9400);
   const truncSession = await waitSessionDone('帮我写个快速排序');
@@ -1293,7 +1301,12 @@ refs:
   const rvcApi = (p) => `http://127.0.0.1:${cfg.server.port}${p}`;
   const rvcStatusRes = await (await fetch(rvcApi('/api/rvc'))).json();
   assert.ok(Array.isArray(rvcStatusRes.models), '/api/rvc 返回音色模型列表');
-  assert.ok(rvcStatusRes.models.some((m) => m.name === 'huahuo'), '模型列表包含花火音色');
+  // 别再断言具体某个角色的换声模型：2026-11-07 那次事故把 rvc/models 整个删空，
+  // 现在只有从训练残骸重建回来的 hutao（其余角色说话走 GPT-SoVITS 本音，不需要 RVC）。
+  // 这里只保证「列表能读出来、且读到的都是真的 .pth」——列表本身的接线才是这条用例的意图。
+  assert.ok(rvcStatusRes.models.length > 0, '模型列表非空');
+  assert.ok(rvcStatusRes.models.every((m) => m && m.name && /\.pth$/i.test(String(m.file || ''))),
+    '模型列表里每项都指向 .pth');
   assert.strictEqual(rvcStatusRes.enabled, false, '测试配置默认不启用音色转换');
   assert.strictEqual(typeof rvcStatusRes.running, 'boolean', '状态接口返回运行标志');
 

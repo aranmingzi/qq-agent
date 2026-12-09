@@ -71,6 +71,14 @@ await ok('runPowerShell 正常返回 stdout 和 status=0', async () => {
 
 // 核心用例：这是整个修复的理由。改成 spawnSync 这一条必然红。
 await ok('三条 PowerShell 能并发跑，且不冻住事件循环', async () => {
+  // 先量一条（同机、同脚本）。这台机器 powershell.exe 冷启动实测 1.9s，比写注释那台
+  // （884~1222ms）慢一倍 —— 固定的「elapsed < 2200ms」于是变成了"换台机器就红"的抽奖。
+  // 要钉的性质是**并发不串行**：三条并发的总耗时该接近一条，而不是三条相加。
+  // 串行（或退回 spawnSync）必然是 3 倍，异步并发约 1.3~1.5 倍，2 倍这条线正好卡在中间。
+  const tBase = Date.now();
+  await runPowerShell('Start-Sleep -Milliseconds 300; Write-Output base');
+  const one = Date.now() - tBase;
+
   const sampler = startSampler();
   const t0 = Date.now();
   const results = await Promise.all([
@@ -82,8 +90,10 @@ await ok('三条 PowerShell 能并发跑，且不冻住事件循环', async () =
   const { max } = sampler.stop();
 
   assertEqual(results.map((r) => r.stdout.trim()), ['one', 'two', 'three'], '三条都要拿到输出');
-  // 串行的话：3 × (启动 ~900ms + 睡 300ms) ≈ 3600ms。并发只付一次启动 + 一次睡眠。
-  assert(elapsed < 2200, `三条并发应明显快于串行，实际 ${elapsed}ms`);
+  assert(
+    elapsed < one * 2,
+    `三条并发应接近单条的耗时（单条 ${one}ms，三条并发 ${elapsed}ms）—— 串行会是约 ${one * 3}ms`
+  );
   // 真正的判据。spawnSync 会留下一个约 1200~3600ms 的坑。
   // 200ms 以上的停顿在这台机器上只来自进程启动抢 CPU，不是阻塞。
   assert(max < 600, `事件循环被冻住 ${max}ms —— 很可能又退回 spawnSync 了`);

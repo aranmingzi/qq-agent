@@ -29,12 +29,11 @@ export function EmptyState({
     >
       <div
         className={cn(
-          'relative mb-4 flex items-center justify-center rounded-xl border border-border bg-surface text-muted shadow-card',
+          'relative mb-4 flex items-center justify-center rounded-full border border-border bg-surface text-muted',
           compact ? 'h-10 w-10' : 'h-12 w-12',
         )}
         aria-hidden="true"
       >
-        <div className="absolute inset-0 rounded-xl bg-dots opacity-40" />
         <Icon className={cn('relative', compact ? 'h-[18px] w-[18px]' : 'h-5 w-5')} />
       </div>
       <p className={cn('font-medium text-foreground', compact ? 'text-[13px]' : 'text-sm')}>

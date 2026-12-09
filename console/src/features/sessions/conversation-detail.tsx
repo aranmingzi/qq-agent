@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { memo, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   ArrowLeft,
@@ -26,12 +26,14 @@ import {
 } from '@/lib/format';
 import { sessionToText } from '@/lib/session-text';
 import { cn } from '@/lib/utils';
+import { useGlobalPrivacy } from '@/providers/privacy-provider';
 import { useToast } from '@/providers/toast-provider';
 import { StatusBadge } from '@/components/status-badge';
 import { MoodBadge } from '@/components/mood-badge';
 import { CopyButton } from '@/components/copy-button';
 import { EmptyState } from '@/components/empty-state';
 import { QqMessageText } from '@/components/qq-message-text';
+import { SensitiveText } from '@/components/sensitive-text';
 import { Button } from '@/components/ui/button';
 import { Skeleton } from '@/components/ui/skeleton';
 import { ConfirmDialog } from '@/components/ui/dialog';
@@ -53,6 +55,48 @@ interface ConversationDetailProps {
   onBack: () => void;
   onRetry: () => void;
   onResetMood: () => Promise<boolean>;
+}
+
+// P2-2（2026-10-31）：预算结算快照。只在上限命中时出声 —— 没事发生时不该有一块"正常"占着版面
+// （同 describeBudget 的纪律：只在有内容时说话）。
+const PromptBudgetHint = memo(function PromptBudgetHint({
+  budget,
+}: {
+  budget?: SessionDetail['promptBudget'];
+}) {
+  if (!budget) return null;
+  const parts: string[] = [];
+  for (const layer of [budget.system, budget.user]) {
+    for (const d of layer?.dropped ?? []) parts.push(`${d.name} 被省略（${d.reason}）`);
+    for (const c of layer?.clipped ?? []) parts.push(`${c.name} 截断 -${c.clipped} 字`);
+  }
+  const past = budget.past;
+  if (past?.count != null) {
+    parts.push(`往事 ${past.count} 条（保护 ${past.protectKept ?? 0} · 折叠 ${past.folded ?? 0} · 丢弃 ${past.dropped ?? 0}）`);
+  }
+  const over = budget.system?.over || budget.user?.over;
+  if (parts.length === 0 && !over) return null;
+  return (
+    <div className={cn('mt-2 rounded-md border px-2.5 py-1.5 text-[11px] leading-5',
+      over ? 'border-warning/40 bg-warning-soft text-warning'
+        : 'border-border/70 bg-surface-muted/60 text-muted')}>
+      {over ? <span className="font-medium">预算超限且无可淘汰段（需调小某段或提高 totalMax）</span> : null}
+      {over && parts.length > 0 ? '；' : null}
+      {parts.join('；')}
+    </div>
+  );
+});
+function SensitiveMessageBlock({ text }: { text: string }) {
+  const { enabled } = useGlobalPrivacy();
+  if (enabled) {
+    return <SensitiveText value={text} mode="message" className="text-[13px] leading-6" />;
+  }
+  return (
+    <QqMessageText
+      className="whitespace-pre-wrap break-words text-[13px] leading-6 text-foreground"
+      text={text}
+    />
+  );
 }
 
 function DetailSkeleton() {
@@ -94,7 +138,7 @@ function MetaItem({
 }) {
   return (
     <div className="min-w-[88px]">
-      <p className="text-[10px] font-medium uppercase tracking-[0.1em] text-muted">{label}</p>
+      <p className="text-[11px] text-muted">{label}</p>
       <p
         className={cn(
           'mt-0.5 text-[12.5px] font-medium tabular-nums text-foreground',
@@ -107,7 +151,91 @@ function MetaItem({
   );
 }
 
-export function ConversationDetail({
+/**
+ * 消息流里的一步。单独抽出来 memo 化：详情页每 1.5 秒轮询一次，
+ * 新数据通常只多了最后一条 —— 这些已经渲染过的步骤不该跟着重画
+ * （每次重画都要跑 markdown 段落、复制按钮、工具卡片折叠状态）。
+ */
+const TimelineItem = memo(function TimelineItem({
+  item,
+}: {
+  item: SessionDetail['messages'][number];
+}) {
+  if (item.kind === 'tool') {
+    return (
+      <div className="relative pl-7">
+        <span className="absolute left-0 top-2 z-10 flex h-[19px] w-[19px] items-center justify-center rounded-full border border-border bg-surface text-muted">
+          <Wrench className="h-2.5 w-2.5" aria-hidden="true" />
+        </span>
+        <ToolCallCard toolCall={item.toolCall} />
+      </div>
+    );
+  }
+  if (item.kind === 'tool-images') {
+    return (
+      <div className="relative pl-7">
+        <span className="absolute left-0 top-2 z-10 flex h-[19px] w-[19px] items-center justify-center rounded-full border border-border bg-surface text-muted">
+          <Sparkles className="h-2.5 w-2.5" aria-hidden="true" />
+        </span>
+        <div className="rounded-lg border border-border bg-surface px-3.5 py-2.5 text-[12px] text-muted shadow-card">
+          <span className="font-mono text-[11px] text-foreground">{item.tool}</span>
+          <span className="ml-2">→ {item.count} 张图片已作为图像输入注入模型</span>
+        </div>
+      </div>
+    );
+  }
+  return (
+    <div className="relative pl-7">
+      <span className="absolute left-0 top-2 z-10 flex h-[19px] w-[19px] items-center justify-center rounded-full border border-border bg-surface text-muted">
+        <Brain className="h-2.5 w-2.5" aria-hidden="true" />
+      </span>
+      <div className="rounded-lg border border-border/70 bg-surface-muted/55 px-3.5 py-3">
+        <div className="mb-1 flex items-center gap-2">
+          <span className="text-[11px] text-muted">
+            模型思考 · 不发送
+          </span>
+          <CopyButton
+            text={item.content}
+            iconOnly
+            size="icon-sm"
+            label="复制思考内容"
+            className="ml-auto h-6 w-6 text-muted"
+          />
+        </div>
+        <p className="whitespace-pre-wrap break-words text-[12.5px] leading-6 text-muted">
+          <SensitiveText value={item.content} mode="message" />
+        </p>
+      </div>
+    </div>
+  );
+});
+
+const SentItem = memo(function SentItem({ sent }: { sent: SessionDetail['sent'][number] }) {
+  return (
+    <div className="relative pl-7">
+      <span className="absolute left-0 top-2 z-10 flex h-[19px] w-[19px] items-center justify-center rounded-full border border-foreground/15 bg-primary-soft text-foreground">
+        <Send className="h-2.5 w-2.5" aria-hidden="true" />
+      </span>
+      <div className="rounded-xl border border-accent/20 bg-accent-soft/55 px-3.5 py-3">
+        <div className="mb-1 flex items-center gap-2">
+          <span className="text-[11px] font-medium text-accent">
+            已发送到 QQ{sent.at ? ` · ${sent.at}` : ''}
+          </span>
+          <CopyButton
+            text={sent.text}
+            iconOnly
+            size="icon-sm"
+            label="复制已发送消息"
+            className="ml-auto h-6 w-6 text-accent/70"
+          />
+        </div>
+        <SensitiveMessageBlock text={sent.text} />
+      </div>
+    </div>
+  );
+});
+
+export const ConversationDetail = memo(function ConversationDetail({
   summary,
   detail,
   phase,
@@ -121,6 +249,22 @@ export function ConversationDetail({
   const toast = useToast();
   const [resetOpen, setResetOpen] = useState(false);
   const [resetPending, setResetPending] = useState(false);
+
+  // 这两个派生值以前每次渲染都重算：messages 可能有几百条，
+  // 而「工具轮数」和 messages 一样是只随 detail 变的东西。
+  const toolCount = useMemo(
+    () => detail?.messages.reduce((n, item) => (item.kind === 'tool' ? n + 1 : n), 0) ?? 0,
+    [detail],
+  );
+  const duration = useMemo(
+    () =>
+      !detail
+        ? '—'
+        : detail.status === 'running'
+          ? '进行中'
+          : formatDuration(detail.startedAt, detail.endedAt),
+    [detail],
+  );
 
   if (!summary && !detail && phase !== 'loading') {
     return (
@@ -151,8 +295,6 @@ export function ConversationDetail({
   }
 
   const isGroup = detail.chatKey.startsWith('group:');
-  const duration = detail.status === 'running' ? '进行中' : formatDuration(detail.startedAt, detail.endedAt);
-  const toolCount = detail.messages.filter((item) => item.kind === 'tool').length;
 
   const handleReset = async () => {
     setResetPending(true);
@@ -209,7 +351,11 @@ export function ConversationDetail({
                   className="truncate text-[18px] font-semibold leading-7 tracking-[-0.02em] text-foreground"
                   data-testid="session-title"
                 >
-                  {detail.chatName}
+                  <SensitiveText
+                    value={detail.chatName}
+                    stableKey={detail.chatKey}
+                    kind={isGroup ? 'group' : 'friend'}
+                  />
                 </h2>
                 <StatusBadge status={detail.status} />
                 <MoodBadge mood={detail.mood} />
@@ -218,7 +364,7 @@ export function ConversationDetail({
                 <span className="inline-flex min-w-0 items-center gap-1.5">
                   <span className="shrink-0 text-muted/80">触发</span>
                   <span className="max-w-[520px] truncate text-foreground/85">
-                    {detail.triggerSummary || '—'}
+                    <SensitiveText value={detail.triggerSummary || '—'} mode="message" />
                   </span>
                 </span>
                 <span className="inline-flex items-center gap-1">
@@ -341,11 +487,8 @@ export function ConversationDetail({
                 />
               ) : null}
             </div>
-            <div className="rounded-lg border border-border bg-surface px-3.5 py-3 shadow-card">
-              <QqMessageText
-                className="whitespace-pre-wrap break-words text-[13px] leading-6 text-foreground"
-                text={detail.triggerText || detail.triggerSummary || '—'}
-              />
+            <div className="rounded-xl border border-border bg-surface px-3.5 py-3 shadow-card">
+              <SensitiveMessageBlock text={detail.triggerText || detail.triggerSummary || '—'} />
               {detail.userPrompt ? (
                 <details className="group mt-2 border-t border-border/70 pt-2">
                   <summary className="focus-ring flex cursor-pointer list-none items-center gap-1 rounded text-[11px] text-muted transition-colors hover:text-foreground">
@@ -360,6 +503,7 @@ export function ConversationDetail({
                   <pre className="scrollbar-thin mt-2 max-h-72 overflow-auto whitespace-pre-wrap break-words rounded-md bg-surface-muted px-3 py-2.5 font-mono text-[11px] leading-5 text-muted">
                     {detail.userPrompt}
                   </pre>
+                  <PromptBudgetHint budget={detail.promptBudget} />
                 </details>
               ) : null}
             </div>
@@ -414,81 +558,12 @@ export function ConversationDetail({
 
             {detail.messages.length || detail.sent.length ? (
               <div className="relative space-y-3.5 before:absolute before:bottom-2 before:left-[9px] before:top-2 before:w-px before:bg-border">
-                {detail.messages.map((item, index) => {
-                  if (item.kind === 'tool') {
-                    return (
-                      <div key={`tool-${index}`} className="relative pl-7">
-                        <span className="absolute left-0 top-2 z-10 flex h-[19px] w-[19px] items-center justify-center rounded-full border border-border bg-surface text-muted">
-                          <Wrench className="h-2.5 w-2.5" aria-hidden="true" />
-                        </span>
-                        <ToolCallCard toolCall={item.toolCall} />
-                      </div>
-                    );
-                  }
-                  if (item.kind === 'tool-images') {
-                    return (
-                      <div key={`images-${index}`} className="relative pl-7">
-                        <span className="absolute left-0 top-2 z-10 flex h-[19px] w-[19px] items-center justify-center rounded-full border border-border bg-surface text-muted">
-                          <Sparkles className="h-2.5 w-2.5" aria-hidden="true" />
-                        </span>
-                        <div className="rounded-lg border border-border bg-surface px-3.5 py-2.5 text-[12px] text-muted shadow-card">
-                          <span className="font-mono text-[11px] text-foreground">
-                            {item.tool}
-                          </span>
-                          <span className="ml-2">→ {item.count} 张图片已作为图像输入注入模型</span>
-                        </div>
-                      </div>
-                    );
-                  }
-                  return (
-                    <div key={`assistant-${index}`} className="relative pl-7">
-                      <span className="absolute left-0 top-2 z-10 flex h-[19px] w-[19px] items-center justify-center rounded-full border border-border bg-surface text-muted">
-                        <Brain className="h-2.5 w-2.5" aria-hidden="true" />
-                      </span>
-                      <div className="rounded-lg border border-border/70 bg-surface-muted/55 px-3.5 py-3">
-                        <div className="mb-1 flex items-center gap-2">
-                          <span className="text-[10px] font-medium uppercase tracking-[0.09em] text-muted">
-                            模型思考 · 不发送
-                          </span>
-                          <CopyButton
-                            text={item.content}
-                            iconOnly
-                            size="icon-sm"
-                            label="复制思考内容"
-                            className="ml-auto h-6 w-6 text-muted"
-                          />
-                        </div>
-                        <p className="whitespace-pre-wrap break-words text-[12.5px] leading-6 text-muted">
-                          {item.content}
-                        </p>
-                      </div>
-                    </div>
-                  );
-                })}
+                {detail.messages.map((item, index) => (
+                  <TimelineItem key={`m-${index}`} item={item} />
+                ))}
 
                 {detail.sent.map((sent, index) => (
-                  <div key={`sent-${index}`} className="relative pl-7">
-                    <span className="absolute left-0 top-2 z-10 flex h-[19px] w-[19px] items-center justify-center rounded-full border border-primary/20 bg-primary-soft text-primary">
-                      <Send className="h-2.5 w-2.5" aria-hidden="true" />
-                    </span>
-                    <div className="rounded-lg border border-primary/15 bg-primary-soft/55 px-3.5 py-3">
-                      <div className="mb-1 flex items-center gap-2">
-                        <span className="text-[10px] font-medium uppercase tracking-[0.09em] text-primary/80">
-                          已发送到 QQ{sent.at ? ` · ${sent.at}` : ''}
-                        </span>
-                        <CopyButton
-                          text={sent.text}
-                          iconOnly
-                          size="icon-sm"
-                          label="复制已发送消息"
-                          className="ml-auto h-6 w-6 text-primary/70"
-                        />
-                      </div>
-                      <p className="whitespace-pre-wrap break-words text-[13px] leading-6 text-foreground">
-                        {sent.text}
-                      </p>
-                    </div>
-                  </div>
+                  <SentItem key={`sent-${index}`} sent={sent} />
                 ))}
               </div>
             ) : detail.status === 'running' ? (
@@ -554,4 +629,4 @@ export function ConversationDetail({
       />
     </div>
   );
-}
+});

@@ -18,13 +18,19 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
-import { ROOT, DATA_DIR } from './config.js';
+import { DATA_DIR, ENGINE_ROOT } from './config.js';
 
 const CLEAN_DIR = path.join(DATA_DIR, 'playlist', 'tmp');
 
 const FFMPEG_CANDIDATES = [
   process.env.FFMPEG_PATH,
-  path.join(ROOT, 'gpt-sovits-app', 'GPT-SoVITS-v2pro-20250604', 'runtime', 'ffmpeg.exe'),
+  // ★ 引擎自带的这份在 bin/ 下，且带 libmp3lame —— 转码点歌台缓存必须用它。
+  //   原来只找了 runtime/ffmpeg.exe（该文件根本不存在），于是落到系统里
+  //   ACLOS 录制器那份精简 ffmpeg，它只有 mp3_mf 没有 libmp3lame，
+  //   所有 B站缓存转 mp3 一律报 Unknown encoder 'libmp3lame'（2026-11-16 实测）。
+  path.join(ENGINE_ROOT, 'gpt-sovits-app', 'GPT-SoVITS-v2pro-20250604', 'bin', 'ffmpeg.exe'),
+  path.join(ENGINE_ROOT, 'gpt-sovits-app', 'GPT-SoVITS-v2pro-20250604', 'runtime', 'ffmpeg.exe'),
+  path.join(ENGINE_ROOT, 'bin', 'ffmpeg.exe'),
   'C:\\Program Files (x86)\\ACLOS\\Cross\\recorder-release\\ffmpeg.exe',
   'ffmpeg',
 ];
@@ -57,12 +63,12 @@ export function resolveFfprobe() {
 }
 
 /** 跑一个子进程，收全 stdout/stderr。失败不抛，由调用方按 code 判断。 */
-export function runProc(cmd, args, { timeoutMs = 180000, cwd = undefined } = {}) {
+export function runProc(cmd, args, { timeoutMs = 180000, cwd = undefined, env = undefined } = {}) {
   return new Promise((resolve) => {
     if (!cmd) return resolve({ code: -1, stdout: '', stderr: '找不到可执行文件' });
     let child;
     try {
-      child = spawn(cmd, args, { windowsHide: true, cwd });
+      child = spawn(cmd, args, { windowsHide: true, cwd, env: env || process.env });
     } catch (error) {
       return resolve({ code: -1, stdout: '', stderr: String(error?.message ?? error) });
     }
@@ -88,6 +94,55 @@ export function runProc(cmd, args, { timeoutMs = 180000, cwd = undefined } = {})
       clearTimeout(timer);
       resolve({ code: code ?? -1, stdout, stderr });
     });
+  });
+}
+
+/**
+ * 跑 ffmpeg 并把输出「经管道」落到 outPath。
+ *
+ * 为什么要走管道而不是让 ffmpeg 直接写文件
+ * ----------------------------------------
+ * 这台机器上 ffmpeg 子进程写 data/playlist/audio、cache、songs/raw、dsh-work 一律
+ * `Permission denied`，写 C:\QQAgent 根目录和 gpt-sovits-app\ 却正常 —— 是宿主对子进程
+ * 写路径的限制，跟 Node 自己的写权限无关（Node writeFileSync 到同样的目录一路通）。
+ * 让 ffmpeg 吐到 stdout、Node 落盘，就绕开了整类「某个目录子进程写不进去」的问题，
+ * 也不依赖给 ffmpeg 单独授权。2026-11-16 实测：直接写 3 个目录全失败，管道方式全部成功。
+ *
+ * @returns {Promise<{code:number, bytes:number, stderr:string}>}
+ */
+export async function runProcToFile(cmd, args, outPath, { timeoutMs = 600000, cwd = undefined, env = undefined } = {}) {
+  return new Promise((resolve) => {
+    if (!cmd) return resolve({ code: -1, bytes: 0, stderr: '找不到可执行文件' });
+    const chunks = [];
+    let stderr = '';
+    let settled = false;
+    let child;
+    const done = (code) => {
+      if (settled) return;
+      settled = true;
+      try { clearTimeout(timer); } catch { /* ignore */ }
+      if (code !== 0) return resolve({ code, bytes: 0, stderr });
+      try {
+        fs.writeFileSync(outPath, Buffer.concat(chunks));
+        resolve({ code: 0, bytes: chunks.reduce((n, b) => n + b.length, 0), stderr });
+      } catch (error) {
+        resolve({ code: -3, bytes: 0, stderr: `${stderr}\n[落盘失败] ${error?.message ?? error}` });
+      }
+    };
+    try {
+      child = spawn(cmd, args, { windowsHide: true, cwd, env: env || process.env });
+    } catch (error) {
+      return resolve({ code: -1, bytes: 0, stderr: String(error?.message ?? error) });
+    }
+    const timer = setTimeout(() => {
+      try { child.kill('SIGKILL'); } catch { /* ignore */ }
+      resolve({ code: -2, bytes: 0, stderr: stderr + '\n[超时]' });
+      settled = true;
+    }, Math.max(5000, Number(timeoutMs) || 600000));
+    child.stdout?.on('data', (b) => chunks.push(b));
+    child.stderr?.on('data', (b) => { stderr += b.toString(); if (stderr.length > 100000) stderr = stderr.slice(-50000); });
+    child.on('error', (error) => resolve({ code: -1, bytes: 0, stderr: String(error?.message ?? error) }));
+    child.on('close', (code) => done(code ?? -1));
   });
 }
 

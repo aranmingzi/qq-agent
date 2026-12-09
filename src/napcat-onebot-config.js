@@ -18,6 +18,7 @@
 //       解析失败的文件绝不动；已经对了就不写盘（幂等）。
 import fs from 'node:fs';
 import path from 'node:path';
+import { writeJsonAtomic } from './atomic-write.js';
 
 export const HTTP_SERVER_NAME = 'QQAgent HTTP';
 export const WS_SERVER_NAME = 'QQAgent WebSocket';
@@ -31,9 +32,11 @@ function readJson(file) {
 }
 
 function writeJson(file, data) {
-  const tmp = file + '.' + process.pid + '.tmp';
-  fs.writeFileSync(tmp, JSON.stringify(data, null, 2), 'utf8');
-  fs.renameSync(tmp, file);
+  // P0-3：改用唯一实现。这是 17 份手写里唯一"每个调用点前面都已经 copyFileSync
+  // 备份了一份 .bak-<stamp>"的文件，所以删除目标再重试在这里是安全的 ——
+  // 但"安全"不等于"该写在两处"，统一交给 atomic-write 之后，
+  // 备份策略留在这个文件（它知道 NapCat 的配置语义），写盘细节不在。
+  writeJsonAtomic(file, data);
 }
 
 function backup(file, stamp) {
@@ -44,6 +47,53 @@ function backup(file, stamp) {
   } catch {
     return '';
   }
+}
+
+/**
+ * 只留最近 N 份 `.bak-*`，其余删掉。
+ *
+ * 为什么需要：端口对齐/补全是**每次启动都会跑**的幂等检查，只要端口漂过一次，
+ * 之后每一轮改动都要留一份备份。本机实测 snowluma/config 累积了 3126 份
+ * （14MB，目录里 3135 个文件），readdir 和杀毒软件的文件遍历都跟着变慢，
+ * 而"上一次的配置长什么样"只看最近几份就够了。
+ *
+ * 只删自家命名（`<原名>.bak-<时间戳>`），不碰任何正身、不碰别的程序的文件。
+ * @returns {number} 删掉的份数
+ */
+export function pruneBackups(configDir, { keep = 5 } = {}) {
+  let removed = 0;
+  const keepN = Math.max(1, Number(keep) || 5);
+  let names = [];
+  try {
+    names = fs.readdirSync(configDir);
+  } catch {
+    return 0;
+  }
+  // 按"原文件名"分组：onebot11.json.bak-<stamp> 的 base 是 onebot11.json
+  const groups = new Map();
+  for (const name of names) {
+    const idx = name.indexOf('.bak-');
+    if (idx <= 0) continue;
+    const base = name.slice(0, idx);
+    const stamp = name.slice(idx + 5);
+    if (!stamp) continue;
+    if (!groups.has(base)) groups.set(base, []);
+    groups.get(base).push({ name, stamp });
+  }
+  for (const list of groups.values()) {
+    if (list.length <= keepN) continue;
+    // 时间戳是 ISO 截断（2026-11-10T11-09-34），字典序即时间序
+    list.sort((a, b) => (a.stamp < b.stamp ? 1 : a.stamp > b.stamp ? -1 : 0));
+    for (const item of list.slice(keepN)) {
+      try {
+        fs.unlinkSync(path.join(configDir, item.name));
+        removed += 1;
+      } catch {
+        /* 被占用 / 已删：下一轮再说 */
+      }
+    }
+  }
+  return removed;
 }
 
 function httpEntry(port, token) {
@@ -213,5 +263,8 @@ export function ensureOnebotConfigs(dir, { httpPort = 3000, wsPort = 3001, token
     else if (c.action === 'skip-unparsable') log('[OneBot 配置] ' + c.file + ' 解析失败（可能正在编辑），未改动');
     else if (c.action === 'skip-foreign') log('[OneBot 配置] ' + c.file + ' 是你自己改过的（' + c.note + '），未改动');
   }
+  // 备份瘦身：每次启动都会跑这段幂等检查，历史备份不清就会无限增长（本机曾到 3126 份）。
+  const pruned = pruneBackups(configDir, { keep: 5 });
+  if (pruned > 0) log('[OneBot 配置] 已清理 ' + pruned + ' 份过期的 .bak- 备份（每份配置只留最近 5 份）');
   return { ok: true, configDir, changes };
 }

@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import { PageHeader } from '@/components/page-header';
 import { SectionCard } from '@/components/section-card';
+import { SensitiveText } from '@/components/sensitive-text';
 import { Button } from '@/components/ui/button';
 import {
   Select,
@@ -122,16 +123,21 @@ export function VoiceCallPage() {
   // 现在电平写进 ref，由 requestAnimationFrame 直接改 DOM 的 transform，
   // React 在整个通话期间一次都不用为它渲染。
   const barRef = useRef<HTMLDivElement | null>(null);
+  const orbRef = useRef<HTMLDivElement | null>(null);
   const levelRef = useRef(0);
   const rafRef = useRef<number | null>(null);
 
   const paintLevel = useCallback(() => {
     rafRef.current = null;
-    const node = barRef.current;
-    if (!node) return;
-    // 阈值 0.012 是 VAD 的判定线，乘 25 让它落在条子中段，再夹到 0~1。
     const ratio = Math.min(1, Math.max(0, levelRef.current * 25));
-    node.style.transform = `scaleX(${ratio.toFixed(3)})`;
+    if (barRef.current) {
+      barRef.current.style.transform = `scaleX(${ratio.toFixed(3)})`;
+    }
+    if (orbRef.current) {
+      const scale = 1 + ratio * 0.24;
+      orbRef.current.style.transform = `scale(${scale.toFixed(3)})`;
+      orbRef.current.style.opacity = (0.28 + ratio * 0.55).toFixed(3);
+    }
   }, []);
 
   const onLevel = useCallback(
@@ -320,6 +326,10 @@ export function VoiceCallPage() {
       callRef.current = null;
       levelRef.current = 0;
       if (barRef.current) barRef.current.style.transform = 'scaleX(0)';
+      if (orbRef.current) {
+        orbRef.current.style.transform = 'scale(1)';
+        orbRef.current.style.opacity = '0.28';
+      }
       setBusy(false);
       setState('closed');
       setElapsed(0);
@@ -343,22 +353,28 @@ export function VoiceCallPage() {
     Math.floor((elapsed % 60000) / 1000),
   ).padStart(2, '0')}`;
 
+  const activeOutputLabel = useMemo(() => {
+    if (!outputId) return '系统默认扬声器';
+    return outputs.find((item) => item.deviceId === outputId)?.label || '已选输出设备';
+  }, [outputId, outputs]);
+
   return (
-    <div className="flex flex-col gap-5">
+    <div className="scrollbar-thin h-full overflow-y-auto px-4 py-5 lg:px-8 lg:py-7">
+      <div className="mx-auto flex max-w-5xl flex-col gap-5 animate-slide-up">
       <PageHeader
-        eyebrow="运行"
+        eyebrow="通话与声音"
         title="语音通话"
-        description="自动断句、自动听懂、用你的人设音色回话。它说话时你开口就会被打断。"
+        description="打开就能像打电话一样和 TA 聊天：自动断句、自动听懂、用角色本音回复，随时可以开口抢话。"
         actions={
           <Button variant="outline" size="sm" onClick={() => void refreshStatus()} disabled={busy}>
             <RefreshCw className="h-3.5 w-3.5" />
-            刷新
+            刷新状态
           </Button>
         }
       />
 
       {statusError || blocked.length ? (
-        <div className="flex items-start gap-2 rounded-lg border border-warning/30 bg-warning-soft px-4 py-3 text-[12.5px] leading-5 text-warning">
+        <div className="flex items-start gap-2 rounded-xl border border-warning/30 bg-warning-soft px-4 py-3 text-[12.5px] leading-5 text-warning">
           <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
           <div className="min-w-0">
             {statusError ? <p>拿不到通话状态：{statusError}</p> : null}
@@ -370,44 +386,80 @@ export function VoiceCallPage() {
       ) : null}
 
       {error ? (
-        <div className="flex items-start gap-2 rounded-lg border border-danger/30 bg-danger-soft px-4 py-3 text-[12.5px] leading-5 text-danger">
+        <div className="flex items-start gap-2 rounded-xl border border-danger/30 bg-danger-soft px-4 py-3 text-[12.5px] leading-5 text-danger">
           <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
           <span className="min-w-0">{error}</span>
         </div>
       ) : null}
 
-      <div className="grid gap-5 xl:grid-cols-[minmax(0,1fr)_minmax(320px,420px)] xl:items-start">
-        {/* ── 通话台 ──────────────────────────────────────────────── */}
-        <SectionCard title="通话台" icon={PhoneCall} contentClassName="p-0">
-          <div className="flex flex-col items-center gap-7 px-5 py-10">
-            <div className="flex flex-col items-center gap-2.5">
-              <div className="flex items-baseline gap-2.5">
-                <span className={`h-2 w-2 rounded-full ${STATE_DOT[state]}`} aria-hidden="true" />
-                <span className="text-[17px] font-medium tracking-[-0.01em] text-foreground">
-                  {STATE_TEXT[state]}
-                </span>
-                {inCall ? (
-                  <span className="text-[13px] tabular-nums text-muted">{clock}</span>
-                ) : null}
-              </div>
-              <p className="max-w-sm text-center text-[12.5px] leading-5 text-muted">
-                {STATE_HINT[state]}
-              </p>
+      <div className="grid gap-5 xl:grid-cols-[minmax(0,1fr)_minmax(330px,420px)] xl:items-stretch">
+        {/* ── 伴侣声波通话舞台 ──────────────────────────────────────── */}
+        <section className="companion-aura flex flex-col items-center justify-center rounded-2xl border border-border bg-surface px-6 py-10 shadow-card">
+          {/* 音频响应呼吸光环（由 rAF 直接驱动 transform，通话全程 0 次额外 React 重渲染） */}
+          <div className="relative flex h-32 w-32 items-center justify-center">
+            <div
+              ref={orbRef}
+              className={`absolute inset-0 rounded-full transition-colors duration-300 ${
+                state === 'speaking'
+                  ? 'bg-accent/35'
+                  : state === 'listening'
+                    ? 'bg-success/30'
+                    : state === 'thinking' || state === 'transcribing'
+                      ? 'bg-accent/25 animate-breathe'
+                      : 'bg-surface-muted'
+              }`}
+              style={{ transform: 'scale(1)', opacity: 0.28 }}
+              aria-hidden="true"
+            />
+            <div
+              className={`relative flex h-20 w-20 items-center justify-center rounded-full border shadow-card transition-colors duration-200 ${
+                inCall
+                  ? 'border-accent/35 bg-surface text-accent'
+                  : 'border-border bg-surface text-muted'
+              }`}
+            >
+              {state === 'speaking' ? (
+                <Volume2 className="h-8 w-8 animate-pulse" />
+              ) : inCall ? (
+                <Mic className="h-8 w-8" />
+              ) : (
+                <PhoneCall className="h-7 w-7" />
+              )}
             </div>
+          </div>
 
-            {/* 电平：一条 192px 的细线。它是「麦克风到底有没有在收音」的唯一证据，
-                没有它，用户分不清"没开麦"和"没识别"。没有边框、没有背景框，
-                因为它不需要被看见，只需要被读到。 */}
-            <div className="relative h-[3px] w-48 overflow-hidden rounded-full bg-surface-muted">
-              <div
-                ref={barRef}
-                className="h-full w-full origin-left rounded-full bg-success"
-                style={{ transform: 'scaleX(0)' }}
-              />
+          <div className="mt-5 flex flex-col items-center gap-2">
+            <div className="flex items-baseline gap-2.5">
+              <span className={`h-2 w-2 rounded-full ${STATE_DOT[state]}`} aria-hidden="true" />
+              <span className="text-[18px] font-semibold tracking-[-0.01em] text-foreground">
+                {STATE_TEXT[state]}
+              </span>
+              {inCall ? (
+                <span className="font-mono text-[13px] tabular-nums text-muted">{clock}</span>
+              ) : null}
             </div>
+            <p className="max-w-sm text-center text-[13px] leading-5 text-muted">
+              {STATE_HINT[state]}
+            </p>
+          </div>
 
+          {/* 细长收音电平条 */}
+          <div className="relative mt-5 h-[4px] w-52 overflow-hidden rounded-full bg-surface-muted">
+            <div
+              ref={barRef}
+              className="h-full w-full origin-left rounded-full bg-accent"
+              style={{ transform: 'scaleX(0)' }}
+            />
+          </div>
+
+          <div className="mt-7">
             {!inCall ? (
-              <Button size="lg" onClick={() => void start()} disabled={busy || blocked.length > 0}>
+              <Button
+                size="lg"
+                onClick={() => void start()}
+                disabled={busy || blocked.length > 0}
+                className="gap-2 rounded-xl bg-accent px-7 text-accent-foreground shadow-card hover:bg-accent-strong"
+              >
                 {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <PhoneCall className="h-4 w-4" />}
                 开始通话
               </Button>
@@ -424,7 +476,7 @@ export function VoiceCallPage() {
                 <Button
                   variant="outline"
                   onClick={() => callRef.current?.interrupt()}
-                  title="让它闭嘴（打断播放）"
+                  title="让 TA 停下当前回复"
                 >
                   <MicOff className="h-4 w-4" />
                   打断
@@ -435,142 +487,150 @@ export function VoiceCallPage() {
                 </Button>
               </div>
             )}
-
-            <p className="max-w-sm text-center text-[11.5px] leading-5 text-muted/80">
-              说完了不用按按钮 —— 你停{' '}
-              {Math.round((status?.vad.silenceMs ?? 700) / 100) / 10} 秒它就接话。
-            </p>
           </div>
-        </SectionCard>
 
-        {/* ── 通话记录 ────────────────────────────────────────────── */}
+          <p className="mt-4 max-w-sm text-center text-[11.5px] leading-5 text-muted/85">
+            说完不用按按钮 —— 停顿{' '}
+            {Math.round((status?.vad.silenceMs ?? 700) / 100) / 10} 秒 TA 就会自然接话。
+          </p>
+        </section>
+
+        {/* ── 实时字幕记录 ────────────────────────────────────────── */}
         <SectionCard
-          title="通话记录"
+          title="实时字幕"
           icon={Volume2}
           contentClassName="p-0"
-          description="只在这一页，不写进 QQ 记录"
+          description="仅在当前通话页显示，不会发进 QQ 群"
         >
-          <div ref={listRef} className="max-h-[520px] min-h-[180px] overflow-y-auto px-5 py-4">
+          <div ref={listRef} className="scrollbar-thin max-h-[460px] min-h-[260px] overflow-y-auto px-4 py-4">
             {lines.length === 0 ? (
-              <p className="py-8 text-center text-[12.5px] text-muted">还没有内容。</p>
+              <div className="flex h-[220px] flex-col items-center justify-center text-center text-[12.5px] text-muted">
+                <p>按下「开始通话」后，你和 TA 的对话会实时显示在这里</p>
+              </div>
             ) : (
               <ul className="flex flex-col gap-3">
                 {lines.map((line) => (
-                  <li key={`${line.at}-${line.text}`} className="flex flex-col gap-1">
-                    <span
-                      className={`text-[11px] font-medium ${
-                        line.who === '你' ? 'text-muted' : line.who === '它' ? 'text-primary' : 'text-muted/70'
+                  <li
+                    key={`${line.at}-${line.text}`}
+                    className={`flex flex-col gap-1 ${line.who === '你' ? 'items-end' : 'items-start'}`}
+                  >
+                    <span className="px-1 text-[10.5px] font-medium text-muted">{line.who}</span>
+                    <div
+                      className={`max-w-[90%] rounded-2xl px-3.5 py-2 text-[13px] leading-6 ${
+                        line.who === '你'
+                          ? 'rounded-tr-sm bg-accent-soft text-foreground'
+                          : line.who === '它'
+                            ? 'rounded-tl-sm border border-border bg-surface-muted/70 text-foreground'
+                            : 'bg-transparent px-1 py-0.5 text-[11.5px] text-muted'
                       }`}
                     >
-                      {line.who}
-                    </span>
-                    <span
-                      className={`text-[13px] leading-6 ${
-                        line.who === '系统' ? 'text-muted' : 'text-foreground'
-                      }`}
-                    >
-                      {line.text}
-                    </span>
+                      {line.who === '系统' ? (
+                        line.text
+                      ) : (
+                        <SensitiveText value={line.text} mode="message" />
+                      )}
+                    </div>
                   </li>
                 ))}
               </ul>
             )}
           </div>
         </SectionCard>
+      </div>
 
-        {/* ── 通话设置 ────────────────────────────────────────────── */}
-        <div className="xl:col-span-2">
-          <SectionCard
-            title="通话设置"
-            icon={Speaker}
-            description={
-              status
-                ? `识别 ${status.asrModel || '未配置'} · 回复 ${status.ttsFormat} · 上限 ${Math.round(
-                    status.limits.maxCallMs / 60000,
-                  )} 分钟 / ${status.limits.maxTurns} 轮`
-                : '正在读取状态…'
-            }
-            contentClassName="px-5 py-5"
-          >
-            <div className="grid gap-5 md:grid-cols-2">
-              {/* 听谁 */}
-              <div className="flex flex-col gap-2">
-                <span className="text-[12px] font-medium text-foreground">从哪里听</span>
-                <div className="flex gap-2">
-                  {(['mic', 'loopback'] as CaptureMode[]).map((item) => (
-                    <Button
-                      key={item}
-                      size="sm"
-                      variant={mode === item ? 'primary' : 'outline'}
-                      onClick={() => setMode(item)}
-                      disabled={inCall}
-                      className="flex-1"
-                    >
-                      {item === 'mic' ? <Mic className="h-3.5 w-3.5" /> : <Volume2 className="h-3.5 w-3.5" />}
-                      {CAPTURE_TEXT[item]}
-                    </Button>
-                  ))}
-                </div>
-                <p className="text-[11.5px] leading-5 text-muted">{CAPTURE_HINT[mode]}</p>
+      {/* ── 设备与音频路由（平时折叠成一句话摘要，需要打 QQ 电话或换麦克风时展开） ── */}
+      <details className="group rounded-2xl border border-border bg-surface shadow-card">
+        <summary className="flex cursor-pointer list-none items-center justify-between gap-3 px-5 py-3.5 text-[13px] font-medium text-foreground">
+          <span className="flex items-center gap-2">
+            <Speaker className="h-4 w-4 text-muted" />
+            <span>收音与输出设备</span>
+            <span className="text-[12px] font-normal text-muted">
+              · {CAPTURE_TEXT[mode]} → {activeOutputLabel}
+            </span>
+          </span>
+          <ChevronDown className="h-4 w-4 text-muted transition-transform group-open:rotate-180" />
+        </summary>
+        <div className="border-t border-border px-5 py-5">
+          <div className="grid gap-5 md:grid-cols-2">
+            <div className="flex flex-col gap-2">
+              <span className="text-[12px] font-medium text-foreground">从哪里听</span>
+              <div className="flex gap-2">
+                {(['mic', 'loopback'] as CaptureMode[]).map((item) => (
+                  <Button
+                    key={item}
+                    size="sm"
+                    variant={mode === item ? 'primary' : 'outline'}
+                    onClick={() => setMode(item)}
+                    disabled={inCall}
+                    className="flex-1"
+                  >
+                    {item === 'mic' ? <Mic className="h-3.5 w-3.5" /> : <Volume2 className="h-3.5 w-3.5" />}
+                    {CAPTURE_TEXT[item]}
+                  </Button>
+                ))}
               </div>
-
-              {/* 送去哪 */}
-              <div className="flex flex-col gap-2">
-                <span className="text-[12px] font-medium text-foreground">声音送到哪</span>
-                <Select
-                  value={outputId || OUTPUT_SENTINEL}
-                  onValueChange={(value) => void chooseOutput(value === OUTPUT_SENTINEL ? '' : value)}
-                  disabled={inCall}
-                >
-                  <SelectTrigger>
-                    <SelectValue placeholder={DEFAULT_OUTPUT_TEXT} />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value={OUTPUT_SENTINEL}>{DEFAULT_OUTPUT_TEXT}</SelectItem>
-                    {outputs.map((item) => (
-                      <SelectItem key={item.deviceId} value={item.deviceId}>
-                        {item.label || '（没有名字的设备）'}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-                <p className="text-[11.5px] leading-5 text-muted">
-                  {outputNote
-                    ? outputNote
-                    : outputId
-                      ? '打 QQ 电话时选虚拟声卡，并在 QQ 里把麦克风也选成它。'
-                      : '现在只能从你自己的扬声器出来。打 QQ 电话前先选虚拟声卡（如 CABLE Input）。'}
-                </p>
-              </div>
+              <p className="text-[11.5px] leading-5 text-muted">{CAPTURE_HINT[mode]}</p>
             </div>
 
-            {mode === 'loopback' && inCall ? (
-              <p className="mt-4 border-t border-border pt-4 text-[11.5px] leading-5 text-warning">
-                正在抓系统混音。如果你自己也开着扬声器，它会把两边都听进去 ——
-                打 QQ 电话时建议戴耳机，或者把 QQ 的声音只送到虚拟声卡。
+            <div className="flex flex-col gap-2">
+              <span className="text-[12px] font-medium text-foreground">声音送到哪</span>
+              <Select
+                value={outputId || OUTPUT_SENTINEL}
+                onValueChange={(value) => void chooseOutput(value === OUTPUT_SENTINEL ? '' : value)}
+                disabled={inCall}
+              >
+                <SelectTrigger>
+                  <SelectValue placeholder={DEFAULT_OUTPUT_TEXT} />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value={OUTPUT_SENTINEL}>{DEFAULT_OUTPUT_TEXT}</SelectItem>
+                  {outputs.map((item) => (
+                    <SelectItem key={item.deviceId} value={item.deviceId}>
+                      {item.label || '（没有名字的设备）'}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+              <p className="text-[11.5px] leading-5 text-muted">
+                {outputNote
+                  ? outputNote
+                  : outputId
+                    ? '打 QQ 电话时选虚拟声卡，并在 QQ 里把麦克风也选成它。'
+                    : '现在从电脑扬声器播放。如果要在 QQ 电话里让对方听见，请切换成虚拟声卡（如 CABLE Input）。'}
               </p>
-            ) : null}
-          </SectionCard>
+            </div>
+          </div>
+
+          {status ? (
+            <p className="mt-4 border-t border-border pt-3 text-[11.5px] text-muted">
+              语音识别：{status.asrModel || '未配置'} · 回复格式：{status.ttsFormat} · 单次上限：
+              {Math.round(status.limits.maxCallMs / 60000)} 分钟 / {status.limits.maxTurns} 轮
+            </p>
+          ) : null}
+
+          {mode === 'loopback' && inCall ? (
+            <p className="mt-3 rounded-lg bg-warning-soft px-3 py-2 text-[11.5px] leading-5 text-warning">
+              正在抓系统混音。如果开着外放扬声器，TA 会把两边声音一起录进去 —— 建议戴耳机。
+            </p>
+          ) : null}
         </div>
-      </div>
+      </details>
 
       <details className="group rounded-xl border border-border bg-surface px-5 py-3.5">
         <summary className="flex cursor-pointer list-none items-center justify-between text-[12px] font-medium text-muted">
-          为什么只能在控制台里打，不能在 QQ 里打
+          为什么桌面通话和「QQ 接听电话」分成两个页面？
           <ChevronDown className="h-3.5 w-3.5 transition-transform group-open:rotate-180" />
         </summary>
         <div className="mt-3 flex flex-col gap-2 border-t border-border pt-3 text-[12px] leading-6 text-muted">
           <p>
-            QQ 的语音/视频通话走的是闭源的 AVSDK/NTRTC，协议端（NapCat、Lagrange.Core）都没有对应接口，
-            官方机器人 API 的语音能力只对 QQ 频道的语音子频道开放、而且只能播不能收。
-            所以「在 QQ 里接电话」在协议层做不到，不是没写。
+            QQ 客户端语音通话走闭源协议，没有官方或协议端接口；本页把麦克风识别、人设回复和角色本音合成全放在本地，打开就能直接和 TA 语音聊天。
           </p>
           <p>
-            这一页把整条链路（麦克风 → 16k PCM → 断句 → 识别 → 人设回复 → 语音合成 → 播放）
-            都放在本机，不经过 QQ 服务器，也就不受它的限制。
+            如果你想让 TA 在真的 QQ 客户端里帮你接别人打来的电话，切到上面的「QQ 接听电话」分栏按三项条件开启即可。
           </p>
         </div>
       </details>
+      </div>
     </div>
   );
 }

@@ -4,12 +4,58 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { PERSONAS } from './personas.js';
 import { readJsonDetailed } from './json-store.js';
+import { writeJsonAtomic } from './atomic-write.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const ROOT = path.resolve(__dirname, '..');
 // 测试/便携场景可重定向数据目录
 export const DATA_DIR = process.env.QQ_AGENT_DATA_DIR || path.join(ROOT, 'data');
 export const CONFIG_FILE = path.join(DATA_DIR, 'config.json');
+
+/**
+ * 引擎根目录：rvc / svc / ddsp-svc / diffsinger 系列 / gpt-sovits 系列 / songs / background_music。
+ *
+ * 为什么要单独拎一个根：版本化安装之后，程序目录是 `<安装根>/versions/<版本>/app`，
+ * **升级一版就换一个目录**。引擎合计约 47GB（含三个 Python 环境 + 模型权重），
+ * 不可能每升一版复制一份；之前的做法是往「当前版本目录」里建 junction，
+ * 结果每次升级都要人工补一遍 —— 忘了就是「重启后语音、唱歌全哑」，
+ * 而日志里只会写「找不到 Python」，看起来像引擎坏了。
+ *
+ * 现在引擎统一放在安装根下的共享目录 `<安装根>/engines`，所有版本共用，
+ * 升级只换 app 目录，引擎原地不动。
+ *
+ * 优先级：QQAGENT_ENGINE_ROOT（launcher 注入）> `<安装根>/engines`（真的存在才用）> 程序目录。
+ * 「安装根」先认 QQAGENT_INSTALL_ROOT，没有就从程序目录形状反推
+ * （`<安装根>/versions/<版本>/app`），这样绕过启动器直接双击 exe 也能找到引擎。
+ * 开发树不设任何变量时 ENGINE_ROOT === ROOT，行为与从前完全一致。
+ */
+function resolveEngineRoot() {
+  const explicit = String(process.env.QQAGENT_ENGINE_ROOT || '').trim();
+  if (explicit) return path.resolve(explicit);
+  const bases = [];
+  const installRoot = String(process.env.QQAGENT_INSTALL_ROOT || '').trim();
+  if (installRoot) bases.push(installRoot);
+  // 环境变量缺失时（直接双击 runtime\electron\QQ Agent.exe、没经过 launcher，
+  // 或 /api/restart 走 Electron app.relaunch 换进程）从目录形状反推安装根：
+  //   ROOT = <安装根>/versions/<版本>/app
+  // 只认这个精确形状；开发树（C:\QQAgent）反推不出来，自然回退 ROOT。
+  // 少了这一步，绕过启动器启动时 ENGINE_ROOT 会落回版本目录，
+  // 又变成「找不到 Python」，等于把这次的 bug 重新引回来。
+  const versionDir = path.dirname(ROOT);
+  const versionsDir = path.dirname(versionDir);
+  const looksVersioned =
+    path.basename(ROOT).toLowerCase() === 'app' &&
+    path.basename(versionsDir).toLowerCase() === 'versions';
+  if (looksVersioned) bases.push(path.dirname(versionsDir));
+  for (const base of bases) {
+    const shared = path.join(base, 'engines');
+    try {
+      if (fs.statSync(shared).isDirectory()) return shared;
+    } catch { /* 这个候选没有共享引擎目录：看下一个 */ }
+  }
+  return ROOT;
+}
+export const ENGINE_ROOT = resolveEngineRoot();
 
 /**
  * config.json 的 schema 版本（2026-10-26）。
@@ -53,6 +99,10 @@ export const DEFAULT_CONFIG = {
     contextWindow: 0,
     charsPerToken: 1.0,
     compactThreshold: 0.82,
+    //   contextProbeFloor: 探模型窗口的门槛（token）。低于这个量级的轮次不去 /models
+    //                  探窗口 —— 探测是一次额外 HTTP，走的是回复链路，而真机 p90
+    //                  单次 prompt 才 1.5 万 token，探了也用不上（详见 token-meter.js）。
+    contextProbeFloor: 32000,
     // 旁路整理用模型（往事摘要/事实抽取/记忆整理/反思）。留空 = 沿用 model，行为完全不变。
     // 对齐 Letta 的 sleep-time agent：整理活儿可以换更便宜或更强的模型，
     // 反正它不在用户等回复的链路上。
@@ -154,9 +204,87 @@ export const DEFAULT_CONFIG = {
     //   基准速度仍由音色决定（如神里绫华 1.15），这里只做乘法；工具里手动传 speed 时不介入。
     prosodyAuto: true,
     // 人声后处理链（src/voice-postchain.js）：合成出口统一过
-    // highpass→降噪→去齿音→3kHz 提亮→loudnorm(-16 LUFS)，把不同来源的音色
-    // 响度/频谱对齐。学自小鱼训练工程的合成出口链。false = 完全关掉（裸 16k 直发）。
+    // highpass→降噪→去齿音→3kHz 提亮，把不同来源的音色频谱对齐；响度由
+    // voice-postchain.js 里的确定性峰值归一负责（-1.5 dBFS）。学自小鱼训练工程的
+    // 合成出口链，但**去掉了 loudnorm**：ffmpeg n4.3.2 的 loudnorm 在短语音上会把
+    // LRA 测成 0 然后反向衰减 20dB（2026-11-08 真机事故，约 1/3 的语音条几乎没声）。
+    // false = 完全关掉（裸 16k 直发）。
     postChain: true,
+    // 真人聊天参考音频（src/chat-refs.js）：合成时随机挑一条真人口语片段（经 RVC
+    // 换成角色音色）当参考，而不是那条字正腔圆的游戏台词。
+    //   ★ 为什么这一项最关键：GPT-SoVITS 的参考音频**同时**决定音色和韵律。台词参考
+    //     是演员在演、句子完整、每个字都咬得死，模型会把这份"念"的节奏一起学走 ——
+    //     这是"AI 味"最大的来源，比参数、音质、换多贵的 TTS 都更明显。
+    //     聊天参考保留了真人的停顿和语气起伏：节奏来自人，音色来自角色。
+    //   关闭后完全退回旧行为（台词参考），音色不会有任何变化。
+    chatRefs: true,
+    // 每句都换会让音色在两套韵律之间跳；隔几句换一次反而更像人。
+    // 0 = 永远不用聊天参考（等同 chatRefs:false），1 = 每句都用。
+    chatRefProbability: 0.85,
+    // 聊天参考配套的韵律参数（src/gpt-sovits.js 的 chatRefTune）。
+    //
+    //   ★ 默认关闭，而且 reasons 值得记下来 —— 这是一条被实测推翻的假设。
+    //     在**裸合成**上（不过后处理链）压温度确实有效：
+    //       台词参考+默认 0.371 / 台词参考+temp0.58 0.313 / 聊天参考+默认 0.268 /
+    //       聊天参考+temp0.58 0.157
+    //     但真实链路在 gsvSpeak 出口还有 voice-postchain（降噪/去齿音/峰值归一），
+    //     它本身就在压动态范围。两件事叠加就**压过头**：
+    //       端到端 n=6  聊天参考+默认 0.240（dyn 0.90、dens 0.134）
+    //                   聊天参考+temp0.58 0.343（dyn 0.75 ← 真人 0.93，明显过平）
+    //     端到端网格扫 temp 0.74~1.00 × frag 0.10~0.30，**全部不如默认**：
+    //       1.00/0.30 → 0.267 ★   0.82/0.20 → 0.288   0.90/0.20 → 0.293
+    //       0.90/0.10 → 0.372      0.74/0.10 → 0.370
+    //     结论：聊天参考已经把收益拿到了，参数再动只会把 dyn 压穿。
+    //     留着开关是因为换个音色/换条后处理链，最优值可能不同 —— 但改之前必须
+    //     用**端到端**口径复测（_scratch/ab-node3.mjs + measure-node3.py），
+    //     不要拿裸合成的数字当依据。
+    chatRefTune: false,           // true = 追加下面两个参数（默认不下发）
+    chatRefTemperature: 1.0,      // 裸合成上 0.58 最优；含后处理时 1.0 最优
+    chatRefFragmentInterval: 0.3, // 裸合成上 0.10 最优；含后处理时 0.30 最优
+    // 哪些音色**不吃**聊天参考。
+    //
+    //   ★ 2026-11-10 八角色统一重测（原名单 ['nahida','ayaka','xiadie']）。
+    //     判据：g = 官方参考余弦 − chat 参考余弦，σ = 该角色 GT 簇 LOO 余弦 sd。
+    //     逐句随机换参考时音色是"整段跳过去再跳回来"，跳幅就是 g、跟 p 无关：
+    //       hutao  0.026 = 0.3σ                    → 听不出，保留
+    //       liuying 0.079 = 1.6σ  robin 0.125 = 2.1σ
+    //       xiadie 0.273 = 3.5σ   sparkle 0.210 = 3.8σ  march7 0.188 = 4.0σ
+    //       nahida 0.270 = 5.6σ   ayaka 0.268 = 6.8σ    → 明显换人，关
+    //     实机 n=8 配对 t：hutao 2.1 / liuying 6.5 / robin 17.2，后两个是真差。
+    //     ⚠️ 必须按**线上真实会用到的条目**算：pickChatRef() 无情绪走
+    //     DEFAULT_CATS=['filler','chat'] 优先 filler，不是 8 条全池平均。
+    //     按全池平均算会低估 g 0.01~0.05，把 liuying/robin 误判成"白拿"。
+    //     名单只剩 hutao 后 p 可开大（p=.85：音色 0.812 / 韵律 +0.032 / 最大损失 0.022 = 0.3σ）。
+    //     数据链：docs/语音-chat参考决策-8角色-2026-11-10.md。
+    // 想全开：chatRefVoiceOff: []。
+    //
+    // ★ 2026-11-13 起默认全开。上面那组 σ 是在**旧池**（真人播客经 RVC 换声）上测的：
+    //   参考音频 vs 官方质心余弦只有 0.539~0.788，f0 差 0.05~7.73 半音 ——
+    //   参考本身就是"半个别人"，所以 7 个角色越界是必然的。
+    //   现在池子换成了 B 站角色原声（同 CV，已过说话人筛选 + 滑窗纯度 + ASR），
+    //   实测余弦 0.781~0.888（均值 0.649→0.851，+31%），f0 差中位 1.96→0.93 半音。
+    //   参考音频本身不再带偏音色，这份名单就没有存在的理由了。
+    //   数据链：docs/chat-refs重建-2026-11-13.md。
+    chatRefVoiceOff: [],
+    // 人味层（src/voice-humanize.js）：合成出口补一口气、把 7kHz 以上压一点、首尾做淡入淡出。
+    //   ★ 关掉它的后果：开口是"啪"一下从第一个字开始、说完立刻断 —— 这是"AI 在念"
+    //     最明显的两个特征，换多贵的 TTS 都一样。
+    //   概率是逐条掷的：同一句话两次发出来不完全一样，这一点本身也像真人。
+    humanize: {
+      enabled: true,
+      breathProbability: 0.5,   // 开头吸气的概率（0=永不，1=每条都吸）
+      exhaleProbability: 0.25,  // 句尾带一点呼气的概率
+      breathDb: -26,            // 吸气音量（dBFS），再大就像对着麦克风吹气
+      exhaleDb: -31,
+      leadMs: 200,              // 开头留白（吸气占掉的时间）
+      tailMs: 450,              // 结尾额外留白（让呼气散完）
+      warmthDb: -1.5,           // 7.2kHz 以上压多少，负值=更暖、更不像电容麦
+      fadeInMs: 6,
+      fadeOutMs: 24,
+      minSeconds: 0.35,         // 比这短的（"嗯""在"）什么都不加
+      textureMinSeconds: 0.7,   // 比这短的不呼吸，只做淡入淡出
+      maxSeconds: 60            // 超长的不加，避免一顿一顿
+    },
     // ── 按语境换语气（src/voice-delivery.js）──────────────────────────────
     // 把「此刻情绪」翻译成一次合成的**表演参数**：参考音频 + 语速偏置 + 韵律参数
     //   + 给模型看的一句写法提示。以前发语音的语气完全靠模型自由发挥，结果是
@@ -164,6 +292,13 @@ export const DEFAULT_CONFIG = {
     //   几乎没被真正切过（模型不知道参考音频标签长什么样）。
     //   ★ 关掉它的后果：回到"模型自己写一句 style"，音色不换、参数不动。
     toneAuto: true,
+    // 情绪参考音频的取舍口径（2026-11-08）：
+    //   'measured'（默认）= 只用实测比【默认】参考更像本音的那几条（白名单见
+    //                       src/gpt-sovits.js 的 EMOTION_REF_ALLOWLIST，含逐条 margin 数据）；
+    //   'all'      = 老行为，情绪命中就换参考。实测 45 条里 23 条不如默认条 →
+    //                "除了胡桃都不像本音"的主因，别轻易开回去；
+    //   'off'      = 全程用【默认】参考，只靠参数调语气（最稳，但情绪起伏变弱）。
+    toneRefMode: 'measured',
     // 情绪强度 0~1.5。0 = 完全按老样子（等于关），1 = 正常，1.5 = 演得夸张些。
     // 情绪底色低（mood.score ≤ 39）时会自动收敛 20%，免得"刚被怼完还笑得跟没事一样"。
     toneStrength: 1,
@@ -172,11 +307,25 @@ export const DEFAULT_CONFIG = {
     toneParams: true,
     // ── 合成速度/可复现（api_v2 的 sample_steps 与 seed）────────────────────
     // CFM 扩散步数。32 = 官方默认；调低合成更快、单调音质下降，调高更慢更稳。
-    //   ★ 只对 v4 音色生效（hutao / nahida / furina / ayaka）。
-    //     流萤、花火是 v2ProPlus，走的是另一条解码路径，这个值对它们**完全没作用** ——
-    //     切到那两个音色时觉得"调了没反应"就是这个原因，不是坏了。
+    //   ★ 只对 v4 音色生效（hutao / nahida / furina / ayaka / 流萤）。
+    //     流萤 2026-11-12 已从 v2ProPlus 换成整合包 v4 LoRA（firefly-e50.ckpt +
+    //     firefly_e10_s4420_l32.pth），这个值**现在对流萤生效**。
+    //     花火（sparkle）仍是 v2ProPlus，走另一条解码路径，对它完全没作用 ——
+    //     切到花火觉得"调了没反应"是这个原因，不是坏了。
+    //   ★ 另有一条更高优先的来源：整合包按情绪给的步数（emotions[emo].sampleSteps，
+    //     开心/中立 16、中立谨慎/一点悲伤 32）。这里显式配了非 32 的值就以这里为准，
+    //     = 32（或不配）时才用情绪自带的。见 gpt-sovits.js buildTtsQuery 的 sample_steps 段。
     //   改之前先跑 node rvc/train/bench_gsv.mjs --voice=<音色> 量一下耗时/RTF/音质，别凭感觉定。
-    gsvSampleSteps: 32,
+    //   ★ 2026-11-12 实测（RTX 3050 Laptop 4GB / v4 liuying）：32 步一句 14 字要
+    //     26~58s，而且经常直接把引擎打崩（onnxruntime BFCArena 申请 196MB 失败 →
+    //     400 / 连接重置）；10 步稳定 5~6s，音质损失可接受。所以默认从 32 改 10。
+    //     想要更高质量自己调回 16~20（每 +1 步约 +0.4s/句）。
+    gsvSampleSteps: 10,
+    // 情绪预设步数的安全上限。整合包作者给「中立谨慎/一点悲伤」标的是 32 步，
+    // 但这台 4GB 卡上 32 步会把引擎打到 OOM（见上条实测），所以默认封顶 16：
+    // 情绪预设（16/16/32/32）实际下发成 16/16/16/16。
+    // 换了大显存卡想听满血 32 步：设 32 或更大即可。
+    gsvStepsCap: 16,
     // 随机种子。-1 = 每次随机（当前行为，同一句话听感会略有不同）。
     //   固定成某个整数 = 同句同参数出同一条音频，方便 A/B 和复现"这条怎么念成这样"。
     gsvSeed: -1,
@@ -203,7 +352,9 @@ export const DEFAULT_CONFIG = {
     ddsp: {
       enabled: false,            // 打开后唱歌（歌词/翻唱）优先走 DDSP
       autoStart: true,           // 没在跑就自动拉起 Python 服务
-      url: 'http://127.0.0.1:3213',
+      // ★ 3213 是 Seed-VC（零样本换声）。DDSP 曾经也默认 3213，两个服务同时开着时
+      // 请求会打到错误的服务上，失败信息还像「模型没加载」。DDSP 固定 3214。
+      url: 'http://127.0.0.1:3214',
       model: 'zhigengniao',      // ddsp-svc/models 里的目录名
       device: 'auto',            // auto / cpu / cuda:0
       steps: 20,                 // RectifiedFlow 采样步数（越大越细，越慢）
@@ -213,8 +364,8 @@ export const DEFAULT_CONFIG = {
     },
     // 唱歌（歌词真唱走 DiffSinger；原曲翻唱走 route_a + RVC/DDSP）
     svc: {
-      singDry: true,             // 「唱：歌词」默认干声（只人声，不加自动伴奏）；false=带伴奏
-      coverDry: true,            // 按原曲翻唱默认干声（只人声，不混原曲伴奏）；false=混音成品
+      singDry: false,            // 「唱：歌词」默认带伴奏；true=只要干声（群友说「清唱/别加伴奏」时才用）
+      coverDry: false,           // 按原曲翻唱默认混伴奏（成品）；true=只要干声
       // 原曲翻唱的人声分离后端（route_a.py --separator）。四个值以外 route_a 会直接退出码 2，
       // 归一化在 svc-voice.js::svcConfig()，非法值回落 htdemucs。
       //   htdemucs    Meta Demucs v4 混合版，默认，速度正常（约 1× 实时）
@@ -222,6 +373,10 @@ export const DEFAULT_CONFIG = {
       //   mdx_kim     UVR MDX-Net「Kim Vocal 2」，密集编曲人声泄漏更少（audio-separator）
       //   mdx_vocft   UVR MDX-NET Voc_FT，同上，风格不同
       separator: 'htdemucs',
+      // Demucs 位移平均次数（--shifts）：1=原速；2=更干净但耗时 ×2。
+      // 合成混音实测 SI-SDR 29.92dB（1）→ 31.25dB（2）。伴奏一直盖着人声的密集编曲
+      // 值得开 2；普通流行歌 1 就够，别为了 1.3dB 让每首歌多等一倍时间。
+      sepShifts: 1,
       // 没有旋律来源（曲库没原曲、旋律库没谱、群友也没发音频）时，还让不让唱。
       // false=不唱（如实说「没有调我不乱唱，发段音频或哼一句」）—— 现编的调听着就是乱唱；
       // true=用算法现编的旋律唱，并在回执里说明「调是我现编的」。
@@ -231,8 +386,27 @@ export const DEFAULT_CONFIG = {
       // 留空 = 老行为（反问对方唱什么）。
       defaultSong: '我的悲伤是token做的',
       vcEngine: 'rvc',           // 唱歌换音色引擎：rvc / ddsp
+      // ── 清亮度（2026-11-12 加）──
+      // 用户反馈「音色不够清亮」：RVC 出来的干声 2–6k 偏低、400–800Hz 偏多，混上伴奏就糊。
+      // 这三个值直接透传给 route_a 的人声整形：mud=420Hz 衰减，presence=4.2k(+半量 6.5k)，air=9.5k。
+      // 齿音刺耳就把 air 调到 0.5~1；嫌闷就把 presence 加到 4（再往上会像收音机）。
+      vocalMud: -3,              // 420Hz 浑音（dB，负=削）
+      vocalPresence: 3,          // 4.2kHz 明亮度（dB）
+      vocalAir: 2,               // 9.5kHz 空气感（dB）
+      // 音域适配（2026-11-12）：胡桃这类女声 RVC 模型的稳定发声上限实测≈466Hz（A#4），
+      // 源曲顶到 640Hz 时输出只跟到 542Hz、有声帧 84%→67%、6k 以上 +45% —— 听感就是
+      // 「高音上不去、发哑」。打开后：p90 超上限就整首降调（最多 maxDown 个半音），
+      // 剩下零星越界的音折一个八度（真人换假声的同一招）。数据见 docs/高音-2026-11-12.md。
+      autoKey: true,             // false = 老行为（原样顶上去）
+      topHz: 0,                  // 0 = 用内置实测值；换音色模型后可显式填（Hz）
+      maxDown: 4,                // 自动降调最多几个半音
+      medianFilter: 5,           // RVC F0 中值滤波帧数：3=老默认，5 更抗高音抖
+      deess: 0.35,               // 齿音/嘶声抑制（母带链 deesser，0=关）
       coverEngine: 'rvc',        // 原曲翻唱换音色引擎：rvc / ddsp
-      voiceModel: 'hutao'        // 唱歌目标音色（RVC 模型名；ddsp 引擎时用 audio.ddsp.model）
+      // 唱歌目标音色（RVC 模型名）。★ 这是「翻唱用谁的声音」的**唯一真相源**，
+      //   和 audio.rvc.model（说话音色）是两套，界面上是两个不同的下拉。
+      //   ★ ddsp 引擎下它不生效 —— 那时换声模型由 audio.ddsp.model 决定。
+      voiceModel: 'hutao'
     },
     autoAsr: 'direct',         // 'direct'=私聊/@我/叫名时自动把语音转成文字；'off'=不自动（模型自己调 voice_to_text）；'all'=所有语音都自动转
     autoAsrMaxPerMessage: 1,   // 一条消息最多自动转写几段语音
@@ -240,9 +414,22 @@ export const DEFAULT_CONFIG = {
     asr: {
       enabled: true,
       baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
-      model: 'qwen3-omni-flash',
+      // ⚠️ 必须是专用 ASR 模型。填 qwen3-omni-flash 会把音频当素材**点评**——
+      // 实测 61 秒音频返回 1783 字"你这段文字简直是语言混搭艺术的巅峰…"。
+      // 别用带日期的快照名（qwen3-asr-flash-2025-07-15 是 404）。
+      model: 'qwen3-asr-flash',
       prompt: '把这段语音逐字转成中文文字，只输出文字本身；听不清的地方用「？」代替，不要编造。',
-      maxBytes: 8388608
+      maxBytes: 8388608,
+      language: 'zh',      // asr_options.language，留空则让模型自己判
+      enableItn: true,     // 数字规范化：把"三十斤"输出成"30斤"
+      // 兜底转写（2026-10-31）：主模型失败（网络/4xx/5xx/空返回）时自动回落第二家。
+      // OpenAI 兼容 /audio/transcriptions 接口；留空 apiKey = 不启用兜底（行为同以前）。
+      // 硅基流动的 SenseVoiceSmall 极便宜，注册就有免费额度：https://siliconflow.cn
+      fallback: {
+        baseUrl: 'https://api.siliconflow.cn/v1',
+        apiKey: '',
+        model: 'FunAudioLLM/SenseVoiceSmall'
+      }
     }
   },
   // 语音通话（在控制台里像打电话一样对话；QQ 客户端里的真实语音通话协议层不支持）
@@ -267,8 +454,47 @@ export const DEFAULT_CONFIG = {
     historyTurns: 12,
     // 合成音频的格式，直接回传给浏览器解码。
     ttsFormat: 'mp3',
+    // ── 通话用哪个引擎说话（2026-11-08 接入角色本音）───────────────────
+    // true = 正文走 GPT-SoVITS 角色本音，false = 全部走千问 TTS。
+    // 实测差距（dist 越小越像人，真人基准见 docs/语音人味-聊天参考音频落地-2026-11-08.md）：
+    //   GSV+聊天参考 平均 0.311（7/18/15 字三句：0.519 / 0.275 / 0.140）
+    //   千问 TTS     平均 0.808（1.232 / 0.508 / 0.684）
+    // 差在语调起伏：千问 f0_std 6.5~12.1，真人 3.24 —— 听着就是念稿。
+    // 代价是延迟高（1.7~5.7s vs ~1s），所以垫话/接话词**始终**走千问，不受这个开关影响
+    // （短音存在的意义就是立刻填沉默，等 2 秒就没意义了）。
+    gsvTts: true,
+    // 正文单句最多等角色本音多久（毫秒）。超时不算错，静默回落千问。
+    // 默认 15s：v4 权重切换角色要 15~20s，但那只是第一次；正常合成 1~3s。
+    // 真超到 15s 说明服务卡死了，再等只会让用户听到空白。
+    gsvTimeoutMs: 15000,
+    // 通话建立时预热角色本音（拉起服务 + 合成一句"在呢"）。
+    // 预热不是优化，是必需的：服务"健康"≠"这个音色的权重已加载"，
+    // 不预热的话接通后第一句话要等 15~20s，现象是"电话接通了但它不说话"。
+    // 预热失败不影响通话（正文会回落千问），只是第一句的声音会不一样。
+    gsvWarmup: true,
     // 多久没收到任何音频就自动挂断（毫秒）。
-    idleTimeoutMs: 60000
+    idleTimeoutMs: 60000,
+    // ── 通话体验（对标 LiveKit / Pipecat，见 docs/语音通话对标-2026-11-07.md）──
+    // 分句流式：模型边写边按句合成，第一句成型就出声。
+    sentenceMaxChars: 42,
+    // 最多提前合成几句（2 = 当前这句 + 下一句）。
+    ttsMaxInFlight: 2,
+    // 语义断句：识别完发现尾巴是"因为/然后"这类词就再等一会儿。
+    eotHold: true,
+    eotExtendMs: 900,
+    eotMaxHolds: 2,
+    // 自适应打断：抢话判定挪到识别之后，"嗯/好/对"不当抢话。
+    smartBargeIn: true,
+    // 模型多久还没出声就垫一句"嗯…"（0 = 关闭）。
+    fillerAfterMs: 1200,
+    // 你在说话、它听着的时候偶尔"嗯"一声（接话词）。
+    backchannel: true,
+    backchannelAfterMs: 1400,
+    backchannelProbability: 0.8,
+    // 自适应噪声底（按房间底噪抬阈值）。默认关：老行为更可预测。
+    vadAdaptive: false,
+    // 语气标签（实验性）：模型在句首写 [soft]/[warm]，TTS 换一种读法。默认关。
+    toneTags: false
   },
   // QQ 通话（真的 QQ 客户端里的语音通话，不是控制台里的那个 voice）
   // 三步：手（UIA 自动接听）→ 耳朵（Electron loopback 录 QQ 声音）→ 嘴（虚拟声卡）
@@ -332,9 +558,11 @@ export const DEFAULT_CONFIG = {
   video: {
     enabled: true,             // 总闸：关了就不再自动看链接（工具也不可用）
     autoReply: true,           // 解析完自动把总结发回群里；false=只记进上下文，让模型自己决定说不说
-    keyframes: false,          // true=必要时下载视频抽几帧真看画面（要下整个视频，默认关）
+    keyframes: false,          // true=必要时下载视频看画面（要下整个视频，默认关；false 时由语音密度自动决定）
     maxFrameDurationSec: 900,  // 超过这个时长就不抽帧（防一个链接拖进来几百 MB）
-    frameCount: 4,             // 抽几帧（1~6）
+    frameCount: 4,             // （旧参数，已由 storyboardCells 取代；保留只为老配置兼容）
+    storyboardCells: 16,       // 分镜图每张拼几格（4~36）：16=4×4，一格约 60 秒，替代散帧
+    maxSheets: 4,              // 分镜图最多几张：4 张 × 16 格 ≈ 覆盖 64 分钟
     maxChars: 6000,            // 喂给模型的材料上限（长视频弹幕上万条，不裁会爆 token）
     cacheHours: 12,            // 同一个链接多久内直接复用上次的总结；0=不缓存
     danmakuTop: 12,            // 高频弹幕取几条
@@ -344,11 +572,34 @@ export const DEFAULT_CONFIG = {
     quietToHour: 6,
     perChatCooldownMs: 60000,  // 同一会话两次自动看视频的最小间隔
     maxPerHour: 4,             // 同一会话一小时内最多自动看几个
-    timeoutMs: 30000           // 单次"看视频"的总超时（含抓材料 + 模型总结）
+    timeoutMs: 30000,          // 单次"看视频"的总超时（含抓材料 + 模型总结）
+    // 语音转写：讲解类视频的内容 90% 在嘴里，标题/弹幕只能猜方向。
+    // 走 DashScope qwen3-asr-flash（跟识图共用一把 key），详见 src/video-transcript.js。
+    // 2026-10-31 实测：136 秒视频 → 2 片 → 6.5 秒 → 238 字，成本约 0.003 元。
+    transcript: {
+      enabled: true,           // 总闸：关了只靠标题/弹幕/字幕
+      chunkSec: 75,            // 每片时长：太短请求暴涨，太长模型开始编（20~300）
+      concurrency: 3,          // 并行几路（1~6）
+      maxDurationSec: 1800,    // 超过 30 分钟不转写，防群里一个长直播链接拖垮
+      maxChunks: 40,           // 片数硬上限（1800/75≈24）
+      minSpeechCharsPerMin: 15,// 语音密度低于这个 → 判定"内容在画面里"，自动补关键帧
+      keepAudio: false         // true=保留下载的音轨和切片（调试用）
+    }
+  },
+  // B站登录态（可选）：粘浏览器里完整的 Cookie 字符串（至少含 SESSDATA）。
+  // 用途：官方 AI 字幕 / AI 总结 / 高清流 —— 匿名拿不到（need_login_subtitle）。
+  // 建议**小号**；只存在本地 data/config.json，别提交到仓库。
+  bilibili: {
+    cookie: ''
   },
   // SnowLuma / OneBot v11
   snowluma: {
     dir: '',                   // SnowLuma 程序目录；留空 = 自动探测项目内 ./snowluma
+    qqPath: '',                // QQ.exe 路径；留空 = 自动探测（注册表 + 常见安装目录）。
+                               // 要给协议端用第二份 QQ 安装（和电脑版 QQ 共存）时，填那一份的 QQ.exe
+    onQQConflict: 'block',     // 预检发现"电脑版 QQ 与协议端是同一份安装"时怎么办：
+                               //   block（默认）= 不启动，把"已启动但一直离线"挡在门外
+                               //   warn         = 只写日志、照常启动（临时放行用）
     autoLaunch: false,         // 应用启动时自动拉起 SnowLuma（未运行时）
     wsUrl: 'ws://127.0.0.1:3001',
     httpUrl: 'http://127.0.0.1:3000',
@@ -361,9 +612,13 @@ export const DEFAULT_CONFIG = {
     botName: '小鲸鱼',
     selfNickname: '',                       // 在群里的展示名（留空用 QQ 昵称）
     roleText: PERSONAS.xiaojingyu.text,     // 默认人设：原版"小鲸鱼"角色卡（适配版）
+    // 角色设定进 system 前缀缓存区（prompt.js::buildSystemBundle / context-budget.js SYSTEM_ORDER.role）。
+    // system 是逐字节稳定前缀，官方 DeepSeek 前缀缓存命中价是输入价的 1/50；
+    // 人设约 2.5K 字符，留在 user 里等于每轮全价重发。搬过来内容一字不改，只是位置。
+    roleInSystem: true,
     participation: 'medium',                // low | medium | high —— 参与度参考
     customRules: '',                        // 追加自定义规则（可选）
-    masterQQ: '10000001'                  // 主人 QQ
+    masterQQ: ''                  // 主人 QQ
   },
   // 用户自定义人设库（保存在配置里，可在设置页添加/选择）
   customPersonas: [],
@@ -405,7 +660,19 @@ export const DEFAULT_CONFIG = {
   // 合并窗口沿用上面两个 wakeDelayMs / directWakeDelayMs，**不在这里另立一套数字**。
   waiting: {
     holdText: '',           // 慢任务垫话文案；空 = 关闭（例："我想想…"）
-    holdMs: 6000            // 超过这么久还没出结果才垫（要明显大于正常生成耗时）
+    holdMs: 6000,           // 超过这么久还没出结果才垫（要明显大于正常生成耗时）
+    // 锚点式防抖（改 #4，2026-11-20）：已经在等的那批又来了一条消息 —— 窗口要不要重新计？
+    //   旧行为=每来一条都重置成完整窗口，于是群里正常一问一答会把她一直往后推
+    //   （实测入站→首条 p50 5.26s / p90 9.62s，其中相当一部分是窗口被顺延，不是模型慢）。
+    //   现在按"谁在说"分档（学 MaiBot turn_trigger 的「续发 2s / 换人 0.5s」）：
+    //     同一个人续发 → 完整窗口（他那句没说完，等他说完）
+    //     换了个人说话 → otherSpeakerMs 短窗，让这句落进这一批就进场
+    //   enabled=false 退回旧行为（每条都重置）。
+    //   ⚠️ 缩短窗口不会让她刷屏：跑不跑由闸门（gate）+ reply-budget 在每条入站时决定。
+    anchor: {
+      enabled: true,
+      otherSpeakerMs: 500
+    }
   },
   // 发送保护
   send: {
@@ -428,13 +695,42 @@ export const DEFAULT_CONFIG = {
     rateWaitFirstMs: 12000,
     rateWaitMs: 2500,
     hardSplitAt: 4000,      // QQ 硬限制切分（0 = 不限制）
+    // ── 说完即收尾（2026-11-20，改 #1）───────────────────────────────
+    // 以前：send_message 发出去以后，循环还要再问模型一次"要不要收尾"。
+    // 实测每个 run 平均 2.25 次模型往返（p90 = 3），每轮输入 ~9.6K token，
+    // 而第二轮几乎不产出任何东西 —— 纯损耗，直接体现在首条延迟 p50 5.26s 上。
+    // 提示词里早就写着"调用成功就等于说完""不用再调 finish 收尾"，
+    // 代码却反着要求她再调一次 finish。现在让代码对齐提示词。
+    // 关掉（false）= 回到老行为（send_message 不结束循环）。
+    stopAfterSend: true,
+    // 一轮最多几个文字气泡（改 #2）。分条的正确表达是**一次调用传数组**，
+    // 不是连调 N 次 —— 连调时每一批都从 i=0 开始，条间节流全部失效，
+    // 实测自我连发间隔 <1000ms 占 63.0%（打字机效果就来自这里）。
+    // 超过这个数、且都是短句时，工具会驳回让模型合并到一次数组里。
+    maxBubblesPerRun: 6,
     // 拟人节奏（rhythm.js）：首条走"总延迟预算"，条间走随机抖动。
     // enabled=false 时完全回落到 minGapMs~maxGapMs 的旧行为。
     pace: {
       enabled: true,
       minMs: 1000,          // 条间最小间隔
       maxMs: 3000,          // 条间最大间隔
-      perCharMs: 20         // 每字附加（毫秒）
+      perCharMs: 20,        // 每字附加（毫秒）
+      // 读对方那条消息要花的基量（rhythm.readingDelayMs）：
+      // 以前首条延迟只看"自己要发多长"，不看"对方说了多长" ——
+      // 对方写三行和只回一个字，等的时间一模一样，这是很明显的机器特征。
+      reading: {
+        baseMs: 350,        // 任何消息都要先看一眼睛的固定开销
+        perCharMs: 25,      // 对方每多一个字多看一会儿
+        maxMs: 3500         // 一千字长文也只多等这么多（人不会盯着屏幕发呆）
+      },
+      // 深夜放慢：只放大"读 + 打"那两段，**不放大目标区间本身** ——
+      // 真人的深夜是"该回还是回，只是手上慢一点"，不是"回复变慢"。
+      night: {
+        enabled: true,
+        fromHour: 23,
+        toHour: 7,
+        factor: 1.5
+      }
     },
     // 发送前复核：白名单/暂停/预算在"判定之后、发送之前"可能已经变了
     // （中间夹着一次完整的模型生成）。关掉它 = 回到"入站放行过就一直发"。
@@ -447,6 +743,16 @@ export const DEFAULT_CONFIG = {
     despaceSplit: true,
     despaceMinChars: 10,    // 低于这个字数不动（人类短气泡几乎不用标点）
     despaceMaxChars: 30,    // 达到这个字数不动（人类 30+ 空格率 84.8%，她 9.1%，本来就比人干净）
+    // 出站软拆条（src/soft-split.js）：
+    //   提示词写了"单条尽量短，多数 ≤30 字"，实测长气泡占 40%+（rule-audit long-bubble 目标 8%）。
+    //   与其每轮花上下文叮嘱，不如在出站闸门按句末拆 —— 模型写小作文，用户看到几条短句。
+    //   0 = 关闭（回到"整段照发"）。
+    softSplitAt: 60,         // 达到这个字数才拆（60 以下算正常长度，不插手）
+    softSplitTargetAt: 40,   // 拆的目标段长：切点取这个长度内最后一个句末
+    // 出站括号动作剥除（src/paren-action.js）：
+    //   「（笑）」「（叹气）」这类写进正文的动作描写，是 AI 感的主要来源之一。
+    //   提示词叮嘱过"不写括号动作"，落地改成闸门直接摘 —— 省一段提示词，且 100% 生效。
+    stripParenAction: true,
   },
   // 连续对话（学自 Estrella「拟人对话逻辑」v1.4.2 的 talk-session）
   //   她刚回过谁，谁在这段时间内继续说 → 直接接住，不掷概率。
@@ -454,6 +760,11 @@ export const DEFAULT_CONFIG = {
   talk: {
     enabled: true,
     windowMs: 20000,          // 接话窗口（20 秒）
+    // 续命上限（m00001，2026-11-05）：锚点每发一句真文字，接话窗口从他这句重新起算
+    // （真人打字 30~60 秒很正常，20 秒窗口会被打字速度吃掉 → "聊着聊着不 @ 她就断"）。
+    // 但离她上一次回复超过这个上限的迟到消息不救活 —— 那是新开场，该走新开场的判定。
+    // 0 = 关掉续命（回到只认 windowMs 的旧行为）。
+    sustainMs: 300000,        // 5 分钟
     stickerTolerant: true,    // 文字后 2.5 秒内补的表情不结束对话
     // 口头禅抑制（src/phrase-guard.js）：量出"她最近是不是在重复自己"。
     // 起因：群友玩"付钱"梗 → 她接梗 → 写进日记 → 日记每天注入 → 变成口头禅。
@@ -472,6 +783,17 @@ export const DEFAULT_CONFIG = {
           pattern: '(给|打|付|收|转|掏|发|要|赚)钱|转账|红包|开价|收费|收钱|几个币|扫码|先付|五块|十块|一块钱|几毛'
         }
       ]
+    },
+    // 自我节奏（src/self-rhythm.js）：量她**自己**最近怎么说话。
+    // 与 phraseGuard 同源同时机（读过去的自己 → 矫偏），区别是一个管用词、一个管句式。
+    // 起因：提示词写了"反问十句里一两次"，实测拦不住——模型看不见自己说过几次。
+    // 量出来再喂回去，每轮 0 次模型调用。false = 关掉（回到只靠提示词叮嘱）。
+    selfRhythm: {
+      enabled: true,
+      windowMessages: 20,     // 只看最近多少条自己的发言
+      minSamples: 6,          // 少于这个条数不判定（一句反问就会是 50%，样本不足别乱说）
+      askRatioWarn: 0.45,     // 反问占比达到这个值提醒（真人闲聊 15~25%）
+      longRatioWarn: 0.5      // 长条（≥send.softSplitAt）占比达到这个值提醒
     }
   },
   // 拍一拍 / @（现实里的"肢体动作"，判据在 src/gesture.js）
@@ -564,6 +886,100 @@ export const DEFAULT_CONFIG = {
       enabled: true,
       toOtherFactor: 0.08,
       sideTalkFactor: 0.35
+    },
+    // 分寸（reply-gate.js 的 selfTalkMul，2026-11-04）：窗口内自我发言占比 → 概率乘数。
+    // 前面几个判据回答的都是"这条值不值得接"，这一项回答"还轮不轮得到我说"：
+    // 群里连着五轮都是它在自我接话 → 收一收；整晚没它开的口 → 主动一点。
+    //   minWindow     窗口（一般最近 30 条）不足这个数就不判断 —— 样本少时 3 条里 2 条是自己，
+    //                 可能只是刚打了个招呼
+    //   highRatio     ≥ 这个占比算"我话太多" → 乘 highFactor
+    //   lowRatio      ≤ 这个占比算"全场就我没开口" → 乘 lowFactor
+    //   lowMinWindow  "全场就我没开口"需要更长的窗口才成立（30 分钟没人说话后的第一句，
+    //                 多半是该接的，不该被"我好久没说了"硬顶上去）
+    // ⚠️ 只作用在概率路；@/点名/引用/私聊/被拍/关键词/连续对话在乘数之前就放行了。
+    selfTalk: {
+      enabled: true,
+      minWindow: 8,
+      highRatio: 0.5,
+      highFactor: 0.6,
+      lowMinWindow: 20,
+      lowRatio: 0.08,
+      lowFactor: 1.4
+    },
+    // 随机回复几率 · 像人（reply-chance.js，2026-11-10）：把「这一刻想不想说话」当成一个
+    // **有记忆的慢变量**，而不是每条消息独立掷一次同一个骰子。
+    // 前面几项管的是"这条值不值得接"，这一项管的是"她此刻话多还是话少"：
+    //   ① hourCurve  作息曲线（24 档，本地小时）。用之前做均值归一 —— 调曲线只改
+    //                "什么时候说"，不改"一天说多少"（总量仍归 replyBudget 管）。
+    //   ② drift      兴致漂移：同一个群连着回几句会越来越高，连着跳过会慢慢回落，
+    //                隔久了向 1 衰减。这才是"聊一阵 → 潜水一晚上"的来源。
+    //                状态落 data/reply-chance.json，重启后还认得这个群。
+    //   ③ refractory 刚说完话的短冷却：45 秒内被叫到照样回（必回不走这里），
+    //                但主动抢话的意愿只有 0.4 倍 —— 人不会上一句刚落就抢下一句。
+    //   ④ recover    连续跳过 N 批 → 缓慢回温，封顶 recoverMax。防"永远装死"。
+    // 关掉（enabled=false）就退回旧行为：概率只由 probability + 既有判据决定。
+    humanChance: {
+      enabled: true,
+      hourCurve: [
+        0.55, 0.45, 0.35, 0.30, 0.30, 0.35, // 0–5 凌晨：还醒着，但话少
+        0.45, 0.65, 0.85, 0.95, 1.00, 0.95, // 6–11 起床 / 通勤 / 上班
+        1.15, 1.10, 0.85, 0.85, 0.90, 1.00, // 12–17 午休一小波，下午最忙
+        1.15, 1.25, 1.30, 1.30, 1.20, 0.85  // 18–23 晚上是聊天高峰
+      ],
+      drift: {
+        min: 0.55,        // 再没兴致也不会低于这个（否则概率路径等于关掉）
+        max: 1.9,         // 再兴奋也有上限（否则热群里会变成刷屏）
+        up: 0.09,         // 回了一句 → ×1.09
+        down: 0.055,      // 跳过一批 → ×0.945
+        noise: 0.045,     // 每次再叠 ±4.5% 抖动，别让漂移走得整整齐齐
+        halfLifeMin: 90   // 90 分钟没动静 → 与 1 的差距衰减一半
+      },
+      refractoryMs: 45000,
+      refractoryFactor: 0.4,
+      recoverStep: 0.12,
+      recoverMax: 2.0,
+      minMul: 0.15,
+      maxMul: 2.6
+    },
+    // 唤醒预判（wake-gate.js，省钱层移植）：弱触发的概率唤醒先用一次极小请求判「这句要不要接」，
+    // 判不接就整轮不跑。默认 **关**（新装不额外多一次往返）；打开后只在群聊 + 弱触发路径生效，
+    // 被@/私聊/点名/关键词这些必回一律不预判，调用失败按「接」处理（fail-open）。
+    //   messages  预判时带最近多少条消息（越小越省，太少判不准）
+    cheapWakeGate: {
+      enabled: false,
+      messages: 12,
+      // 本地先手（localGateVerdict，2026-11-20）：预判提示词里那两条铁律
+      // （"行末标了（对某某说）→ 直接判不接" / "（聊到我，没叫我）→ 也判不接"）
+      // 本来就是 addressee.js 算出来的事实，模型只能照抄 —— 花一次 300~600 token 的往返
+      // 去问它是纯粹的延迟 + 钱。本地能判「不接」的先判掉，判不了才问模型。
+      //   toOtherSkip     最后一条明确是对别人说的（@别人 / 引用别人的话）→ 本地不接
+      //                   （预判提示词自己写着"直接判不接"，这条是照抄规则，默认开）
+      //   sideTalkSkip    最后两条来自两个不同的人（A 问 B 答）→ 默认 **关**：
+      //                   她已经用 sideTalkFactor 0.35 降过权了，再本地硬拦就等于
+      //                   "群里两个人一对话她就永远插不上嘴" —— 那是把她变哑巴，不是省钱
+      //   mentionOnlySkip 整窗都只是"聊到它"（mentionSelf 但没叫它）→ 默认 **关**：
+      //                   "小鲸鱼今天怎么没来"这种它完全接得上
+      // ⚠️ 本地规则只许判「不接」：本地判「接」等于绕过模型，会去接一堆接不上的话。
+      local: {
+        enabled: true,
+        toOtherSkip: true,
+        sideTalkSkip: false,
+        mentionOnlySkip: false
+      }
+    },
+    // 回复率闭环（reply-budget.js）：把「这个群一小时该回几条」当成控制目标，
+    // 而不是让 gate.probability 一个常数同时对 200 人热群和 3 人死群负责。
+    // 它只作用在**概率放行的那一条路**上；@/私聊/点名这类必回不经过它（只占额度）。
+    replyBudget: {
+      enabled: true,
+      // dryRun 默认跟着 gate.dryRun 走（现在是 true = 只记账不真拦）。
+      // 想单独放开先看一周 skip-log 的 reply-budget 行，再把 gate.dryRun 关掉。
+      dryRun: undefined,        // undefined = 继承 gate.dryRun
+      windowSec: 3600,          // 滑窗长度
+      perHourTarget: 6,         // 每窗口目标回复数（含强制轮折算后的占用）
+      minWindowSamples: 20,     // 少于这么多已评分批次就退回静态表
+      virtualRoundSec: 40,      // 40 秒内到达的消息算同一批，只计一次需求
+      maxCountedIds: 2000
     }
   },
   // 存储
@@ -578,6 +994,11 @@ export const DEFAULT_CONFIG = {
     // ⚠️ 这两项必须显式登记：没登记时 windowLimitsOf 会回落到私聊值（= 不缩小）。
     pastStateGroupLimit: 20,
     pastStateGroupMaxChars: 2000,
+    // 语义关键词保护（2026-10-31「开盒事故」）：命中这些词的短消息 value 一律不判 low。
+    // 起因：「挖槽，盒」3 个字被 valueOf 的 ≤4 字 low 判据丢掉，而它正是下一轮
+    // 「把调戏你的开盒了」的消歧现场——没了它，"开别人"被理解成"开盒主人"。
+    // 长度封顶 12 字：防长句里偶然带关键词就整条免检。
+    pastKeywordGuard: ['盒', '开盒', '人肉', '挂人', '实名', '住址', '身份证'],
     // 保护项（P1）：@我 / @全体 / 提到我 的消息及其前后各 N 条，淘汰时**最后**才丢。
     // 0 = 关掉保护（退回纯时间窗口）。判据在 past-window.js。
     pastProtectRadius: 2,
@@ -621,6 +1042,11 @@ export const DEFAULT_CONFIG = {
     // ⚠️ 不设的话「谁在要什么」一个人一条就能把 maxLines 吃满 ——
     //   实测某个群的生产摘要只剩这一个槽，承诺/决定/事实一条不剩。
     perSlotMax: 3,
+    // 带来源（2026-11-04）：渲染进提示词时，每条尾部补「（张三说）」。
+    // 数据一直都在 —— applyEdits 的 sources 把来源消息本地 id 存进了条目的 src，
+    // 只是渲染侧从来没读过它。它只影响**提示词文本**，磁盘上的 summary 不动。
+    // 关掉 = 退回无人称的会议纪要（旧行为），认不出来的人一律不加，绝不写"（某人）"。
+    withSource: true,
     minPending: 12,     // 窗口外攒够多少条才值得压一次
     maxBatch: 60,       // 单次最多压多少条
     minIntervalMs: 1800000,  // 同一会话最快 30 分钟压一次（别跟主流程抢钱）
@@ -665,7 +1091,30 @@ export const DEFAULT_CONFIG = {
     // 按场景装载工具包（tool-scene.js，仅群聊）。46 个工具定义 18,072 字符，
     // 比整个人格提示词还大一倍，而实测只有 5 个工具做了 95% 的活。
     // false = 退回"每轮全挂"（改动前的行为），用于排查"她说自己不会唱歌"这类问题。
-    sceneTrim: true
+    sceneTrim: true,
+    // 动作级工具权限（tool-policy.js，2026-10-31 的同赛道对标 P0-1）
+    //   以前"能不能做这个动作"只有一行判断：masterOnly && !isMaster，
+    //   而 masterOnly 只标了 3 个工具（schedule_task / send_file / dsh_task）。
+    //   于是 dsh_task 之外真正能碰本机的、能改记忆的、能联网抓网页的，
+    //   对所有白名单用户全开 —— 主人号一旦被盗等于把整台机器交出去。
+    //   同类项目把这件事做成产品特性：dsh-qqbot 有 approval-channel + restrictPaths，
+    //   qq-agent 的 allowSend 默认 false。这里把默认改回来的落点。
+    //
+    //   ⚠️ 默认值刻意等于"今天的行为"：deny/allow 都是空数组时，
+    //   判定结果与改动前的 switchAllowed 逐条一致（test/test-tool-policy.mjs 有 41×6 的等价锁）。
+    //   出问题的时候 `enabled:false` 就是一键回到昨天。
+    policy: {
+      enabled: true,
+      // 未登记的工具（插件）默认放行并记一次日志；true = 反过来，默认拒绝。
+      denyByDefault: false,
+      // 黑名单：最高优先级，主人也不例外（表达"这个动作谁都别做"）。
+      deny: [],
+      // 非空 = 白名单模式，只放行列出的工具。
+      allow: [],
+      // true = 主人触发时可以无视 where（群聊专属动作在私聊里也放行）。
+      // needs 永远生效 —— 没配视觉模型，主人来了也看不了图。
+      masterOverride: false
+    }
   },
   // 失败可见化（src/error-reply.js，2026-10-29 学自 AstrBot 的 persona_error_reply）
   //   以前模型彻底失败时只有一行 console.error：用户端看到的静默和"她决定不接话"
@@ -736,6 +1185,34 @@ export const DEFAULT_CONFIG = {
     recallAssocMax: 1,
     recallMaxGeneration: 4
   },
+  // 黑话参考（jargon.js，2026-11-04）：这批消息里出现的已知词，机械匹配出来连释义一起贴上。
+  // 为什么要它：群梗库/梗百科全靠模型**主动调** search_meme 才看得到，而它不认识那个词的
+  // 时候根本想不到去查 —— 于是把"典"读成"典型"、把"急了"当陈述，一本正经接一句错的。
+  // 只给参考，不给台词（段头写明"不一定对得上这个群的用法、别念释义"）。
+  // 2026-11-07 接梗版：词条多了「可回」示例（从用法里抠一句示范回法），
+  // 段头也从"看懂就行"改成"接住话"，并支持别名（"暴漫"→"暴走漫画"）。
+  jargon: {
+    enabled: true,
+    limit: 4,            // 最多几条（再多就变成词典，模型会去复述它）
+    perItemChars: 60,    // 单条释义截断
+    perReplyChars: 24,   // 「可回」示例截断（示范一句就够，不是台词本）
+    maxScan: 40,         // 最多回头扫多少条消息
+    group: true,         // 群梗库（data/memes.json，只读正式库，候选池永不参与）
+    wiki: true           // 梗百科（data/memewiki/wiki.json，6792 条；关掉省一次索引加载）
+  },
+  // 贴吧语料库（tieba-corpus.js，2026-11-08）：从贴吧楼层量出来的"人怎么说话"。
+  // 为什么要它：humanVoice 那套规则能防"播音腔"，防不了"AI 味"——句子太完整、
+  // 处处解释和总结、每句都像在写说明文。贴吧语感正好相反：短句、一句一停、
+  // 反问多于陈述、句尾挂着"吧/呗/啊/咯"、而且不解释自己的话。这些靠人写规则写不出来。
+  // 只给画像和例句（"只学语气，别抄内容"），不给台词；关掉整段消失，提示词逐字回到从前。
+  // 数据在 src/data/tieba-corpus/corpus.json（随程序发布，不在用户 data/ 里）。
+  tiebaCorpus: {
+    enabled: true,
+    mode: 'both',        // hint（只给画像）| sample（只给例句）| both
+    strength: 'medium',  // light | medium | strong —— 只改措辞强度，不改内容
+    maxSamples: 4,       // 例句最多几条（再多就变成台词本，模型会逐条复述）
+    chars: 420           // 整段上限（context-budget 那边还有一层配额）
+  },
   // 反思层（reflection.js，2026-10-26）：不看"有没有人叫我"，定期把没处理过的消息
   // 按人分组各喂一次，提取长期事实。它补的是"只有被 @ 的人才会被记住"这个洞。
   // ⚠️ 这是唯一一个会「按人数 × 会话数」放大模型调用的模块，预算三闸都在这里。
@@ -773,7 +1250,56 @@ export const DEFAULT_CONFIG = {
   // 设为 enabled:false 就整段不注入，退回原来的单行情绪提示。
   vibe: {
     enabled: true,
-    halfLifeMin: 40
+    halfLifeMin: 40,
+    // 精力 / 社交意愿（第三维，2026-11-03，**默认关**）。
+    // 情绪之外还有两个没名字的底色："这会儿有点乏"、"这会儿不想接话" ——
+    // 它们不属于那 14 种情绪，却直接决定句子长短和要不要起话头。
+    // 关着的理由：和 mood.score / vibe.blend 三者叠加时容易写出自相矛盾的提示词，
+    // 先按需打开；打开后才会有【这会儿不太想接话】【有点乏】这类段。
+    sociability: false,
+    sociabilityHalfLifeMin: 90,   // 乏劲儿的半衰期比情绪长（情绪 40 分钟）
+    sociabilityThreshold: 0.15    // 偏离中间值多少才值得说一句
+  },
+  // 群友人格画像（member-profile.js）：MaiBot"心理学人格模型"的本地降维版。
+  // 四个粗粒度维度（亲和/情绪/说话/群里），纯本地统计 + 按 QQ 加权平均持久化，零模型调用。
+  // 只在"当前说话者"有足够样本（≥ minSamples）时注入提示词；样本不足整段不出现。
+  // 和 style-profile（怎么说话）、facts（他是谁）、relation（我们什么关系）三者分工，不重复。
+  memberProfile: {
+    enabled: true,
+    minSamples: 12,          // 样本不足就不给画像（宁可不说，也别带偏）
+    limit: 80                // 每次观察只看最近多少条消息
+  },
+  // 好感度（affinity.js）：这个人和它现在多近，一个数，按 QQ 跨群，会淡。
+  //
+  // 和 relation（记忆里那段自然语言）分工不同：relation 记的是"我知道他什么事"，
+  // 这里记的是"我更想搭理谁"。前者进提示词当事实，后者**只做行为调制**
+  // （气泡预算/回得快不快/敢不敢损），提示词里只出现一句定性说法，永远不出现数字。
+  //
+  // 两条腿：日常信号（local，±0.02/次，封顶 0.35，7 天半衰）撑不起"自己人"；
+  // 真要走到极端，只能靠模型显式记的那笔（explicit，±0.15/次，一天最多 6 笔，30 天半衰）。
+  // 这个上限是刻意的 —— 纯工具驱动的数字必然会被按到全群顶格，MumuBot 就因为
+  // 这件事把整个好感度功能删了（见 CHANGELOG）。给它一个攒不到头的天花板。
+  affinity: {
+    enabled: true,
+    halfLifeDays: 30,        // 真发生过的事记得久
+    localHalfLifeDays: 7,    // 日常感觉不联系就淡
+    maxStep: 0.15,           // 单次显式调整硬上限
+    dailyCap: 6,             // 一天最多记几笔（防模型把它当按钮按）
+    localCap: 0.35,          // 日常那条腿的封顶
+    localStep: 0.02,         // 日常单次步长
+    minShow: 0.25            // 低于这个不注入提示词（不占预算）
+  },
+  // 顶用教训（promotion.js，批次 D1）：从真实反馈里攒出来、已经批过的行为级教训。
+  //
+  // 这条路的三段都有自己的闸门：先攒证据（promote-lessons.mjs 扫会话），
+  // 再人工晋升（--promote），最后才在这里注入。**注入只认 promoted**，
+  // 而且只在它被攒出来的那个会话说 —— 跨群的证据本来就不合并，注入时也不破例。
+  // 没有教训时整段不出现（空串不占预算）。
+  lessons: {
+    enabled: true,
+    limit: 3,               // 最多注入几条（多了就变训话）
+    maxChars: 400,          // 整段硬上限
+    checkPersonaVersion: false // 开了就要求教训的人设指纹与当前一致
   },
   // 本地日记（学自实施包 08）：每天给每个聊得来的会话写一篇她自己的日记。
   //   只写"已经过完的那一天"（默认早上 6 点后补昨天），一天一篇、不覆盖。
@@ -811,8 +1337,20 @@ export const DEFAULT_CONFIG = {
     closeToTray: true         // 点关闭 = 最小化到托盘
   },
   // 预算保险丝：今日估算成本达到上限（元）自动暂停；0 = 不限制
+  //
+  // dailyTokens / trimAt 是 2026-10-31 P1-1 加的**中间档**，与 dailyCostYuan 分工：
+  //   · dailyCostYuan 到顶 = 暂停（`pauseReason='budget'`，行为一个字没变）；
+  //   · dailyTokens 到顶 = 降档（degrade）：停主动发言，被 @ / 私聊照常回；
+  //   · 用到 trimAt（默认 85%）= 轻省（trim）：这一轮只砍可重算的段
+  //     （往事摘要/日记/表情库/参与度参考，见 usage-gate.js 的 SAVING_DROP）。
+  //
+  // ⚠️ 两个新键的默认值必须"等于没配"：dailyTokens=0 表示没有这条上限，
+  //    于是 usageGate() 恒返回 ok —— 没调过配置的人，行为与改造前逐字相同。
+  //    这条等价性是 `test/test-usage-gate.mjs` 的第一条断言，改动默认值会当场报红。
   budget: {
-    dailyCostYuan: 0
+    dailyCostYuan: 0,
+    dailyTokens: 0,           // 今日 token 上限；0 = 不限制（默认与旧行为等价）
+    trimAt: 0.85              // 用到上限的这个比例开始砍可重算段；只接受 (0,1]
   }
 };
 
@@ -923,6 +1461,58 @@ export function identityProblems(cfg) {
   return out;
 }
 
+// ── 配置备份池（P2-8，2026-11-02，学 Estrella configBackupPath）──────────
+//
+// 轮转备份：每次成功落盘后把好配置同步进备份池（config-backup-0.json 最新，
+// 最多 CONFIG_BACKUP_KEEP 份）。损坏时按新→旧找第一份能解析的恢复。
+// 纪律：
+//   · 备份失败绝不影响主写盘（备份是保命垫，不能变成新的故障点）。
+//   · 恢复出的配置过 healMaskedSecrets + applySchema —— 和主路径同一条流水线，
+//     不能"备份读出来就直接用"：备份里的掩码同样会污染请求。
+//   · 恢复动作写进 configIntegrity.recoveredFrom，/api/status 能看见"现在是备份在跑"。
+
+export const CONFIG_BACKUP_KEEP = 5;
+
+/** 备份池文件名：config-backup-<n>.json，n=0 最新。 */
+export function configBackupPath(n) {
+  return path.join(DATA_DIR, `config-backup-${Number(n) || 0}.json`);
+}
+
+/** 读备份池里最新的一份可用配置（新→旧）。返回 null = 池子空/全坏。 */
+function readLatestBackup() {
+  for (let n = 0; n < CONFIG_BACKUP_KEEP; n += 1) {
+    const p = configBackupPath(n);
+    try {
+      const text = fs.readFileSync(p, 'utf8');
+      const data = JSON.parse(text);
+      if (data && typeof data === 'object' && !Array.isArray(data)) return { n, data, path: p };
+    } catch { /* 这份坏了，试下一份 */ }
+  }
+  return null;
+}
+
+/**
+ * 把刚成功落盘的配置轮转进备份池（读旧→写新→删最老）。
+ * 备份与主文件分开写：主文件原子写成功 ≠ 备份成功，反过来也一样 ——
+ * 一份坏了另一份还在，这正是备份存在的意义。
+ */
+function rotateConfigBackup(cfg) {
+  try {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    // 读旧：把现有备份 0..K-2 上移成 1..K-1（同目录 rename，和隔离档同一纪律）
+    for (let n = CONFIG_BACKUP_KEEP - 2; n >= 0; n -= 1) {
+      const from = configBackupPath(n);
+      const to = configBackupPath(n + 1);
+      if (fs.existsSync(from)) fs.renameSync(from, to);
+    }
+    // 写新：备份 0 = 刚落盘的好配置。走唯一原子写实现（C2 契约）——
+    // 备份文件写一半 = 备份池里躺了一份假好配置。
+    writeJsonAtomic(configBackupPath(0), cfg);
+  } catch (error) {
+    console.warn('[config] 备份轮转失败（不影响本次保存）:', error?.message ?? error);
+  }
+}
+
 /** 供 /api/status 暴露，让控制台能显示"你现在跑在出厂配置上"。 */
 export function getConfigIntegrity() {
   return { ...configIntegrity };
@@ -976,9 +1566,26 @@ export function loadConfig() {
       // 这一行最重要：把坏文件留下来。它可能只是结尾少个括号，手工就能救回来；
       // 一旦被默认值覆盖就永远没了。
       console.error(
-        `[config] ⚠️ 配置文件${status === 'corrupt' ? '损坏' : '读不出来'}，已按出厂设置启动 —— ` +
-        `人设/密钥/白名单全部为空。原文件已保留为：${quarantined || CONFIG_FILE}`
+        `[config] ⚠️ 配置文件${status === 'corrupt' ? '损坏' : '读不出来'}（原文件已留档：${quarantined || CONFIG_FILE}）`
       );
+      // ── P2-8（2026-11-02）：先试备份池，出厂默认只是最后防线 ──
+      // 隔离留档保住了坏文件的证据，但没保住能跑的配置 —— API Key/人设/白名单
+      // 是长期积累的东西，断电写坏一次就清零，比"数据丢了"更糟的是
+      // "机器人换了个人格继续说话"。备份池来自每次成功落盘后的轮转（rotateConfigBackup）。
+      const backup = readLatestBackup();
+      if (backup) {
+        try {
+          cfg = healMaskedSecrets(deepMerge(DEFAULT_CONFIG, backup.data));
+          cfg = applySchema(cfg, backup.data);
+          configIntegrity = { ...configIntegrity, status: 'recovered', recoveredFrom: backup.path };
+          console.error(`[config] ↩️ 已从最近的好备份恢复（${path.basename(backup.path)}，是备份时刻的配置）。请尽快在面板里检查一遍。`);
+        } catch (recoverError) {
+          cfg = structuredClone(DEFAULT_CONFIG);
+          console.error('[config] ⚠️ 备份也读不出来（', recoverError?.message ?? recoverError, '）—— 按出厂设置启动，人设/密钥/白名单全部为空。');
+        }
+      } else {
+        console.error('[config] ⚠️ 没有可用备份，按出厂设置启动 —— 人设/密钥/白名单全部为空。');
+      }
     }
   }
 
@@ -1043,10 +1650,14 @@ export function updateConfig(patch) {
   // 而那正是这道闸存在的意义（让人看见"她现在跑在空人设上"）。
   configIntegrity = { ...configIntegrity, identityProblems: identityProblems(currentConfig), checkedAt: Date.now() };
   auditAllowChange(before, snapshotAllow(currentConfig));
-  fs.mkdirSync(DATA_DIR, { recursive: true });
-  const tmp = `${CONFIG_FILE}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(currentConfig, null, 2), 'utf8');
-  fs.renameSync(tmp, CONFIG_FILE);
+  // P0-3 修的并发 bug：这里原来是**固定名** `${CONFIG_FILE}.tmp`。
+  // config.json 里存着 apiKey 明文，而它有两个写入方（面板 /api/config、
+  // 控制台 /api/mobile/config）和两个进程形态（Electron 桌面、`npm run server`）。
+  // 固定 tmp 名让"同时保存"变成"互相覆盖 tmp，然后各自把对方的内容 rename 成自己的结果"。
+  // 另外这里以前连 catch 都没有：写盘失败会把异常抛进 HTTP 处理链。
+  writeJsonAtomic(CONFIG_FILE, currentConfig);
+  // P2-8：落盘成功才轮转备份 —— 备份池里永远只有"验证写进去了"的好配置。
+  rotateConfigBackup(currentConfig);
   return currentConfig;
 }
 
@@ -1060,10 +1671,10 @@ export function scheduleConfigSave() {
   clearTimeout(saveTimers.get('cfg'));
   saveTimers.set('cfg', setTimeout(() => {
     try {
-      fs.mkdirSync(DATA_DIR, { recursive: true });
-      const tmp = `${CONFIG_FILE}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify(getConfig(), null, 2), 'utf8');
-      fs.renameSync(tmp, CONFIG_FILE);
+      // P0-3：同 updateConfig —— 固定 tmp 名换成带 pid/序号的唯一名。
+      writeJsonAtomic(CONFIG_FILE, getConfig());
+      // P2-8：防抖保存成功也进备份池（面板高频改动的最后状态也是好配置）。
+      rotateConfigBackup(getConfig());
     } catch (error) {
       console.error('[config] 保存失败:', error);
     }

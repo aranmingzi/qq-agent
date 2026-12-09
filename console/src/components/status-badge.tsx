@@ -15,7 +15,7 @@ export const sessionStatusMeta: Record<
   running: {
     label: '运行中',
     description: '模型正在处理本次会话',
-    className: 'border-primary/20 bg-primary-soft text-primary',
+    className: 'border-foreground/20 bg-primary-soft text-foreground',
     icon: Loader2,
   },
   done: {

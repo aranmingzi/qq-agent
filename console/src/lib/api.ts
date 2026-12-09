@@ -1,10 +1,12 @@
 import type {
   AppConfig,
   AppStatus,
-  BrainPreset,
-  Capabilities,
+  CacheStatDay,
+  CacheStats,
   ChatMessage,
   ChatSummary,
+  EnsureQrResult,
+  HomeSummary,
   ModelConfigBundle,
   Mood,
   OneBotAccountItem,
@@ -18,11 +20,19 @@ import type {
   SnowLumaLoginInfo,
   SnowLumaLogLine,
   SnowLumaQrInfo,
+  SongEngineStatus,
+  SongJob,
+  GsvTrainingStatus,
   TokenUsage,
-  ToolParam,
 } from '@/types';
-import { demoPresets } from '@/lib/demo-data';
 import { chatLabel, maskSecret } from '@/lib/format';
+import { asNumber, asRecord, asString } from '@/lib/api/primitives';
+import { normalizePresets } from '@/lib/api/presets';
+import { normalizeCapabilities } from '@/lib/api/capabilities';
+
+// 保留稳定入口；按资源拆分的转换器可在不经过 HTTP 的情况下独立测试。
+export { normalizePresets } from '@/lib/api/presets';
+export { normalizeCapabilities } from '@/lib/api/capabilities';
 
 export class ApiError extends Error {
   status: number;
@@ -52,17 +62,6 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   return data as T;
 }
 
-const asRecord = (value: unknown): Record<string, unknown> =>
-  value && typeof value === 'object' ? (value as Record<string, unknown>) : {};
-
-const asNumber = (value: unknown, fallback = 0) => {
-  const number = Number(value);
-  return Number.isFinite(number) ? number : fallback;
-};
-
-const asString = (value: unknown, fallback = '') =>
-  typeof value === 'string' ? value : fallback;
-
 function normalizeUsage(raw: unknown): TokenUsage {
   const value = asRecord(raw);
   return {
@@ -70,6 +69,9 @@ function normalizeUsage(raw: unknown): TokenUsage {
     completionTokens: asNumber(value.completionTokens),
     totalTokens: asNumber(value.totalTokens),
     calls: asNumber(value.calls),
+    // 缓存命中的 token（P1-2）。可选字段：/api/status 的 usage 里有没有
+    // 取决于账本是否带 cachedTokens —— 老账本没有，不能替它猜 0。
+    cachedTokens: value.cachedTokens == null ? undefined : asNumber(value.cachedTokens),
   };
 }
 
@@ -153,6 +155,51 @@ function normalizeSessionMessage(raw: unknown): SessionMessage | null {
   return null;
 }
 
+function normalizeDroppedList(raw: unknown): { name: string; chars: number; reason: string }[] | undefined {
+  return Array.isArray(raw)
+    ? raw.map((item) => {
+        const d = asRecord(item);
+        return { name: asString(d.name), chars: asNumber(d.chars), reason: asString(d.reason) };
+      })
+    : undefined;
+}
+
+function normalizeClippedList(raw: unknown): { name: string; clipped: number; kept: number }[] | undefined {
+  return Array.isArray(raw)
+    ? raw.map((item) => {
+        const d = asRecord(item);
+        return { name: asString(d.name), clipped: asNumber(d.clipped), kept: asNumber(d.kept) };
+      })
+    : undefined;
+}
+
+function normalizePromptBudget(raw: unknown): SessionDetail['promptBudget'] | undefined {
+  const budget = asRecord(raw);
+  if (!budget) return undefined;
+  const layer = (input: unknown) => {
+    const l = asRecord(input);
+    if (!l) return undefined;
+    return {
+      chars: asNumber(l.chars),
+      dropped: normalizeDroppedList(l.dropped),
+      clipped: normalizeClippedList(l.clipped),
+      over: l.over === true,
+    };
+  };
+  const pastRaw = asRecord(budget.past);
+  return {
+    system: layer(budget.system),
+    user: layer(budget.user),
+    past: pastRaw
+      ? {
+          count: asNumber(pastRaw.count),
+          protectKept: asNumber(pastRaw.protectKept),
+          folded: asNumber(pastRaw.folded),
+          dropped: asNumber(pastRaw.dropped),
+        }
+      : undefined,
+  };
+}
 export function normalizeSessionDetail(raw: unknown): SessionDetail {
   const value = asRecord(raw);
   const summary = normalizeSessionSummary(value);
@@ -176,6 +223,7 @@ export function normalizeSessionDetail(raw: unknown): SessionDetail {
     systemPrompt: asString(value.systemPrompt) || undefined,
     userPrompt: asString(value.userPrompt) || undefined,
     promptChars: value.promptChars == null ? undefined : asNumber(value.promptChars),
+    promptBudget: normalizePromptBudget(value.promptBudget),
     messages,
     sent,
     error: value.error == null ? null : asString(value.error),
@@ -212,6 +260,8 @@ export function normalizeStatusPayload(raw: unknown): AppStatus {
       running: Boolean(snowluma.running),
       dir: asString(snowluma.dir),
       webuiUrl: asString(snowluma.webuiUrl),
+      remote: Boolean(snowluma.remote),
+      endpoint: asString(snowluma.endpoint),
     },
     orchestrator: {
       model: asString(orchestrator.model, '—'),
@@ -224,6 +274,7 @@ export function normalizeStatusPayload(raw: unknown): AppStatus {
       promptTokens: asNumber(usage.promptTokens),
       completionTokens: asNumber(usage.completionTokens),
       totalTokens: asNumber(usage.totalTokens),
+      cachedTokens: usage.cachedTokens == null ? undefined : asNumber(usage.cachedTokens),
       dayKey: asString(usage.dayKey),
       cost: asNumber(usage.cost),
     },
@@ -313,29 +364,6 @@ export function normalizeConfig(raw: unknown): ModelConfigBundle {
   };
 }
 
-/**
- * /api/presets 只返回展示字段，不返回数值。这里以项目 brain-presets.js 的当前值为准，
- * 后端新增/调整预设时应改为由接口返回这些字段（见 DESIGN.md 的假设）。
- */
-export function normalizePresets(raw: unknown): BrainPreset[] {
-  const value = asRecord(raw);
-  const list = Array.isArray(value.presets) ? value.presets : [];
-  if (!list.length) return demoPresets;
-  return list
-    .map((item) => {
-      const entry = asRecord(item);
-      const id = asString(entry.id);
-      const base = demoPresets.find((preset) => preset.id === id);
-      if (!base) return null;
-      return {
-        ...base,
-        name: asString(entry.name, base.name),
-        description: asString(entry.desc, base.description),
-      };
-    })
-    .filter((preset): preset is BrainPreset => Boolean(preset));
-}
-
 export function normalizeChats(raw: unknown): ChatSummary[] {
   const value = asRecord(raw);
   const list = Array.isArray(value.chats) ? value.chats : [];
@@ -373,84 +401,49 @@ export function normalizeChatMessages(raw: unknown): ChatMessage[] {
   });
 }
 
-export function normalizeCapabilities(raw: unknown): Capabilities {
-  const value = asRecord(raw);
-  const features = asRecord(value.features);
-  const search = asRecord(features.search);
-  const scheduled = asRecord(features.scheduled);
-  const tools = Array.isArray(value.tools)
-    ? value.tools.map((item) => {
-        const entry = asRecord(item);
-        const params: ToolParam[] = Array.isArray(entry.params)
-          ? entry.params.map((param) => {
-              if (typeof param === 'string') {
-                return { name: param, type: undefined, required: undefined, description: undefined };
-              }
-              const record = asRecord(param);
-              return {
-                name: asString(record.name),
-                type: record.type == null ? undefined : String(record.type),
-                required:
-                  typeof record.required === 'boolean' ? record.required : undefined,
-                description: asString(record.description) || undefined,
-              };
-            })
-          : [];
-        return {
-          name: asString(entry.name),
-          group: asString(entry.group, '其它'),
-          description: asString(entry.description),
-          masterOnly: Boolean(entry.masterOnly),
-          params,
-        };
-      })
-    : [];
-
-  return {
-    total: asNumber(value.total, tools.length),
-    tools,
-    features: {
-      identityModes: Array.isArray(features.identityModes)
-        ? features.identityModes.map(String)
-        : [],
-      kb: asString(features.kb, 'missing'),
-      search: {
-        enabled: Boolean(search.enabled),
-        provider: asString(search.provider, 'auto'),
-        anysearchAvailable: Boolean(search.anysearchAvailable),
-        effective: asString(search.effective, '—'),
-      },
-      scheduled: {
-        count: asNumber(scheduled.count),
-        items: Array.isArray(scheduled.items) ? scheduled.items : [],
-      },
-    },
-  };
-}
-
 export function normalizeLogs(raw: unknown): SnowLumaLogLine[] {
   const value = asRecord(raw);
   const list = Array.isArray(value.logs) ? value.logs : [];
   const now = Date.now();
   return list.map((line, index) => {
-    const text = typeof line === 'string' ? line : JSON.stringify(line);
-    const level = /error|fail|timeout/i.test(text)
+    // 服务端 /api/snowluma/logs 每行是 { at, stream, text }（src/app.js 的 pushSnowlumaLog）。
+    // 这里以前对非字符串直接 JSON.stringify，面板上整行就变成
+    // {"at":…,"stream":"stderr","text":"…"} 原始 JSON —— 还因为以 { 开头走了 JSON 语法高亮，
+    // 看着像"日志坏了"。取 text 就够，stream 只用来判级别。
+    //
+    // at 也是同一个坑：以前一律写 Date.now()，每 5s 轮询一次就把整页时间刷成"现在"，
+    // 于是相隔半分钟的三次预检报错挤在同一秒，看起来像同一句重复渲染了三条。
+    const item =
+      line && typeof line === 'object' && !Array.isArray(line)
+        ? (line as Record<string, unknown>)
+        : null;
+    const text = item
+      ? asString(item.text) || asString(item.message) || asString(item.line) || JSON.stringify(item)
+      : typeof line === 'string'
+        ? line
+        : JSON.stringify(line);
+    const stamp = item ? asNumber(item.at, now) : now;
+    // stderr 只在"没有更明确的错误/警告字样"时兜底成 warn：
+    // NapCat 引导器的正常进度也会走 stderr，全标成 error 就没人看级别了。
+    const level = /error|失败|异常|fail|timeout/i.test(text)
       ? 'error'
-      : /warn|delay|retry/i.test(text)
+      : /warn|警告|delay|retry|预检/i.test(text)
         ? 'warn'
-        : /debug|event/i.test(text)
-          ? 'debug'
-          : 'info';
+        : item && item.stream === 'stderr'
+          ? 'warn'
+          : /debug|event/i.test(text)
+            ? 'debug'
+            : 'info';
     return {
       id: `live-log-${now}-${index}`,
-      at: now,
+      at: stamp > 0 ? stamp : now,
       level,
       text,
     };
   });
 }
 
-// ── 运行体检 / 表达库（2026-10-22 生态借鉴落地）──────────────────────────────
+// ── 运行体检 / 表达库（2026-10-22 架构借鉴落地）──────────────────────────────
 //
 // 这三块数据的共同点：**都是"她自己的运行状态"，不是配置**。
 // 所以归一化的纪律是「缺字段就省略，不编默认值」—— 编了会让人以为系统真检测过。
@@ -688,6 +681,10 @@ export interface GateDecision {
     lengthFit: number;
     count: number;
     senders: number;
+    /** 窗口里一共几条消息（含她自己说的）。0 = 没传窗口（老记录）。 */
+    windowN?: number;
+    /** 窗口里她自己占的比例（0~1）—— 她看不到自己说过多少，这是唯一来源。 */
+    selfRatio?: number;
   } | null;
   /** 说"等被叫"时剩下多久（毫秒）。 */
   waitRemainingMs: number;
@@ -698,6 +695,8 @@ export interface GateDecision {
   sideTalk: boolean;
   /** 寻址降权倍率（1 = 没降）。 */
   addrMul: number;
+  /** 分寸：自我发言占比的调制倍率（1 = 没调；0.6 = 少说点；1.4 = 该多说点）。 */
+  selfTalkMul?: number;
 }
 
 export function normalizeGateDecisions(raw: unknown): GateDecision[] {
@@ -723,6 +722,7 @@ export function normalizeGateDecisions(raw: unknown): GateDecision[] {
       toOther: item.toOther === true,
       sideTalk: item.sideTalk === true,
       addrMul: asNumber(item.addrMul, 1),
+      selfTalkMul: typeof item.selfTalkMul === 'number' ? item.selfTalkMul : undefined,
       signals: hasSignals
         ? {
             question: sig.question === 1 || sig.question === true,
@@ -732,6 +732,9 @@ export function normalizeGateDecisions(raw: unknown): GateDecision[] {
             lengthFit: asNumber(sig.lengthFit, 0),
             count: asNumber(sig.count, 0),
             senders: asNumber(sig.senders, 0),
+            // 老记录里没有这两个字段 —— 留 undefined，前端据此不显示这一格。
+            windowN: typeof sig.windowN === 'number' ? sig.windowN : undefined,
+            selfRatio: typeof sig.selfRatio === 'number' ? sig.selfRatio : undefined,
           }
         : null,
     };
@@ -792,11 +795,129 @@ export function normalizeMentionWait(raw: unknown): MentionWaitItem[] {
   });
 }
 
+// ── 贴吧语料库 ──────────────────────────────────────────────────────────────
+// 这份语料是「语气画像」，不是台词本：面板上显示的 text 就是真正进提示词的那段，
+// 关掉开关时后端返回空串 —— 所见即所注入，不靠人相信。
+
+export type TiebaCorpusMode = 'hint' | 'sample' | 'both';
+export type TiebaCorpusStrength = 'light' | 'medium' | 'strong';
+
+export interface TiebaCorpusStats {
+  total: number;
+  avgLen: number;
+  median: number;
+  shortRatio: number;
+  questionRatio: number;
+  ellipsisRatio: number;
+  noEndPunctRatio: number;
+}
+
+export interface TiebaCorpusSource {
+  forum: string;
+  count: number;
+}
+
+export interface TiebaCorpusPattern {
+  label: string;
+  examples: string[];
+}
+
+export interface TiebaCorpusState {
+  installed: boolean;
+  version: number;
+  builtAt: number;
+  stats: TiebaCorpusStats | null;
+  sources: TiebaCorpusSource[];
+  samples: string[];
+  patterns: TiebaCorpusPattern[];
+  enders: string[];
+  openers: string[];
+  enabled: boolean;
+  mode: TiebaCorpusMode;
+  strength: TiebaCorpusStrength;
+  maxSamples: number;
+  /** 按当前配置真正会进提示词的段落；开关关闭时是空串。 */
+  text: string;
+}
+
+export function normalizeTiebaCorpus(raw: unknown): TiebaCorpusState {
+  const value = asRecord(raw);
+  const stats = asRecord(value.stats);
+  const sources = Array.isArray(value.sources) ? value.sources : [];
+  const samples = Array.isArray(value.samples) ? value.samples : [];
+  const patterns = Array.isArray(value.patterns) ? value.patterns : [];
+  const words = (list: unknown) =>
+    (Array.isArray(list) ? list : []).map((item) =>
+      typeof item === 'string' ? item : asString(asRecord(item).w),
+    ).filter(Boolean);
+  const mode = String(value.mode ?? 'both');
+  const strength = String(value.strength ?? 'medium');
+  return {
+    installed: value.installed === true,
+    version: asNumber(value.version, 1),
+    builtAt: asNumber(value.builtAt, 0),
+    stats: value.stats ? {
+      total: asNumber(stats.total, 0),
+      avgLen: asNumber(stats.avgLen, 0),
+      median: asNumber(stats.median, 0),
+      shortRatio: asNumber(stats.shortRatio, 0),
+      questionRatio: asNumber(stats.questionRatio, 0),
+      ellipsisRatio: asNumber(stats.ellipsisRatio, 0),
+      noEndPunctRatio: asNumber(stats.noEndPunctRatio, 0),
+    } : null,
+    sources: sources.map((item) => {
+      const row = asRecord(item);
+      return { forum: asString(row.forum), count: asNumber(row.count, 0) };
+    }).filter((item) => item.forum),
+    samples: samples.map((item) => asString(item)).filter(Boolean),
+    patterns: patterns.map((item) => {
+      const row = asRecord(item);
+      return {
+        label: asString(row.label),
+        examples: (Array.isArray(row.examples) ? row.examples : []).map((x) => asString(x)),
+      };
+    }).filter((item) => item.label),
+    enders: words(value.enders),
+    openers: words(value.openers),
+    enabled: value.enabled !== false,
+    mode: (mode === 'hint' || mode === 'sample' ? mode : 'both') as TiebaCorpusMode,
+    strength: (strength === 'light' || strength === 'strong' ? strength : 'medium') as TiebaCorpusStrength,
+    maxSamples: asNumber(value.maxSamples, 4),
+    text: asString(value.text),
+  };
+}
+
 // ── API 调用 ────────────────────────────────────────────────────────────────
 
 export const api = {
   async status() {
     return normalizeStatusPayload(await request('/api/status'));
+  },
+
+  async homeSummary(): Promise<HomeSummary> {
+    return request<HomeSummary>('/api/home-summary');
+  },
+
+  async ensureSnowlumaQr(): Promise<EnsureQrResult> {
+    return request<EnsureQrResult>('/api/snowluma/ensure-qr', { method: 'POST', body: '{}' });
+  },
+
+  /** 缓存命中率（P1-2）：最近 N 天的逐日命中率 + 重新聚合的 overall。 */
+  async cacheStats(days = 7): Promise<CacheStats> {
+    const data = await request(`/api/usage/cache-stats?days=${Math.min(180, Math.max(1, days || 7))}`);
+    const value = asRecord(data);
+    const rows = Array.isArray(value.rows) ? value.rows : [];
+    const overall = asRecord(value.overall);
+    const normRow = (row: unknown): CacheStatDay => {
+      const r = asRecord(row);
+      return {
+        dayKey: asString(r.dayKey),
+        promptTokens: asNumber(r.promptTokens),
+        cachedTokens: asNumber(r.cachedTokens),
+        hitRate: asNumber(r.hitRate),
+      };
+    };
+    return { rows: rows.map(normRow), overall: normRow(overall) };
   },
 
   async sessions(limit = 80) {
@@ -999,6 +1120,73 @@ export const api = {
     return request<RvcStatus>('/api/rvc');
   },
 
+  /**
+   * 唱歌三引擎总状态：DiffSinger 声库清单 + Seed-VC(3213) 活体状态 + 换声引擎选择。
+   * 后端会顺手探测一次 Seed-VC 的 /health，所以这个接口最慢约 1.2 秒。
+   */
+  async singStatus() {
+    return request<SongEngineStatus>('/api/sing');
+  },
+
+  /**
+   * 点歌队列（GET /api/jobs）：哪首在跑、排到第几、进度多少。
+   * 设置页的「翻唱中 / 空闲」就是拿它算的 —— 只读，不碰配置，所以轮询它很便宜。
+   */
+  async jobs(limit = 20): Promise<SongJob[]> {
+    const data = await request<{ jobs?: unknown[] }>(
+      `/api/jobs?limit=${Math.min(200, Math.max(1, limit))}`,
+    );
+    const rows = Array.isArray(data.jobs) ? data.jobs : [];
+    const statuses: SongJob['status'][] = ['queued', 'running', 'succeeded', 'failed', 'canceled'];
+    return rows.map((row) => {
+      const item = asRecord(row);
+      const status = asString(item.status) as SongJob['status'];
+      const error = item.error ? asRecord(item.error) : null;
+      const kind = asString(item.kind);
+      return {
+        id: asString(item.id),
+        group: asString(item.group),
+        kind: kind === 'cover' || kind === 'sing' ? kind : null,
+        status: statuses.includes(status) ? status : 'failed',
+        stage: item.stage == null ? null : asString(item.stage),
+        msg: item.msg == null ? null : asString(item.msg),
+        progress: asNumber(item.progress, 0),
+        etaMs: asNumber(item.etaMs, 0),
+        attempts: asNumber(item.attempts, 0),
+        position: asNumber(item.position, 0),
+        createdAt: asNumber(item.createdAt, 0),
+        startedAt: item.startedAt == null ? null : asNumber(item.startedAt, 0),
+        finishedAt: item.finishedAt == null ? null : asNumber(item.finishedAt, 0),
+        label: item.label == null ? null : asString(item.label),
+        error: error && (error.code || error.message)
+          ? { code: asString(error.code), message: asString(error.message) }
+          : null,
+      };
+    });
+  },
+
+  /** Seed-VC 单独状态（service 段是完整的 /health 原文）。 */
+  async seedVcStatus() {
+    return request<SongEngineStatus['seedVc'] & { ok: boolean; health: Record<string, unknown> }>(
+      '/api/seedvc/status',
+    );
+  },
+
+  /** 起 Seed-VC 常驻服务（3213）。只做协调，转换时才起子进程，所以本身几乎不吃显存。 */
+  async seedVcStart() {
+    return request<{ ok: boolean; starting?: boolean; reason?: string }>('/api/seedvc/start', {
+      method: 'POST',
+      body: '{}',
+    });
+  },
+
+  async seedVcStop() {
+    return request<{ ok: boolean; stopped?: boolean; reason?: string }>('/api/seedvc/stop', {
+      method: 'POST',
+      body: '{}',
+    });
+  },
+
   /** 角色本音列表（GPT-SoVITS 本地微调模型）+ 服务是否在线。 */
   async gsvVoices() {
     return request<{
@@ -1019,6 +1207,8 @@ export const api = {
         name: string;
         version: string;
         emotions: string[];
+        /** 情绪标签 → 整合包作者的原始叫法（「难过」→「一点悲伤」）。非整合包音色为 {}。 */
+        packLabels?: Record<string, string>;
         speed: number;
         available: boolean;
         missing: string[];
@@ -1081,6 +1271,33 @@ export const api = {
 
   async rvcStart() {
     return request('/api/rvc/start', { method: 'POST', body: '{}' });
+  },
+
+  // ── GPT-SoVITS 训练入口（webui.py :9874）──
+  // 和上面 gsvStart 不是一回事：那个起的是 api_v2(:9880)「角色本音」推理服务，
+  // 这个起的是给人手动微调音色的训练面板。两个服务各自独立，能同时跑。
+  async gsvTraining() {
+    return request<GsvTrainingStatus>('/api/gsv/training');
+  },
+
+  async gsvTrainingStart(waitMs?: number) {
+    return request<{ ok: boolean; started?: boolean; already?: boolean; url?: string; pid?: number; reason?: string }>(
+      '/api/gsv/training/start',
+      { method: 'POST', body: JSON.stringify({ waitMs }) },
+    );
+  },
+
+  async gsvTrainingStop() {
+    return request<{ ok: boolean; stopped?: boolean }>('/api/gsv/training/stop', {
+      method: 'POST',
+      body: '{}',
+    });
+  },
+
+  async gsvTrainingDatasets() {
+    return request<{ ok: boolean; root: string; count: number; totalMinutes: number; trainable: string[] }>(
+      '/api/gsv/training/datasets',
+    );
   },
 
   async rvcRestart() {
@@ -1439,6 +1656,22 @@ export const api = {
       body: JSON.stringify({ text }),
     });
     return { ok: data.ok !== false, reason: String(data.reason ?? '') };
+  },
+
+  // ── 贴吧语料库 ───────────────────────────────────────────────────────────
+  async tiebaCorpus() {
+    return normalizeTiebaCorpus(await request('/api/tieba-corpus'));
+  },
+
+  async updateTiebaCorpus(patch: {
+    enabled?: boolean;
+    mode?: TiebaCorpusMode;
+    strength?: TiebaCorpusStrength;
+    maxSamples?: number;
+  }) {
+    return normalizeTiebaCorpus(
+      await request('/api/tieba-corpus', { method: 'POST', body: JSON.stringify(patch) }),
+    );
   },
 };
 

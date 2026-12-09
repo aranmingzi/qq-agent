@@ -524,5 +524,65 @@ ok('★ 省钱预判层：裸提到名字的消息带「聊到我，没叫我」
   assert.ok(lines[0].includes('聊到我，没叫我'), lines[0]);
 });
 
+// ── ★ m00001：连续对话中不 @ 她也认得出"在跟我说话" ──────────────────────
+console.log('\n[12] 提示词：接话中锚点不 @ 她 → 认定在跟她说话');
+const anchorCtx = (entries, talk) => ({
+  ...promptCtx(entries),
+  talk: talk || { active: true, partnerId: '20001', partnerName: '小明', turns: 3, closing: false }
+});
+ok('★ 锚点不 @ 她接着说 → 【当前对话】点名锚点、不再出旁听者措辞', () => {
+  const b = buildUserBundle(anchorCtx([E('那你觉得呢')]));
+  assert.ok(b.text.includes('正在跟你说话的是'), b.text.slice(0, 800));
+  assert.ok(b.text.includes('小明'), '要点名锚点昵称');
+  assert.ok(!b.text.includes('没有人在跟你说话'), '不能再说"没人在跟你说话"');
+  assert.ok(!b.text.includes('这批没有叫你') || b.text.includes('你不是旁听者'), '【这批没有叫你】要么不出、要么明确写"你不是旁听者"');
+  assert.ok(b.text.includes('接着聊') || b.text.includes('【现在这段对话】'), '要挂上正在接着聊的上下文');
+});
+ok('★ 锚点的话夹中间、陌生人最后插嘴 → 点名锚点且不搞混两个人', () => {
+  const b = buildUserBundle(anchorCtx([
+    E('那你觉得呢'),
+    E('哈哈哈', { senderId: '20002', senderName: '小红' })
+  ]));
+  assert.ok(b.text.includes('正在跟你说话的是'), b.text.slice(0, 800));
+  assert.ok(b.text.includes('小明'));
+  // anti-misattribution: 最后那条是小红插的嘴，要点明别把两个人的话搞混
+  assert.ok(b.text.includes('别把两个人的话搞混') || b.text.includes('插的嘴'), b.text.slice(0, 1200));
+});
+ok('★ 锚点转头 @ 别人（换人聊）→ 退回旁听者判定', () => {
+  const b = buildUserBundle(anchorCtx([E('@张三 你怎么看')]));
+  // anchorContinuing 应认不出锚点"在跟她说话"（他这条对别人说）
+  assert.ok(!b.text.includes('别把两个人的话搞混'), '不存在插嘴混淆场景');
+  // 而且不能把"正在跟你说话的是"安在没 @ 她的场景里指向锚点
+  const m = /正在跟你说话的是 QQ (\d+)/.exec(b.text);
+  if (m) assert.notEqual(m[1], '20001', '锚点在跟别人说时不能还认定他在跟她说话');
+});
+ok('★ 无锚点对话（talk 不活跃）→ 原旁听者判定不受影响', () => {
+  const b = buildUserBundle(anchorCtx([E('今天好无聊'), E('是啊', { senderId: '20002', senderName: '小红' })], null));
+  assert.ok(b.text.includes('没有人在跟你说话') || b.text.includes('这批没有叫你'), b.text.slice(0, 600));
+});
+
+console.log('\n[13] 闸门：锚点夹中间的批次（m00001 放宽）');
+ok('★ decideWake：锚点夹中间、陌生人收尾 → continuation 必接', () => {
+  const d = decideWake({
+    kind: 'group',
+    entries: [E('那你觉得呢'), E('哈哈哈', { senderId: '20002', senderName: '小红' })],
+    cfg: { gate: { enabled: true, probability: 0, keywords: [] } },
+    rng: () => 0.99,
+    talk: { active: true, partnerId: '20001', turns: 2, closing: false }
+  });
+  assert.equal(d.wake, true);
+  assert.equal(d.reason, 'continuation');
+});
+ok('★ decideWake：锚点最后一句 @ 别人 → 不接（换人聊了）', () => {
+  const d = decideWake({
+    kind: 'group',
+    entries: [E('@张三 你怎么看')],
+    cfg: { gate: { enabled: true, probability: 0, keywords: [] } },
+    rng: () => 0.99,
+    talk: { active: true, partnerId: '20001', turns: 2, closing: false }
+  });
+  assert.equal(d.wake, false);
+});
+
 console.log(`\n通过 ${pass} 项`);
 try { fs.rmSync(process.env.QQ_AGENT_DATA_DIR, { recursive: true, force: true }); } catch { /* 临时目录清不掉不影响结果 */ }

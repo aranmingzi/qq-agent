@@ -1,9 +1,10 @@
+import { memo } from 'react';
 import { ConversationList } from '@/features/sessions/conversation-list';
 import { ConversationDetail } from '@/features/sessions/conversation-detail';
 import { useSessions } from '@/features/sessions/use-sessions';
 import { cn } from '@/lib/utils';
 
-export function SessionsPage() {
+function SessionsPageInner() {
   const sessions = useSessions();
 
   return (
@@ -23,11 +24,11 @@ export function SessionsPage() {
           filter={sessions.filter}
           onFilterChange={sessions.setFilter}
           selectedId={sessions.selectedId}
-          onSelect={sessions.setSelectedId}
+          onSelect={sessions.selectSession}
           loading={sessions.listPhase === 'loading'}
           error={sessions.listError}
           refreshing={sessions.refreshing}
-          onRefresh={() => void sessions.reload()}
+          onRefresh={sessions.reload}
           mode={sessions.mode}
         />
       </section>
@@ -46,11 +47,13 @@ export function SessionsPage() {
           error={sessions.detailError}
           resetting={sessions.resetting}
           mode={sessions.mode}
-          onBack={() => sessions.setSelectedId(null)}
-          onRetry={() => void sessions.retryDetail()}
+          onBack={sessions.clearSelection}
+          onRetry={sessions.retryDetail}
           onResetMood={sessions.resetMood}
         />
       </section>
     </div>
   );
 }
+
+export const SessionsPage = memo(SessionsPageInner);

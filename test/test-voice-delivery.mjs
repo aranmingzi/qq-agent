@@ -22,6 +22,8 @@ import {
   toneCoverage,
   emotionsOfTag,
   guessTone,
+  intensityFactor,
+  INTENSITY_SCALE,
 } from '../src/voice-delivery.js';
 
 let passed = 0;
@@ -242,6 +244,45 @@ ok('describeTone 给日志一行', () => {
   const line = describeTone(plan);
   assert.ok(line.includes('兴奋'), line);
   assert.ok(line.includes('ref'), line);
+});
+
+// ── 强度档位（2026-11-10）────────────────────────────────────────────
+ok('intensityFactor：三档 + 英文别名 + 数字，缺省等于老行为', () => {
+  assert.equal(intensityFactor(undefined), 1, '不传必须是 1（旧行为逐字节不变）');
+  assert.equal(intensityFactor(''), 1);
+  assert.equal(intensityFactor('中'), 1);
+  assert.equal(intensityFactor('轻'), INTENSITY_SCALE['轻']);
+  assert.equal(intensityFactor('重'), INTENSITY_SCALE['重']);
+  assert.equal(intensityFactor('strong'), 1.3);
+  assert.equal(intensityFactor(1.15), 1.15);
+  assert.equal(intensityFactor('瞎写'), 1, '认不出就退回 1，不能瞎演');
+});
+ok('intensityFactor 夹在 0.6~1.3，脏数据不产 NaN', () => {
+  assert.equal(intensityFactor(9), 1.3);
+  assert.equal(intensityFactor(-3), 0.6);
+  assert.equal(intensityFactor(Number.NaN), 1);
+  assert.equal(intensityFactor('NaN'), 1);
+});
+ok('同一情绪：重 > 中 > 轻，且都还在合法区间里', () => {
+  const at = (i) => resolveTone({ emotion: '心疼', voice: 'liuying', availableRefs: refs6, strength: intensityFactor(i) });
+  const light = at('轻');
+  const normal = at('中');
+  const strong = at('重');
+  // 强度不改方向、只改"离中性有多远"：三档的语速偏置按到 1 的距离单调递增
+  const d = (p) => Math.abs(p.speedBias - 1);
+  assert.ok(d(light) <= d(normal) + 1e-9 && d(normal) <= d(strong) + 1e-9,
+    `语速偏置没有随强度放大：${light.speedBias}/${normal.speedBias}/${strong.speedBias}`);
+  assert.ok(strong.strength > normal.strength && normal.strength > light.strength);
+  for (const p of [light, normal, strong]) {
+    assert.ok(p.speedBias >= 0.8 && p.speedBias <= 1.2, `语速越界：${p.speedBias}`);
+    for (const [k, v] of Object.entries(p.params)) {
+      const [lo, hi] = PARAM_BOUNDS[k];
+      assert.ok(Number.isFinite(v) && v >= lo && v <= hi, `${k} 越界：${v}`);
+    }
+  }
+  // 情绪本身不因强度改变 —— 强度只改力度，不改"这是哪种情绪"
+  assert.equal(light.emotion, '心疼');
+  assert.equal(strong.emotion, '心疼');
 });
 
 console.log(`\n语气映射自检${failed === 0 ? '通过' : '失败'}：${passed} 组断言，${failed} 组失败`);

@@ -2,7 +2,6 @@ import { useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
   Check,
-  ExternalLink,
   Eye,
   EyeOff,
   Lock,
@@ -16,10 +15,10 @@ import {
 } from 'lucide-react';
 import type { AllowConfig, OneBotAccountItem } from '@/types';
 import { api } from '@/lib/api';
-import { isIntegratedConsole, openLegacyConsole } from '@/lib/integration';
 import { maskRosterId, rosterAlias } from '@/lib/privacy';
-import { usePrivacyMode } from '@/hooks/use-privacy-mode';
+import { useGlobalPrivacy } from '@/providers/privacy-provider';
 import { useSettingsConfig } from '@/hooks/use-settings-config';
+import { FloatingSaveBar } from '@/components/floating-save-bar';
 import { PageHeader } from '@/components/page-header';
 import { SectionCard } from '@/components/section-card';
 import { EmptyState } from '@/components/empty-state';
@@ -28,7 +27,6 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Checkbox } from '@/components/ui/checkbox';
 import { Skeleton } from '@/components/ui/skeleton';
-import { ConfirmDialog } from '@/components/ui/dialog';
 import { cn } from '@/lib/utils';
 
 function ListPicker({
@@ -223,7 +221,8 @@ function ListPicker({
 
 export function AllowlistPage() {
   const settings = useSettingsConfig();
-  const privacy = usePrivacyMode();
+  const privacy = useGlobalPrivacy();
+  const hidden = privacy.enabled;
   const [draft, setDraft] = useState<AllowConfig | null>(null);
   const [baseline, setBaseline] = useState('');
   const [groups, setGroups] = useState<OneBotAccountItem[]>([]);
@@ -241,13 +240,13 @@ export function AllowlistPage() {
   useEffect(() => {
     if (settings.mode !== 'live') {
       setGroups([
-        { id: '20000001', name: '相亲相爱一家龙' },
-        { id: '20000002', name: '电科奶龙群二群' },
-        { id: '20000003', name: '测试群' },
+        { id: '10000003', name: '相亲相爱一家龙' },
+        { id: '10000004', name: '电科奶龙群二群' },
+        { id: '10000005', name: '测试群' },
       ]);
       setFriends([
         { id: '10000001', name: '西西弗斯7' },
-        { id: '20000004', name: '5班刘靠靠' },
+        { id: '10000006', name: '5班刘靠靠' },
       ]);
       return;
     }
@@ -308,7 +307,6 @@ export function AllowlistPage() {
     const next = await settings.save(patch);
     if (next) {
       setBaseline(JSON.stringify(next.allow));
-      privacy.hide();
     }
   };
 
@@ -349,21 +347,15 @@ export function AllowlistPage() {
     <div className="scrollbar-thin h-full overflow-y-auto">
       <div className="mx-auto max-w-[1100px] px-4 py-5 sm:px-6 lg:px-8 lg:py-7">
         <PageHeader
-          title="聊天白名单"
-          description="只在这里勾上的群和好友，机器人才会响应。没勾的群会完全静默 —— 不收消息、不回复、也不留聊天记录，看起来就像她没上线。"
+          eyebrow="偏好与连接"
+          title="允许聊天的群和好友"
+          description="只在这里勾上的群和好友，TA 才会看消息并回复；没勾的群会完全静默，既不回复也不留记录。"
           actions={
             <div className="flex flex-wrap items-center gap-2">
-              {privacy.hidden ? (
-                <Button variant="ghost" size="sm" onClick={privacy.requestReveal}>
-                  <Eye />
-                  显示真实信息
-                </Button>
-              ) : (
-                <Button variant="subtle" size="sm" onClick={privacy.hide}>
-                  <EyeOff />
-                  立即隐藏
-                </Button>
-              )}
+              <Button variant={hidden ? 'subtle' : 'ghost'} size="sm" onClick={privacy.toggle}>
+                {hidden ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                {hidden ? '退出隐私打码' : '一键隐私打码'}
+              </Button>
               <SaveStatus dirty={dirty} state={settings.saveState} />
               <Button
                 variant="secondary"
@@ -372,47 +364,41 @@ export function AllowlistPage() {
                 disabled={!dirty || settings.saveState === 'saving'}
               >
                 <Undo2 />
-                放弃更改
+                放弃
               </Button>
               <Button
                 variant="primary"
                 size="sm"
                 onClick={() => void save()}
                 disabled={!dirty || settings.saveState === 'saving'}
+                className="bg-accent text-accent-foreground hover:bg-accent-strong"
               >
                 <ShieldCheck />
-                保存白名单
+                保存名单
               </Button>
             </div>
           }
         />
 
         {settings.saveError ? (
-          <div className="mt-4 rounded-lg border border-danger/25 bg-danger-soft px-3 py-2.5 text-[12px] text-danger" role="alert">
+          <div className="mt-4 rounded-xl border border-danger/25 bg-danger-soft px-3.5 py-2.5 text-[12px] text-danger" role="alert">
             {settings.saveError}
           </div>
         ) : null}
 
-        {privacy.hidden ? (
-          <div className="mt-4 flex items-start gap-2 rounded-lg border border-success/20 bg-success-soft/50 px-3 py-2 text-[11px] leading-5 text-success">
-            <Lock className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-            <span>
-              隐私保护已开启：真实群名、好友昵称、QQ 号 / 群号均不在页面中渲染。需要核对时再临时显示。
-            </span>
-          </div>
-        ) : (
-          <div className="mt-4 flex flex-wrap items-center gap-2 rounded-lg border border-warning/25 bg-warning-soft/60 px-3 py-2 text-[11px] leading-5 text-warning">
-            <Eye className="h-3.5 w-3.5 shrink-0" />
-            真实群名与号码已临时显示；切到后台或 2 分钟后自动隐藏。
+        {hidden ? (
+          <div className="mt-4 flex flex-wrap items-center gap-2 rounded-xl border border-accent/25 bg-accent-soft/55 px-3.5 py-2 text-[11.5px] leading-5 text-accent">
+            <Lock className="h-3.5 w-3.5 shrink-0" />
+            <span>全局隐私 / 录屏模式已开启：真实群名、好友昵称与号码均已脱敏。</span>
             <button
               type="button"
-              onClick={privacy.hide}
-              className="focus-ring ml-auto rounded px-1.5 py-0.5 text-[10.5px] underline underline-offset-2"
+              onClick={privacy.toggle}
+              className="focus-ring ml-auto rounded px-1.5 py-0.5 text-[11px] font-medium underline underline-offset-2"
             >
-              立即隐藏
+              退出隐私模式
             </button>
           </div>
-        )}
+        ) : null}
 
         <div className="mt-4 flex flex-wrap items-center gap-3 rounded-lg border border-border bg-surface px-3.5 py-2.5 text-[11px] text-muted">
           <ShieldCheck className="h-3.5 w-3.5 text-success" />
@@ -431,16 +417,6 @@ export function AllowlistPage() {
           {draft.groups.length + draft.private.length === 0
             ? '当前为空，机器人不会响应任何消息'
             : '保存后立即生效'}
-          {isIntegratedConsole() ? (
-            <button
-              type="button"
-              onClick={openLegacyConsole}
-              className="focus-ring ml-auto inline-flex items-center gap-1 rounded text-primary hover:underline"
-            >
-              <ExternalLink className="h-3 w-3" />
-              旧版白名单
-            </button>
-          ) : null}
         </div>
 
         {listError ? (
@@ -452,27 +428,27 @@ export function AllowlistPage() {
 
         <div className="mt-4 grid gap-4 lg:grid-cols-2">
           <ListPicker
-            title="群聊白名单"
-            description={loadingLists ? '正在从 QQ 账号读取群列表…' : '勾选允许机器人参与的群。真实信息默认隐藏。'}
+            title="允许聊天的群"
+            description={loadingLists ? '正在从 QQ 账号读取群列表…' : '直接勾选允许 TA 参与聊天的 QQ 群。'}
             items={groups}
             selected={draft.groups}
             onChange={(next) => setDraft((current) => (current ? { ...current, groups: next } : current))}
             searchPlaceholder="搜索群名或群号"
             emptyHint="点击「全选」拉入全部群，或手动输入群号。"
             kind="group"
-            hidden={privacy.hidden}
+            hidden={hidden}
             aliasById={groupAliases}
           />
           <ListPicker
-            title="好友白名单"
-            description={loadingLists ? '正在从 QQ 账号读取好友列表…' : '勾选允许机器人回复的私聊好友。真实信息默认隐藏。'}
+            title="允许私聊的好友"
+            description={loadingLists ? '正在从 QQ 账号读取好友列表…' : '勾选允许 TA 回复私聊消息的好友。'}
             items={friends}
             selected={draft.private}
             onChange={(next) => setDraft((current) => (current ? { ...current, private: next } : current))}
             searchPlaceholder="搜索好友名或 QQ 号"
             emptyHint="点击「全选」拉入全部好友，或手动输入 QQ 号。"
             kind="friend"
-            hidden={privacy.hidden}
+            hidden={hidden}
             aliasById={friendAliases}
           />
         </div>
@@ -484,9 +460,7 @@ export function AllowlistPage() {
                 key={`g-${id}`}
                 className="inline-flex items-center gap-1 rounded-md border border-border bg-surface px-2 py-0.5 text-[10.5px] text-muted"
               >
-                {privacy.hidden
-                  ? groupAliases.get(id) || '群聊'
-                  : `群 ${id}`}
+                {hidden ? groupAliases.get(id) || '群聊' : `群 ${id}`}
                 <button
                   type="button"
                   onClick={() =>
@@ -494,7 +468,7 @@ export function AllowlistPage() {
                       current ? { ...current, groups: current.groups.filter((x) => x !== id) } : current,
                     )
                   }
-                  aria-label={`移除 ${privacy.hidden ? groupAliases.get(id) || '群聊' : `群 ${id}`}`}
+                  aria-label={`移除 ${hidden ? groupAliases.get(id) || '群聊' : `群 ${id}`}`}
                   className="focus-ring rounded text-muted hover:text-danger"
                 >
                   <X className="h-3 w-3" />
@@ -506,9 +480,7 @@ export function AllowlistPage() {
                 key={`p-${id}`}
                 className="inline-flex items-center gap-1 rounded-md border border-border bg-surface px-2 py-0.5 text-[10.5px] text-muted"
               >
-                {privacy.hidden
-                  ? friendAliases.get(id) || '好友'
-                  : `私聊 ${id}`}
+                {hidden ? friendAliases.get(id) || '好友' : `私聊 ${id}`}
                 <button
                   type="button"
                   onClick={() =>
@@ -516,7 +488,7 @@ export function AllowlistPage() {
                       current ? { ...current, private: current.private.filter((x) => x !== id) } : current,
                     )
                   }
-                  aria-label={`移除 ${privacy.hidden ? friendAliases.get(id) || '好友' : `私聊 ${id}`}`}
+                  aria-label={`移除 ${hidden ? friendAliases.get(id) || '好友' : `私聊 ${id}`}`}
                   className="focus-ring rounded text-muted hover:text-danger"
                 >
                   <X className="h-3 w-3" />
@@ -525,16 +497,15 @@ export function AllowlistPage() {
             ))}
           </div>
         ) : null}
-      </div>
 
-      <ConfirmDialog
-        open={privacy.confirmOpen}
-        onOpenChange={privacy.setConfirmOpen}
-        title="显示真实群友 / 好友信息？"
-        description="将在这一个页面里显示真实群名、好友昵称、QQ 号 / 群号，可能被屏幕共享、录屏或旁观者看到。显示状态只保留在内存中，切到后台或 2 分钟后会自动隐藏，不会写入配置或日志。"
-        confirmLabel="显示真实信息"
-        onConfirm={privacy.confirmReveal}
-      />
+        <FloatingSaveBar
+          dirty={dirty}
+          saving={settings.saveState === 'saving'}
+          saveLabel="保存白名单"
+          onSave={() => void save()}
+          onDiscard={() => setDraft(JSON.parse(baseline) as AllowConfig)}
+        />
+      </div>
     </div>
   );
 }

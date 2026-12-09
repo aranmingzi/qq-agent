@@ -26,11 +26,13 @@ ok('① 唱歌全家都在 song 包里（含 cancel_song —— 少它就没法"
   }
 });
 
-ok('①b send_voice 不算唱歌，必须常驻（"发个语音"和"唱首歌"是两件事）', () => {
-  assert.strictEqual(packOfTool('send_voice'), null);
+ok('①b voice 包是常驻包（2026-11-08 回调：收进按需包后 5 天 0 次调用，等于功能下线）', () => {
+  // 归包语义不变（load_tools 的 all/PACK_NAMES 仍然认它），但工具本身不裁。
+  assert.strictEqual(packOfTool('send_voice'), 'voice');
+  assert.strictEqual(PACKS.voice.always, true);
 });
 
-ok('② 聊天主循环的工具**没有**包（= 常驻）', () => {
+ok('② 聊天主循环的工具**没有**包（= 常驻）—— 2026-10-31 扩容后常驻缩到 19 个', () => {
   for (const n of ['send_message', 'finish', 'get_message_images', 'send_sticker', 'web_search',
     'memory_append', 'memory_query', 'memory_remove', 'diary', 'send_poke',
     'get_recent_messages', 'search_messages', 'get_active_members', 'get_message_detail',
@@ -53,6 +55,22 @@ ok('④ 映射里不许出现不存在的包名', () => {
 // ── 2. 关键词 → 包 ───────────────────────────────────────────
 ok('⑤ 闲聊不点亮任何包（这是省字的主路径）', () => {
   assert.deepStrictEqual(selectPacks({ text: '今天好热啊，你们开空调了吗' }).matched, []);
+  // 2026-10-31：给 file 包补了"要讲长内容"的关键词后，日常短句不许被顺带点亮
+  for (const t of ['哈哈哈哈', '睡了吗', '草 他有病吧', '在吗', '走吧吃饭去', '那走啊',
+    '笑死我了', '我今天上班累死了', '你叫什么名字', '晚安', '这个怎么弄啊']) {
+    const m = selectPacks({ text: t }).matched;
+    assert.ok(!m.includes('file'), `闲聊「${t}」不该装 file 包：${m}`);
+  }
+});
+
+ok('⑤b 事故原文要点亮 file 包（长文出口的前提）', () => {
+  // 2026-10-31 21:52 group:10000003 —— 主人这句当时一个关键词都没命中，
+  // 于是 send_file 不在手上，长文出口整条断掉，她只剩"先答应一句"。
+  assert.deepStrictEqual(selectPacks({ text: '我要学习，你告诉我启示的知识就行了' }).matched, ['file']);
+  for (const t of ['给我讲讲这段历史', '解释一下这个原理', '科普一下', '这个典故的来历是什么',
+    '掰开揉碎讲透', '帮我梳理一下', '写一篇八百字的作文', '整理成笔记']) {
+    assert.ok(selectPacks({ text: t }).matched.includes('file'), t);
+  }
 });
 
 ok('⑥ 点歌关键词点亮 song', () => {
@@ -128,26 +146,36 @@ ok('⑮ 不装任何包时，常驻工具一个不少', () => {
   }
 });
 
-ok('⑯ 不装任何包时，重工具确实被裁掉', () => {
+ok('⑯ 不装任何包时，重工具确实被裁掉（2026-10-31 扩容后裁更多）', () => {
   const { removed } = selectToolDefs(defs, { active: new Set(), enabled: true });
   for (const n of ['sing_lyrics', 'sing_cover', 'play_song', 'cancel_song',
-    'list_stickers', 'web_fetch', 'watch_video', 'search_meme']) {
+    'list_stickers', 'web_fetch', 'watch_video', 'search_meme',
+    // 2026-10-31 扩容新增的包（voice 已于 2026-11-08 改为常驻，见下一条断言）
+    'send_image', 'receive_file', 'send_file',
+    'memory_forget', 'schedule_task', 'dsh_task', 'escalate_reasoning']) {
     assert.ok(removed.includes(n), `该裁没裁：${n}`);
   }
-  // send_voice 例外：它不是唱歌，是"用语音说话"，必须常驻
-  assert.ok(!removed.includes('send_voice'), 'send_voice 不该被裁（"发个语音"≠"唱首歌"）');
+  // 常驻 19 个不许被裁
+  for (const n of ['send_message', 'finish', 'get_message_images', 'send_sticker',
+    'web_search', 'memory_append', 'memory_query', 'memory_remove', 'diary',
+    'get_recent_messages', 'search_messages', 'get_active_members', 'get_message_detail',
+    'send_poke', 'wait_for_mention', 'load_tools', 'get_sticker_image', 'report_feedback']) {
+    assert.ok(!removed.includes(n), `常驻 ${n} 不该被裁`);
+  }
+  // 2026-11-08：voice 是「常驻包」—— 名字还在 PACK_OF 里（load_tools all 能点名它），
+  // 但工具不裁。理由是实测：收进按需包后 5 天 66 个群会话 send_voice 调用 0 次。
+  for (const n of ['send_voice', 'voice_to_text']) {
+    assert.ok(!removed.includes(n), `常驻包的工具不该被裁：${n}`);
+  }
 });
 
-ok('⑰ 真的省下了三成以上（用真实工具定义量）', () => {
+ok('⑰ 真的省了四成以上（2026-10-31 扩容后 22 个收进包）', () => {
   const size = (arr) => JSON.stringify(toOpenAiTools(arr)).length;
   const before = size(defs);
   const after = size(selectToolDefs(defs, { active: new Set(), enabled: true }).defs);
-  // 实测轨迹：2026-10-25 24185 → 15047（省 38%）；2026-10-26 24808 → 15670（省 37%）。
-  // 分子分母都是常驻工具，一起涨（search_messages 加了 before/after 两个翻页参数），
-  // 所以比率只会被**常驻工具**稀释 —— 那是"该常驻的东西变多了"，不是"裁得不够"。
-  // 阈值取 0.68 = 保底省 32%，给工具定义的自然生长留余量；
-  // 真退化成"裁不动了"（比如某天常驻工具暴涨）时比率会跳到 0.9 以上，这条必须报警。
-  assert.ok(after < before * 0.68, `只省了 ${(100 - (after / before) * 100).toFixed(0)}%：${before} → ${after}`);
+  // 2026-10-25 24185 → 15047（省 38%）；2026-10-31 扩容后 → 7870+14099 常驻+可装载，
+  // 群聊无包命中时只铺 19 个常驻 7870 字，before≈21969，省 64%。
+  assert.ok(after < before * 0.60, `只省了 ${(100 - (after / before) * 100).toFixed(0)}%：${before} → ${after}`);
 });
 
 ok('⑱ 装了 song 包，唱歌工具全部回来（含 cancel_song）', () => {
@@ -162,8 +190,10 @@ ok('⑱ 装了 song 包，唱歌工具全部回来（含 cancel_song）', () => 
 
 // ── 5. 提示词文案 ───────────────────────────────────────────
 ok('⑲ 全装着时提示词为空串（整段不出现，别留一句废话）', () => {
-  assert.strictEqual(describeOmitted(new Set(PACK_NAMES)), '');
-  assert.deepStrictEqual(omittedLabels(new Set(PACK_NAMES)), []);
+  // 常驻包（always）不进"没装"列表，所以只把非常驻包全装上就该是空串。
+  const nonAlways = PACK_NAMES.filter((k) => PACKS[k]?.always !== true);
+  assert.strictEqual(describeOmitted(new Set(nonAlways)), '');
+  assert.deepStrictEqual(omittedLabels(new Set(nonAlways)), []);
 });
 
 ok('⑳ 没装的时候要写清"用 load_tools 拿"，而不是只说"没有"', () => {
@@ -179,6 +209,27 @@ ok('㉑ 已装的包不出现在"目前没装"里', () => {
   const tail = s.split('目前没装：')[1] || '';
   assert.ok(!tail.includes('唱歌'), `已装的还列在没装里：${tail}`);
   assert.ok(tail.includes('表情库'), tail);
+});
+
+ok('㉒ 每个没装的包都写清了 pack 该填什么（2026-11-08 修：原来只列 4 个包名）', () => {
+  const d = describeOmitted(new Set());
+  // 事故复盘：模型看到"目前没装：…发语音/听语音…"却不知道 pack 填 voice，
+  // 线上 66 个群会话 send_voice 全被裁、voice 包装载 0 次。
+  // 常驻包不该出现在这里（工具一直挂着，写了反而让模型白跑 load_tools）
+  assert.ok(!d.includes('voice('), `常驻包不该列进没装：${d}`);
+  for (const name of PACK_NAMES.filter((k) => PACKS[k]?.always !== true)) {
+    assert.ok(d.includes(name + '('), `缺 pack 名：${name}
+${d}`);
+    assert.ok(d.includes(PACKS[name].label), `缺中文标签：${PACKS[name].label}`);
+  }
+
+});
+
+ok('㉓ 只缺一部分时只列缺的那些，已装的别混进来', () => {
+  const d = describeOmitted(new Set(['meme', 'song']));
+  assert.ok(!d.includes('meme('), d);
+  assert.ok(!d.includes('song('), d);
+  assert.ok(d.includes('image('), d);
 });
 
 console.log(`\n[tool-scene] ${pass} 项通过`);

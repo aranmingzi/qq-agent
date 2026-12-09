@@ -1836,12 +1836,33 @@ function renderVoiceSection(c) {
     ? '这个音色缺文件：' + (gsvPicked.missing || []).join('、') + '；选了也会降级成千问 TTS'
     : '首次切换要加载权重（1~5 秒）；v4 走 48kHz 声码器，比 v2ProPlus 慢一些。';
   const gsvServiceOk = !!(gsv && gsv.service && gsv.service.ok);
+  // 服务没起来时把后端给的原因摊开：以前只显示"没在跑"，OOM / 端口被占 / 正在加载
+  // 三种情况看起来一模一样，用户只能干瞪眼。
+  const gsvStatus = (gsv && gsv.status) || null;
+  const gsvDownHint = (() => {
+    if (gsvServiceOk) return '推理服务在线';
+    const bits = [];
+    if (gsvStatus && gsvStatus.starting) bits.push('正在加载模型…');
+    if (gsvStatus && gsvStatus.recorded && gsvStatus.recorded.pid && !gsvStatus.recorded.alive) {
+      bits.push('上次启动的进程已退出');
+    }
+    const hint = String((gsv && gsv.hint) || (gsvStatus && gsvStatus.hint) || '').trim();
+    if (hint) bits.push(hint);
+    if (!bits.length) bits.push('推理服务没在跑，点右边按钮启动（冷启动 36~90 秒）');
+    return bits.join(' · ');
+  })();
   const ttsModels = ['qwen-audio-3.0-tts-plus', 'qwen-audio-3.0-tts-flash', 'cosyvoice-v3-flash'];
   const curTts = a.model || 'qwen-audio-3.0-tts-plus';
   if (!ttsModels.includes(curTts)) ttsModels.push(curTts);
-  const modelNames = ((rvc && rvc.models) || []).map((m) => m.name);
-  const curModel = r.model || modelNames[0] || 'hutao';
-  if (!modelNames.includes(curModel)) modelNames.push(curModel);
+  // 下拉显示中文名（胡桃/流萤/三月七…），value 仍是英文文件名 —— 保存时要写回配置、
+  // 后端还要拼 rvc\models\<name>.pth，换掉就找不着模型了。
+  // label 由后端 /api/rvc 的 models[].label 给（firefly→流萤 这类别名只有后端知道）；
+  // 老后端没有 label 时退回本地兜底表。
+  const RVC_CN = { hutao: '胡桃', firefly: '流萤', liuying: '流萤', nahida: '纳西妲', robin: '知更鸟', sparkle: '花火', huahuo: '花火', march7: '三月七', xiadie: '遐蝶', ayaka: '神里绫华', furina: '芙宁娜' };
+  const cnOf = (n) => (RVC_CN[n] || n);
+  const modelOptions = ((rvc && rvc.models) || []).map((m) => ({ value: m.name, label: m.label || cnOf(m.name) }));
+  const curModel = r.model || (modelOptions[0] && modelOptions[0].value) || 'hutao';
+  if (!modelOptions.some((o) => o.value === curModel)) modelOptions.push({ value: curModel, label: cnOf(curModel) });
   const methods = [['rmvpe', 'rmvpe（质量最好，推荐）'], ['harvest', 'harvest（稳）'], ['pm', 'pm（最快）'], ['crepe', 'crepe（最慢）']];
   const curMethod = r.method || 'rmvpe';
   return `
@@ -1859,7 +1880,7 @@ function renderVoiceSection(c) {
       <div class="field"><label>试听</label>
         <button class="btn btn-small" id="gsv-preview-btn" type="button">用这个音色念一句</button>
         <button class="btn btn-small" id="gsv-start-btn" type="button">启动本音服务</button>
-        <div id="gsv-preview-result" class="hint" style="margin-top:6px">${gsvServiceOk ? '推理服务在线' : '推理服务没在跑，点左边按钮启动（冷启动 30~90 秒）'}</div></div>
+        <div id="gsv-preview-result" class="hint" style="margin-top:6px">${esc(gsvDownHint)}</div></div>
     </div>
     <div class="checkbox-row"><input type="checkbox" id="cfg-audio-gsvautostart" ${a.gsvAutoStart !== false ? 'checked' : ''} />
       <label for="cfg-audio-gsvautostart">服务没跑时自动启动（关掉则必须手动启动，否则一律降级千问 TTS）</label></div>
@@ -1896,7 +1917,7 @@ function renderVoiceSection(c) {
     <div class="field-row">
       <div class="field"><label>音色模型</label>
         <select id="cfg-rvc-model">
-          ${modelNames.map((m) => `<option value="${esc(m)}" ${m === curModel ? 'selected' : ''}>${esc(m)}</option>`).join('')}
+          ${modelOptions.map((o) => `<option value="${esc(o.value)}" ${o.value === curModel ? 'selected' : ''}>${esc(o.label)}</option>`).join('')}
         </select>
         <div class="hint">模型文件放在 rvc\\models\\ 里（.pth）。加新音色就把 .pth 丢进去，再刷新本页。</div></div>
       <div class="field"><label>运行设备</label>
@@ -1943,16 +1964,16 @@ function renderVoiceSection(c) {
       <div class="hint" style="margin-top:6px">只有换音色模型和换运行设备需要「保存并重启服务」（重启后首次加载模型约 10~30 秒）；开关、升降调、音高提取方法保存后下一次发语音就生效。</div></div>
 
     <h3>唱歌</h3>
-    <div class="hint">四种唱歌方式：<b>清唱</b>（「唱：歌词」时不要伴奏）、<b>翻唱</b>（发歌换成胡桃音色 / 按原曲真翻唱）、<b>语音片段唱</b>（发一段语音→换胡桃音色）、<b>完整唱</b>（整首原曲真翻唱）。</div>
+    <div class="hint">四种唱歌方式：<b>清唱</b>（「唱：歌词」时不要伴奏）、<b>翻唱</b>（发歌换音色 / 按原曲真翻唱）、<b>语音片段唱</b>（发一段语音→换音色）、<b>完整唱</b>（整首原曲真翻唱）。唱的人由「角色本音」决定，默认胡桃。</div>
     <div class="field"><label>唱歌引擎</label>
       <div class="hint" style="margin-top:4px">
         DiffSinger 声库：${banks.length ? banks.map((b) => esc(b.name)).join('、') : '未检测到（未就绪）'}<br/>
         Seed-VC（新语音转换模型）：${seedReady ? '已就绪' : '未下载权重'}
       </div></div>
     <div class="checkbox-row"><input type="checkbox" id="cfg-svc-enabled" ${svc.enabled === true ? 'checked' : ''} />
-      <label for="cfg-svc-enabled">启用歌声转换（发歌/发音频翻唱时，把人声换成胡桃音色）</label></div>
+      <label for="cfg-svc-enabled">启用歌声转换（发歌/发音频翻唱时，把人声换成目标角色音色）</label></div>
     <div class="checkbox-row"><input type="checkbox" id="cfg-svc-mixinstrumental" ${svc.mixInstrumental !== false ? 'checked' : ''} />
-      <label for="cfg-svc-mixinstrumental">翻唱时保留原曲伴奏（关掉 = 清唱，只要胡桃人声）</label></div>
+      <label for="cfg-svc-mixinstrumental">翻唱时保留原曲伴奏（关掉 = 清唱，只要角色人声）</label></div>
     <div class="checkbox-row"><input type="checkbox" id="cfg-svc-singdry" ${svc.singDry !== false ? 'checked' : ''} />
       <label for="cfg-svc-singdry">「唱：歌词」默认干声（只出人声，不加自动伴奏；关掉 = 带伴奏）</label></div>
     <div class="checkbox-row"><input type="checkbox" id="cfg-svc-coverdry" ${svc.coverDry !== false ? 'checked' : ''} />

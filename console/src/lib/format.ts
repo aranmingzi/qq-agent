@@ -53,9 +53,17 @@ export function formatTokens(value?: number | null) {
   return String(value);
 }
 
+const numberFormat = new Intl.NumberFormat('zh-CN');
+
 export function formatNumber(value?: number | null) {
   if (value == null || Number.isNaN(value)) return '—';
-  return new Intl.NumberFormat('zh-CN').format(value);
+  return numberFormat.format(value);
+}
+
+/** 百分比（0..1 → "54.2%"）；没数据返回 —。 */
+export function formatPercent(value?: number | null) {
+  if (value == null || Number.isNaN(value)) return '—';
+  return `${(value * 100).toFixed(1)}%`;
 }
 
 export function formatDuration(startedAt?: number | null, endedAt?: number | null) {

@@ -107,6 +107,16 @@
 <p>任何一步失败（网络断了、校验不通过、新版本起不来），都会<b>自动回退到当前正在用的版本</b>，不会把程序搞坏。
 更新过程<b>不碰 data 文件夹</b>，配置、聊天记录、记忆都在原处。</p>
 <p>想手工更新也一样：下载新的 <code>QQagent-Setup-*.exe</code> 直接覆盖安装即可。</p>
+<p><b>装到哪里了：</b>程序是分开放的，不是一团塞在一个目录里——</p>
+<ul>
+  <li><code>runtime\electron\</code>：Electron 运行时，约 220 MB，<b>所有版本共用一份</b>，升级不动它；</li>
+  <li><code>versions\&lt;版本号&gt;\app\</code>：这个版本的程序本体，约 10 MB。升级只往这里加一个新目录，旧的不动；</li>
+  <li><code>launcher\</code>：启动器。双击图标时先跑它——探有没有已经在跑的实例、读指针、起进程、等程序真的就绪了才开窗；</li>
+  <li><code>current.json</code>：指针，写着"现在用哪一版、上一版是哪一版、这套东西健康不健康"；</li>
+  <li><code>data\</code>、<code>snowluma\</code>、<code>dsh-work\</code>、<code>workspace\</code>：你的东西，升级与卸载都保留。</li>
+</ul>
+<p>所以升级一版只多十来 MB，不是重装两百多 MB。新版本连续两次起不来，启动器会把指针切回上一版并重试一次；
+上一版也起不来，它会明确告诉你「回退旧安装包」，不会静默装死。</p>
 </div>
 
 <h2>四、卸载</h2>
@@ -153,9 +163,19 @@
 <table>
   <tr><th style="width:34%">想做什么</th><th>怎么做</th></tr>
   <tr><td>启动全套</td><td>双击桌面「QQ Agent」，或开始菜单里的同名快捷方式</td></tr>
-  <tr><td>程序本体在哪</td><td>安装目录下的 <code>node_modules\electron\dist\QQ Agent.exe</code>
-    （Electron 的 exe 必须和同目录的 <code>resources</code>、<code>*.dll</code>、<code>*.pak</code> 待在一起，不能单独挪出来）。
+  <tr><td>程序本体在哪</td><td>安装目录下的 <code>runtime\electron\QQ Agent.exe</code>（运行时）与
+    <code>versions\&lt;版本&gt;\app\</code>（程序）。Electron 的 exe 必须和同目录的 <code>resources</code>、
+    <code>*.dll</code>、<code>*.pak</code> 待在一起，不能单独挪出来；程序目录也要靠启动器带上安装根才能跑。
     平时不用找它——双击桌面图标就行。</td></tr>
+  <tr><td>现在用的是哪一版</td><td>安装目录的 <code>current.json</code>（<code>current</code> 是当前版本，<code>previous</code> 是能回退的上一版，
+    <code>health</code> 是最近一次启动的结果），或跑一次下面的取证报告。</td></tr>
+  <tr><td>出事要一份报告</td><td>打开命令提示符，进到安装目录（<code>%LOCALAPPDATA%\Programs\QQAgent</code>），先看一眼
+    <code>current.json</code> 里的 <code>current</code> 版本号，然后跑：<br>
+    <code>set ELECTRON_RUN_AS_NODE=1</code><br>
+    <code>"runtime\electron\QQ Agent.exe" versions\&lt;版本号&gt;\app\scripts\diag.mjs</code><br>
+    （机器上自己装了 Node 20+ 的话，直接 <code>node versions\&lt;版本号&gt;\app\scripts\diag.mjs</code> 也行。）
+    报告默认写到安装目录，也可以 <code>--out 路径</code> 指定。九节：环境 / 配置 / 启动失败计数 / 端口 / 数据健康 /
+    备份池 / 日志尾 / 安装布局 / 载荷完整性。只读，不含密钥正文。</td></tr>
   <tr><td>看运行状态</td><td>托盘图标右键，或浏览器打开 <code>http://127.0.0.1:3210/console/</code></td></tr>
   <tr><td>停掉一切</td><td>托盘右键「退出」，或在控制台点「全部停止」</td></tr>
   <tr><td>补装协议端</td><td>重跑安装器（覆盖安装不动数据），或手动放 <code>snowluma\</code>，见第二节</td></tr>

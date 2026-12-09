@@ -46,11 +46,24 @@ export function OneBotSettingsPage() {
   }, [draft]);
   const invalid = Object.keys(errors).length > 0;
 
+  // 协议端不在本机时：本机不会注入 QQ、也不会自动启动 NapCat。
+  // 提前说出来，免得用户点「启动」只看到一句"本机不应该启动 NapCat"还以为是坏了。
+  const remoteHost = useMemo(() => {
+    if (!draft) return '';
+    try {
+      const host = new URL(draft.wsUrl).hostname.toLowerCase();
+      return ['127.0.0.1', 'localhost', '::1', '[::1]', '0.0.0.0'].includes(host) ? '' : host;
+    } catch {
+      return '';
+    }
+  }, [draft]);
+
   const save = async () => {
     if (!draft || invalid) return;
     const next = await settings.save({
       snowluma: {
         dir: draft.dir.trim(),
+        qqPath: (draft.qqPath ?? '').trim(),
         autoLaunch: draft.autoLaunch,
         wsUrl: draft.wsUrl.trim(),
         httpUrl: draft.httpUrl.trim(),
@@ -172,9 +185,18 @@ export function OneBotSettingsPage() {
               label="程序目录"
               value={draft.dir}
               onChange={(value) => setDraft({ ...draft, dir: value })}
-              placeholder="C:\\QQagent\\snowluma"
+              placeholder="C:\\QQAgent\\snowluma"
               mono
               description="SnowLuma 的启动与日志已移动到顶部「SnowLuma」页签。"
+            />
+            <TextField
+              id="onebot-qqpath"
+              label="QQ 程序路径（可选）"
+              value={draft.qqPath ?? ''}
+              onChange={(value) => setDraft({ ...draft, qqPath: value })}
+              placeholder="C:\\Program Files\\Tencent\\QQNT\\QQ.exe"
+              mono
+              description="留空自动探测。想和电脑版 QQ 同时用，就给协议端准备第二份 QQ 安装，把这一项指向那一份的 QQ.exe。"
             />
             <ToggleRow
               id="onebot-autolaunch"
@@ -237,6 +259,15 @@ export function OneBotSettingsPage() {
           <p className="mt-3 text-[10.5px] leading-4 text-muted">
             修改 WebSocket / HTTP 地址后需要重启应用；令牌与地址保存后会写入配置。
           </p>
+          {remoteHost ? (
+            <div
+              className="mt-3 rounded-lg border border-warning/25 bg-warning-soft px-3 py-2.5 text-[11px] leading-4 text-warning"
+              role="note"
+            >
+              协议端在远程主机（{remoteHost}）：本机不会注入 QQ、也不会自动启动 NapCat，请先在
+              {remoteHost} 上把协议端跑起来并登录机器人号。
+            </div>
+          ) : null}
         </SectionCard>
       </div>
     </div>

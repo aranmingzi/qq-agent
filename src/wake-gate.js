@@ -1,4 +1,4 @@
-import { addresseeOf, describeTarget, TARGET } from './addressee.js';
+import { addresseeOf, describeTarget, isSideTalk, TARGET } from './addressee.js';
 
 // 唤醒预判（省钱层移植）—— 弱触发先用一次极小请求判断「这句要不要接」，判不接就整轮不跑。
 //
@@ -13,6 +13,7 @@ import { addresseeOf, describeTarget, TARGET } from './addressee.js';
 //  2) 失败按「接」处理（fail-open）：宁可多花一轮，也不能把该回的消息吞了。
 //  3) 拿不准时倾向「接」—— 这是省钱闸门，不是让机器人变哑巴。
 //  4) 本模块不 import config（纯函数 + 注入 chat），方便直接单测。
+//  5) 本地能拍板的先本地判（`localGateVerdict`，2026-11-20）：只许判"不接"，不许本地判"接"。
 
 /** 这一次唤醒需要预判吗（弱触发 + 群聊才预判）。 */
 export function shouldGate({ decision = null, kind = 'group', cfg = {} } = {}) {
@@ -30,6 +31,50 @@ export function shouldGate({ decision = null, kind = 'group', cfg = {} } = {}) {
   //   而群里每批未读都会跑一轮主模型（344~481 轮/天）。
   if (decision.reason === 'probability') return true;
   return decision.reason === 'dry-run' && decision.wouldSkip === true;
+}
+
+/**
+ * 本地先手预判 —— 能本地拍板的部分，根本不该问模型（2026-11-20，改 #5）。
+ *
+ * 起因：`cheapWakeGate` 的提示词里已经写着两条铁律（"行末标了「（对某某说）」→ 直接判不接"、
+ * "标了「（聊到我，没叫我）」→ 也判不接"），而这两条**都是本地早就知道的事实**
+ * （addressee.js 已经算出来了）。花一次 300~600 token 的往返去问模型一个它只能照抄的结论，
+ * 是纯粹的延迟 + 钱：每次弱触发都多等 0.5~1.5 秒，而她真正要说话时这笔钱也照付。
+ *
+ * 所以：本地能判「不接」的先判掉，判不了的（null）才交给模型。
+ * 纪律沿袭预判层：**只许判"不接"，不许本地判"接"**——
+ * 本地判接等于绕过模型，她会去接一堆接不上的话；判不接只是省钱，最坏情况是少接一句。
+ *
+ * @param cfg 本地规则开关（config.gate.cheapWakeGate.local）
+ * @returns {{verdict:'skip'|null, why:string}}
+ */
+export function localGateVerdict({
+  entries = [], aliases = [], selfId = '', selfNickname = '', cfg = {}
+} = {}) {
+  const opts = { aliases, selfIds: [selfId].filter(Boolean), selfNickname };
+  const rows = (Array.isArray(entries) ? entries : [])
+    .filter((m) => m && !m.self && String(m?.text ?? '').trim());
+  if (!rows.length) return { verdict: null, why: '窗口里没有别人的话' };
+  const infos = rows.map((m) => addresseeOf(m, opts));
+  const targets = infos.map((a) => a.target);
+
+  // 明确叫它 / @全体：这不是"要不要接"的问题，是"怎么接"的问题 —— 必须交给模型。
+  // （正常情况下这类强触发根本不进预判层，这里是兜底：别用本地规则吞掉叫它的话。）
+  if (targets.includes(TARGET.SELF)) return { verdict: null, why: '有人明确叫它，交给模型' };
+  if (targets.includes(TARGET.ALL)) return { verdict: null, why: '@全体，交给模型' };
+
+  if (cfg.toOtherSkip !== false && targets[targets.length - 1] === TARGET.OTHER) {
+    return { verdict: 'skip', why: '最后一条在对别人说（@别人 / 引用别人的话）' };
+  }
+  if (cfg.sideTalkSkip === true && isSideTalk(rows, targets)) {
+    return { verdict: 'skip', why: '最后两条是两个不同的人在对话，她在旁听' };
+  }
+  // ⚠️ 默认关：只是"聊到它"也照样值得接一句（"小鲸鱼今天怎么没来"这种它完全能接）。
+  //    要她彻底不当话题参与者再打开。
+  if (cfg.mentionOnlySkip === true && infos.every((a) => a.target === TARGET.NONE && a.mentionSelf)) {
+    return { verdict: 'skip', why: '整窗都只是在聊到它，没叫它' };
+  }
+  return { verdict: null, why: '本地判不出来（交给模型）' };
 }
 
 /** 把最近几条消息渲染成极简清单（每条截断，省 token）。 */

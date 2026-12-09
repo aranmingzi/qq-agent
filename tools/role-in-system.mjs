@@ -61,7 +61,7 @@ console.log(`  roleText 长度 = ${roleText.length} 字`);
 // ── ③ 模拟：打开开关后 user 少了多少、system 多了多少 ─────────────────────
 const persona = cfg.persona || {};
 const fakeCtx = {
-  chatKey: 'group:20000001', kind: 'group', chatId: '20000001', chatName: '测试群',
+  chatKey: 'group:10000003', kind: 'group', chatId: '10000003', chatName: '测试群',
   selfNickname: '小鱼', runSeq: 1, now: Date.now(),
   messages: [{ sender: '张三', text: '在吗', id: 1 }],
   past: { text: '', count: 0 }, memory: '', facts: '', groupFacts: '',

@@ -323,6 +323,7 @@ details.field[open] > summary { margin-bottom: 2px; }
             </dl>
             <div class="qr-box"><img id="enableQr" alt="手机访问二维码"></div>
             <p class="hint">二维码里已经带上令牌，手机扫完直接进，不用手输。只在当面扫码时用，别转发给别人。</p>
+            <p class="hint" id="enableTunnel" hidden></p>
             <p class="hint warn" id="enableWan" hidden></p>
           </div>
         </div>
@@ -366,7 +367,8 @@ const GROUPS = [
       { path: "api.maxOutputTokens", label: "单次输出上限", type: "number", min: 200, max: 8000, step: 100, help: "推理模型的思考也计入这个额度" },
       { path: "api.thinkingMode", label: "思考模式", type: "select", options: [["auto", "自动"], ["off", "关闭"]] },
       { path: "api.vision", label: "允许看图", type: "switch", help: "关掉后模型看不到图片" }
-    ]
+    ],
+    extra: "brainPreset"
   },
   {
     id: "persona",
@@ -725,6 +727,7 @@ function renderGroups() {
       body.appendChild(desc);
     }
     for (const item of group.items) body.appendChild(renderField(item));
+    if (group.extra === "brainPreset") body.appendChild(renderBrainPreset());
     if (group.extra === "personaTemplate") body.appendChild(renderTemplatePicker());
     if (group.extra === "qzoneDiary") body.appendChild(renderQzoneDiary());
     section.appendChild(body);
@@ -912,13 +915,66 @@ function renderField(item) {
   return wrap;
 }
 
+/**
+ * 大脑预设一键切换（⚡快速 / ⚖️均衡 / 🧠深度 / 📚教学）。
+ * 走后端 /api/presets：GET 列表 + 当前项，POST /api/presets/apply 立即生效
+ * （预设只动 temperature/输出上限/思考轮数这些参数，不碰模型密钥）。
+ * 应用成功后同步本地草稿，免得「保存」按钮把预设刚写的参数又改回去。
+ */
+async function applyBrainPreset(presetId, select) {
+  try {
+    const result = await call("/api/presets/apply", {
+      method: "POST",
+      body: JSON.stringify({ id: presetId })
+    });
+    if (result.config && result.config.api && state.draft) {
+      for (const key of ["temperature", "maxOutputTokens", "complexMaxOutputTokens", "maxRounds", "thinkingMode", "preset"]) {
+        if (result.config.api[key] !== undefined) setByPath(state.draft, "api." + key, result.config.api[key]);
+      }
+      setDirty(true); // 草稿被服务端改过了，重新渲染才不会显示旧值
+      renderGroups();
+    }
+    toast("已切换：" + (result.preset || presetId));
+  } catch (error) {
+    if (error.message !== "unauthorized") toast("切换失败：" + error.message);
+    select.value = state.draft ? String(getByPath(state.draft, "api.preset") || "") : "";
+  }
+}
+
+function renderBrainPreset() {
+  const block = document.createElement("div");
+  block.className = "sub-block";
+  block.innerHTML =
+    '<div class="n">大脑预设（一键切换参数组合）</div>' +
+    '<select id="brainPreset"><option value="">加载中…</option></select>' +
+    '<div class="h" style="font-size:12px;color:var(--faint);margin-top:8px">切换立即生效，不用点保存；改的是温度、输出上限、思考轮数，不动模型密钥。</div>';
+  const select = block.querySelector("select");
+  select.addEventListener("change", () => {
+    if (!select.value) return; // 「不动，手动调」选项
+    applyBrainPreset(select.value, select);
+  });
+  call("/api/presets")
+    .then((data) => {
+      const list = Array.isArray(data.presets) ? data.presets : [];
+      const current = String(data.current || "");
+      select.innerHTML =
+        '<option value="">不动，手动调</option>' +
+        list.map((p) => '<option value="' + escapeAttr(p.id) + '">' + escapeAttr((p.icon || "") + p.name + " · " + (p.desc || "")) + "</option>").join("");
+      select.value = current;
+    })
+    .catch(() => {
+      select.innerHTML = '<option value="">预设列表加载失败</option>';
+    });
+  return block;
+}
+
 function renderTemplatePicker() {
   const block = document.createElement("div");
   block.className = "sub-block";
   block.innerHTML =
     '<div class="n">换人设模板</div>' +
     '<select id="personaTpl"><option value="">加载中…</option></select>' +
-    '<div class="h" style="font-size:12px;color:var(--faint);margin-top:8px">选中后会把模板文本填进下面的人设文本，保存才生效。</div>';
+    '<div class="h" style="font-size:12px;color:var(--faint);margin-top:8px">选中后会把模板文本填进下面的人设文本，保存才生效。换人设建议连「名字」一起换，下拉里已经帮你带上了。</div>';
   const select = block.querySelector("select");
   select.addEventListener("change", () => {
     const found = state.templates.find((t) => t.id === select.value);
@@ -1103,7 +1159,7 @@ function renderEnableCard() {
   btn.textContent = on ? "关闭手机访问" : "开启手机访问";
   btn.className = on ? "btn ghost" : "btn primary";
   if (!on && !$("enableResult").dataset.shown) {
-    $("enableHint").textContent = "还没开启。开启后同一 WiFi 下的手机就能打开这个页面。";
+    $("enableHint").textContent = "还没开启。开启后同一 WiFi 下的手机就能打开这个页面；不在同一 WiFi 可走云机隧道（开启后看提示）。";
     $("enableResult").hidden = true;
     $("enableRestartBtn").hidden = true;
   }
@@ -1144,11 +1200,18 @@ $("enableBtn").addEventListener("click", async () => {
       $("enableRestartBtn").hidden = false;
       if (address) $("enableQr").src = "/api/mobile/qr?url=" + encodeURIComponent(address + "#t=" + result.token);
       $("enableHint").textContent = "配置已写入，点「重启生效」之后手机才连得上。";
+      // 外网访问：跑着 deploy/start-aliyun-tunnel.ps1 时，云机会把 13211 转回本机 3210。
+      // 隧道不一定在跑（检测不了云机状态），所以只作提示，手机连不上时按提示自查。
+      $("enableTunnel").hidden = false;
+      $("enableTunnel").textContent =
+        "不在同一 WiFi？在电脑上跑 deploy\\start-aliyun-tunnel.ps1（阿里云隧道），" +
+        "然后手机用外网地址 http://101.37.17.128:13211/m/ 访问，令牌同上。";
       toast("已开启，重启后生效");
     } else {
       $("enableResult").hidden = true;
       delete $("enableResult").dataset.shown;
       $("enableRestartBtn").hidden = false;
+      $("enableTunnel").hidden = true;
       $("enableHint").textContent = "已关闭，重启后回到只允许本机访问。";
       toast("已关闭手机访问");
       await loadAll();

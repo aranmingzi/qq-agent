@@ -23,6 +23,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { DATA_DIR } from './config.js';
+import { writeJsonAtomic } from './atomic-write.js';
 
 const FILE = path.join(DATA_DIR, 'talk-state.json');
 
@@ -34,6 +35,16 @@ export const STICKER_GRACE_MS = 2500;
 
 /** 默认接话窗口：她刚回过谁，谁在这段时间内继续说就直接接住。 */
 export const DEFAULT_WINDOW_MS = 20 * 1000;
+
+/**
+ * 接话窗口的「续命上限」（m00001，2026-11-05）。
+ * 窗口原本只从"她上一次回复"起算 20 秒 —— 对方打字慢一点（真人 30~60 秒很正常）
+ * 窗口就过了，接话判定失效，掉进概率闸门 → 大概率沉默，表现就是
+ * "聊着聊着突然不回，再 @ 一下才回"。现在锚点每发一句真文字就把窗口重新起算，
+ * 但离她上一次回复超过这个上限的迟到消息不救活 —— 那是隔了半天的新开场，
+ * 该走新开场该走的判定（叫名字 / @ / 概率），不该靠旧对话免票。
+ */
+export const DEFAULT_SUSTAIN_MS = 5 * 60 * 1000;
 
 /** 超过这么久没动静的状态直接丢掉（重启后翻出来的陈年状态没有意义）。 */
 const STALE_MS = 6 * 60 * 60 * 1000;
@@ -92,16 +103,8 @@ function persist() {
 function writeNow() {
   lastWriteAt = Date.now();
   try {
-    fs.mkdirSync(path.dirname(FILE), { recursive: true });
-    const tmp = `${FILE}.${process.pid}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(state || {}, null, 1), 'utf8');
-    try {
-      fs.renameSync(tmp, FILE);
-    } catch (error) {
-      if (!['EPERM', 'EBUSY', 'EACCES'].includes(error?.code)) throw error;
-      try { fs.rmSync(FILE, { force: true }); } catch { /* 再试一次 */ }
-      fs.renameSync(tmp, FILE);
-    }
+    // P0-3：改用唯一实现。
+    writeJsonAtomic(FILE, state || {}, { pretty: 1 });
   } catch { /* 状态落盘失败不影响聊天；内存里那份还在 */ }
 }
 
@@ -181,6 +184,39 @@ export function notePartnerText(chatKey, now = Date.now()) {
 }
 
 /**
+ * 锚点又发了一句 → 接话窗口从这句重新起算（m00001，2026-11-05）。
+ *
+ * 只在**闸门评估前**由编排器调用（拿着"这批未读里有没有锚点的真文字"来问），
+ * 所以它救的是"对方打字慢、窗口过期"这条路 —— 这正是原 bug 的主因。
+ * 判定仍然是 reply-gate 的事：这里只把窗口擦亮，锚点那条若在跟别人说，
+ * 照样不接（v4 规则不动）。
+ *
+ * 三条不续命的红线（和判定层保持同一套语义）：
+ *   · 发言者不是当前锚点（陌生人的话不能替锚点续命）；
+ *   · 离她上一次回复超过 sustainMs（迟到消息不救活，见 DEFAULT_SUSTAIN_MS 注释）；
+ *   · 已经走到软收尾那一轮（turns 到顶了，该散场就散场）。
+ * 纯表情不在这里管：调用方只对"有真文字"的批次问这句话。
+ */
+export function renewTalkOnPartnerMessage(chatKey, {
+  userId = '',
+  now = Date.now(),
+  sustainMs = DEFAULT_SUSTAIN_MS
+} = {}) {
+  const t = talkOf(chatKey);
+  if (!t) return false;
+  if (String(userId ?? '').trim() !== String(t.partnerId)) return false;
+  if ((Number(t.turns) || 0) >= TALK_MAX_TURNS - 1) return false;   // 软收尾轮：不复活
+  const cap = Number(sustainMs);
+  const sustain = Number.isFinite(cap) && cap >= 0 ? cap : DEFAULT_SUSTAIN_MS;
+  const lastBotAt = Number(t.lastBotAt) || 0;
+  if (now <= lastBotAt) return false;   // 旧消息不能把窗口往回拨（排空重跑/迟到批次）
+  if (now - lastBotAt > sustain) return false;
+  t.lastBotAt = now;   // 窗口从锚点这句重新计时（不加轮数：轮数只数她发出的回复）
+  persist();
+  return true;
+}
+
+/**
  * 纯表情包要不要结束这段对话？
  * 开容忍：文字后 2.5 秒内补的表情 = 顺手发的，不结束；超过才算收尾。
  */
@@ -203,15 +239,18 @@ export function endTalk(chatKey) {
 
 /**
  * 这一轮还接得上吗（纯计算，不写状态）。判定用，不是记账。
- * @returns {{active:boolean, partnerId:string, turns:number, leftMs:number, closing:boolean}}
+ * @returns {{active:boolean, partnerId:string, partnerName:string, turns:number, leftMs:number, closing:boolean}}
  */
 export function talkWindowOf(chatKey, { now = Date.now(), windowMs = DEFAULT_WINDOW_MS } = {}) {
   const t = talkOf(chatKey);
-  if (!t) return { active: false, partnerId: '', turns: 0, leftMs: 0, closing: false };
+  if (!t) return { active: false, partnerId: '', partnerName: '', turns: 0, leftMs: 0, closing: false };
   const leftMs = Math.max(0, Number(windowMs) - (now - (Number(t.lastBotAt) || 0)));
   return {
     active: leftMs > 0,
     partnerId: t.partnerId,
+    // partnerName（m00001）：提示词里【现在这段对话】一直想要它，以前拿不到，
+    // 只能拿裸 QQ 号糊弄。记账层本来就有这个字段，透传出来即可。
+    partnerName: String(t.partnerName || ''),
     turns: Number(t.turns) || 0,
     leftMs,
     // 「下一条就是第 12 轮」= 这一轮该软收尾（不是已经收完）。

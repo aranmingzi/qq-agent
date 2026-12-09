@@ -18,9 +18,12 @@ import { JobQueue } from './job-queue.js';
 import { singLyrics } from './sing-song.js';
 import { coverSong } from './cover-song.js';
 import { svcConfig } from './svc-voice.js';
+import { rvcModelForVoice } from './rvc-voice.js';
+import { voiceLabel as cnVoiceLabel, rvcModelLabel } from './voice-names.js';
 import { saveVoiceBuffer, deliverSing, deliverCover } from './song-deliver.js';
 import { findLocalSong, findCachedPlaylistAudio } from './song-router.js';
 import { extractMelodyForSong, melodyAutoReady, windowForLyrics } from './melody-auto.js';
+import { SHORT_SEC } from './cover-scope.js';
 
 let queue = null;
 let sender = null;
@@ -219,7 +222,8 @@ export function submitSing({ chatKey, parsed, args, replyToMessageId = null }) {
   guardFlood(chatKey);
   const voice = args.voice || 'hutao';
   const melodyName = args.melody || '';
-  const voiceLabel = { hutao: '胡桃', nahida: '纳西妲', robin: '知更鸟' }[voice] || '胡桃';
+  // 中文名统一从 voice-names.js 取（这里原来手抄了一份，跟 UI 那份容易走散）。
+  const singerName = cnVoiceLabel(voice) || '胡桃';
   // 干声还是带伴奏：工具没明说就用设置里的默认值（默认干声）。
   // 注意 args.noAcc 是「不要伴奏」，和 withAcc 反着；只在这两个值里取，
   // 不要把 undefined 也读成 false（否则默认就变成带伴奏了）。
@@ -261,16 +265,20 @@ export function submitSing({ chatKey, parsed, args, replyToMessageId = null }) {
   }
 
   // 内容寻址键：同一个群友连点两次完全相同的参数 → 直接复用，不重复烧 GPU
+  // ★ P3：bpm/key 的「空值」要原样进键。以前这里用 92/'B3' 兜底，会把
+  //   「没传（按谱面）」和「显式传 92/B3」算成同一个键 —— 但两者现在渲染结果不同。
   const key = 'sing|' + [
     voice, args.lyrics, melodyName, Number(args.melodyTrans) || 0,
-    Number(args.bpm) || 92, args.key || 'B3',
+    Number(args.bpm) || 0, args.key || '',
     withAcc ? 1 : 0, args.noVc === true ? 0 : 1,
     args.noMelody === true ? 0 : 1,
     melodyPlan ? `${melodyPlan.src}:${melodyPlan.start}:${melodyPlan.dur}` : 'noauto',
   ].join('|');
 
   const meta = {
-    chatKey, args, parsed, voice, voiceLabel, melodyName, replyToMessageId,
+    // 作业种类：控制台的「翻唱中 / 空闲」就靠它区分翻唱和按谱唱。
+    kind: 'sing',
+    chatKey, args, parsed, voice, voiceLabel: singerName, melodyName, replyToMessageId,
     replyTo: replyToMessageId, milestoneSent: false, t0: Date.now(),
     vcOn: args.noVc !== true && svcConfig().vc !== false,
     withAcc,
@@ -387,12 +395,15 @@ async function runSing(ctl, meta) {
       withMelody: args.noMelody !== true,
       useDiffSinger: true,
       voice: meta.voice,
-      bpm: args.bpm || 92,
-      key: args.key || 'B3',
+      // ★ P3：不再写死 92/'B3'。传空串/0 让 sing-song 的 resolveTonic 去读谱面元数据，
+      //   只有谱面缺失（算法旋律）时才回落到自己的兜底值 —— 否则点了快歌也按 92BPM 唱。
+      bpm: args.bpm || 0,
+      key: args.key || '',
       withAcc: meta.withAcc,
       vc: args.noVc === true ? false : undefined,
       melody,
       melodyLabel,
+      songName: melodyLabel || String(meta.args?.title || '').trim(),
       melodyTrans: Number(args.melodyTrans) || 0,
       signal: ctl.signal,
       log: (m) => ctl.log(m),
@@ -476,7 +487,7 @@ export function submitCover({ chatKey, args }) {
   if (!songQueueReady()) throw new Error('点歌队列未启动');
   guardFlood(chatKey);
   const name = args.name || 'cover';
-  const dur = Number(args.dur) || 60;
+  const dur = Number(args.dur) || SHORT_SEC;
   const start = Number(args.start) || 0;
   // 干声（只人声）还是带原曲伴奏：工具没明说就用设置默认值（默认干声）
   const dry = (args.dry === undefined || args.dry === null)
@@ -485,6 +496,25 @@ export function submitCover({ chatKey, args }) {
   // 人声分离后端（设置→语音→唱歌转换）：必须进缓存键。
   // 换后端等于换了一份 stems，不加这个维度会直接命中旧分离结果 —— 用户改了下拉却听不出任何变化。
   const separator = svcConfig().separator;
+  // ── 这次谁来唱（2026-11-14 加）──────────────────────────────────────────
+  // 以前 submitCover 完全不看音色：runCover 调 coverSong 时也不传 model，
+  // 于是永远落到 audio.svc.voiceModel 上，界面/工具里选谁都一样 —— 「选胡桃唱出知更鸟」。
+  // 现在把音色一路带下去，并且**进缓存键**：换音色就是换了一份成品，
+  // 不进 key 会直接命中上一版别人唱的 wav 并当成这次的结果投递出去。
+  const svcNow = svcConfig();
+  // 音色可能来自工具参数，也可能是群友/模型写的中文名（"胡桃"）。
+  // 不归一化就去拼 .pth，等于把中文名当文件名 → 找不到模型 → 人声直通。
+  const wantVoice = String(args.voice || '').trim().toLowerCase();
+  // 角色 key → 真正的 pth 名（liuying 的权重文件叫 firefly，不转会「找不到模型→人声直通」）。
+  // 认不出来就退回空串，交给 coverSong 读配置 —— 宁可按设置的来，也不要传一个不存在的模型名。
+  // ★ 2026-11-15：rvc/models 已被清空（没有任何角色的训练模型），rvcModelForVoice 恒返回空。
+  //   这里**不能**再退成空串 —— 空串会让 coverSong 回落到配置，把点名的人覆盖掉。
+  //   保留原始 key 往下传：coverSong 拿它去 gpt-sovits-models 取参考音频走 Seed-VC。
+  const rvcModelName = wantVoice ? (rvcModelForVoice(wantVoice) || '') : '';
+  const voiceModel = rvcModelName || wantVoice;
+  if (wantVoice && !rvcModelName) {
+    logFn(`[翻唱] 走零样本 Seed-VC 换音色 → ${wantVoice}（没有 RVC/.pth 训练模型，用角色参考音频当音色）`);
+  }
 
   // 让「同一个文件 + 同一段 + 同一模型」命中缓存；文件换了要重新算
   let stamp = '';
@@ -492,10 +522,23 @@ export function submitCover({ chatKey, args }) {
     const st = fs.statSync(args.src);
     stamp = `${st.size}_${Math.round(st.mtimeMs)}`;
   } catch { stamp = String(args.src); }
-  const key = `cover|${stamp}|${start}|${dur}|${name}|${dry ? 'dry' : 'mix'}|${separator}`;
+  // 音色 + 引擎都进 key：换音色/换引擎 = 另一份成品，否则会命中上一版别人唱的并投递出去。
+  const effectiveVoice = voiceModel || svcNow.voiceModel || 'hutao';
+  const effectiveRvcModel = rvcModelForVoice(effectiveVoice);
+  // 缓存键里的引擎标签：按实际生效音色判定是否真有 RVC 模型，
+  // 避免未显式传 wantVoice 时把走默认 RVC 模型的缓存误标成 seedvc。
+  const cfgEngine = String(svcNow.coverEngine || '').toLowerCase();
+  const engineTag = cfgEngine === 'ddsp' ? 'ddsp'
+    : ((cfgEngine === 'seedvc' || !effectiveRvcModel) ? 'seedvc' : 'rvc');
+  const key = `cover|${stamp}|${start}|${dur}|${name}|${dry ? 'dry' : 'mix'}|${separator}|${engineTag}:${effectiveVoice}`;
 
   const meta = {
-    chatKey, args, name, dur, start, dry, separator, milestoneSent: false, t0: Date.now(),
+    // 作业种类，控制台据此把「翻唱中」和「按谱唱」分开显示（见 job-queue.get 的 kind 字段）。
+    kind: 'cover',
+    chatKey, args, name, dur, start, dry, separator, voiceModel, milestoneSent: false, t0: Date.now(),
+    // 规格（短版/整首）由调用方算好后放在 args.scope 上；交付时靠它决定发文件还是语音条。
+    // 不传时按 dur 推：>60 秒装不进一条语音条（SHORT_SEC 就是 60）。
+    scope: args.scope || (dur > SHORT_SEC ? 'clip' : 'short'),
     label: name ? `《${name}》${dry ? '（清唱）' : ''}` : '翻唱',
   };
 
@@ -504,6 +547,10 @@ export function submitCover({ chatKey, args }) {
     key,
     priority: 10,
     etaMs: calibrated('cover', estimateCoverMs(dur)),
+    // 整首（241s）RVC 会静默十几分钟：默认 240s 判死会误杀（2026-11-14 翻车）。
+    // route_a.py 已加 30s 真心跳，这里按估时放宽窗口，作为「某段真没输出」的兜底。
+    stallMs: Math.max(10 * 60 * 1000,
+      calibrated('cover', estimateCoverMs(dur)) * 2 + 5 * 60 * 1000),
     maxAttempts: 2,
     meta,
     run: (ctl) => runCover(ctl, meta),
@@ -520,14 +567,16 @@ export function submitCover({ chatKey, args }) {
 
 const COVER_STAGE_PCT = { 1: 15, 2: 35, 3: 62, 4: 88, 5: 96 };
 const COVER_STAGE_MSG = {
-  1: '分离人声与伴奏', 2: '提取原唱音高', 3: 'RVC 换声', 4: '混音母带', 5: '质检',
+  // 第 3 步现在主力是 Seed-VC 零样本换音色（rvc/models 里一个模型都没有），
+  // 文案不能再写「RVC 换声」——不然群友看着进度条以为在跑 RVC，出问题也找不到方向。
+  1: '分离人声与伴奏', 2: '提取原唱音高', 3: '换音色', 4: '混音母带', 5: '质检',
 };
 
 async function runCover(ctl, meta) {
   // dry 必须从 meta 解构出来：翻唱成品是干声还是混音，全靠它决定。
   // （曾经漏了这一项 —— 直接 ReferenceError: dry is not defined，
   //   作业在 5% 就失败，群里表现成「发的 mp3 下不下来/翻唱不了」。）
-  const { args, dur, start, name, dry, separator } = meta;
+  const { args, dur, start, name, dry, separator, voiceModel } = meta;
   ctl.progress({ stage: 'separate', pct: 5, etaMs: estimateCoverMs(dur), msg: '准备原曲' });
 
   const r = await coverSong({
@@ -537,6 +586,9 @@ async function runCover(ctl, meta) {
     dur,
     dry,
     separator,
+    // 音色必须显式传下去：不传就等于「让配置说话」，界面上选谁都没用。
+    // 空串时 coverSong 自己读 audio.svc.voiceModel（保持旧行为）。
+    model: voiceModel || '',
     demucsDevice: args.demucsDevice || 'auto',
     signal: ctl.signal,
     log: (m) => {
@@ -558,10 +610,17 @@ async function runCover(ctl, meta) {
         const n = Number(hit[1]);
         const pct = COVER_STAGE_PCT[n] || 50;
         ctl.progress({ stage: n <= 2 ? 'separate' : (n === 3 ? 'convert' : 'mix'), pct, msg: COVER_STAGE_MSG[n] });
-        // 长任务中途播报一次（只播一次，别刷屏）
-        if (n === 3 && !meta.milestoneSent && Date.now() - meta.t0 > 60000) {
+        // 长任务中途播报一次（只播一次，别刷屏）。
+        // route_a.py 现在在 RVC **开始**和**完成**各打一行 [3/5]：第一次进来就先占住
+        // milestoneSent，否则整首跑十几分钟后完成那行会补一句「还要一两分钟」的胡话。
+        if (n === 3 && !meta.milestoneSent) {
           meta.milestoneSent = true;
-          safeText(meta.chatKey, '伴奏和人声分离好了，正在换成胡桃的声音，还要一两分钟。');
+          if (Date.now() - meta.t0 > 60000) {
+            // 音色名按**这次实际要用的**取：以前这里直接读配置，
+            // 工具里给 voice 传了别的角色时，播报的还是配置里的那个名字。
+            const sangBy = rvcModelLabel(String(voiceModel || svcConfig().voiceModel || 'hutao'));
+            safeText(meta.chatKey, `伴奏和人声分离好了，正在换成${sangBy}的声音，还要一两分钟。`);
+          }
         }
       }
     },
@@ -581,6 +640,17 @@ async function runCover(ctl, meta) {
     name,
     dry: !!dry,
     qc: r.report?.qc ? { passed: r.report.qc.passed, total: r.report.qc.total } : null,
+    voiceSwapped: r.voiceSwapped !== false,
+    // ★ 换音色没跑起来 = 成品是原唱的声音，属于降级品：绝不能进成品缓存。
+    //   否则下次同样的 key 直接命中缓存，把上次那个「没换声的次品」当成新成品再发一遍。
+    noCache: r.voiceSwapped === false || undefined,
+    // 这次实际唱的人（模型名）与引擎：回执要按它说话，不能拿配置里的音色名硬套。
+    voiceModel: r.voiceModel || '',
+    voiceMode: r.voiceMode || '',
+    voiceFallback: r.voiceFallback || '',
+    // 唱这个的人（中文名），给交付层做标签用 —— 不传的话那边会兜底成「胡桃」
+    singer: rvcModelLabel(r.voiceModel || '') || meta.voiceModel || '',
+    pitchFit: r.pitchFit || null,
     keySim: r.report?.qc?.dry_key_sim ?? null,
     costMs: Date.now() - meta.t0,
   };
@@ -593,11 +663,20 @@ async function doneCover(result, meta) {
   let tail = '';
   if (result.dry) {
     tail = '清唱版（只有人声，没混原曲伴奏），想要带伴奏的跟我说一声';
+  } else if (result.voiceSwapped === false) {
+    // RVC 掉了 = 出的其实是原唱，不说明白会被当成「翻唱没换音色」
+    tail = '（换音色那一步没跑起来，这版还是原唱的声音，回头再给你重唱一遍）';
   }
-  await safeText(meta.chatKey, `《${result.name}》翻唱好了，${Math.round(result.seconds)} 秒${tail}。`);
+  // 唱的人按**实际用的模型**报，不按配置报：配置写 robin、实际退回 RVC 用 hutao 时，
+  // 说「知更鸟唱好了」就是撒谎，群里一听就露。只在真能对上名字时才报名字。
+  const sangBy = rvcModelLabel(result.voiceModel || '');
+  const voiceNote = (result.voiceSwapped !== false && sangBy && !tail) ? `（${sangBy}唱的）` : '';
+  await safeText(meta.chatKey, `《${result.name}》翻唱好了，${Math.round(result.seconds)} 秒${voiceNote}${tail}。`);
   await deliverCover(sender, meta.chatKey, {
     file: result.file, seconds: result.seconds, name: result.name,
-    full: meta.args?.full === true || meta.args?.hq === true,
+    // 整首必须发文件：时长已经 >165 秒，语音条装不下（deliverSing 也会判，这里明确传更稳）
+    full: meta.args?.full === true || meta.args?.hq === true || meta.scope === 'whole',
+    singer: result.singer || '',
   });
   logFn(`[翻唱] 已投递 ${meta.chatKey}（${Math.round(result.seconds)}s，队列内 ${Math.round((result.costMs || 0) / 1000)}s）`);
 }
@@ -621,7 +700,7 @@ async function safeText(chatKey, text) {
 
 /** 给控制台/调试用：清掉临时目录里的孤儿产物（队列崩溃时可能留下）。 */
 export function sweepOrphanOutputs(maxAgeMs = 24 * 3600 * 1000) {
-  const dir = path.join(ROOT, 'data', 'voice');
+  const dir = path.join(DATA_DIR, 'voice');
   let removed = 0;
   try {
     for (const f of fs.readdirSync(dir)) {

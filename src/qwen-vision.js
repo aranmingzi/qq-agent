@@ -18,7 +18,10 @@ export function qwenVisionConfig(raw = null) {
     model: String(current.model || 'qwen3-vl-plus').trim(),
     timeoutMs: Math.max(5000, Number(current.timeoutMs) || 60000),
     maxTokens: Math.max(64, Number(current.maxTokens) || 1200),
-    maxImages: Math.max(1, Math.min(8, Number(current.maxImages) || 4))
+    maxImages: Math.max(1, Math.min(8, Number(current.maxImages) || 4)),
+    // 单图最大边长（像素）：超过就先缩。分镜图/zoom 的拼图与 960 大图都在这以内，
+    // 但老配置的 maxImages=4 会把分镜图/zoom 的多图悄悄砍掉 —— 视频理解链路显式传 8。
+    maxImagesPerCall: 8
   };
 }
 
@@ -48,7 +51,7 @@ export function buildQwenVisionMessages({ dataUrls, prompt }) {
   return [{ role: 'user', content }];
 }
 
-export async function analyzeWithQwenVision({ dataUrls, prompt, rawConfig = null, timeoutMs = null } = {}) {
+export async function analyzeWithQwenVision({ dataUrls, prompt, rawConfig = null, timeoutMs = null, maxImages = null } = {}) {
   const cfg = qwenVisionConfig(rawConfig);
   if (!cfg.apiKey) {
     throw new Error('Qwen-VL 未配置 API Key，请在 设置 → 模型 API → 识图模式 中填写');
@@ -56,7 +59,10 @@ export async function analyzeWithQwenVision({ dataUrls, prompt, rawConfig = null
   if (!cfg.baseUrl || !cfg.model) {
     throw new Error('Qwen-VL Base URL 或模型名未配置');
   }
-  const images = (Array.isArray(dataUrls) ? dataUrls : []).filter(Boolean).slice(0, cfg.maxImages);
+  // 调用方显式传 maxImages（如视频分镜图/zoom 一次要 8 张）时以它为准，
+  // 否则用配置的 maxImages —— 分镜图被静默砍成 4 张的坑（2026-10-31 实测）就这么来的。
+  const limit = Math.max(1, Math.min(8, Number(maxImages) || cfg.maxImages));
+  const images = (Array.isArray(dataUrls) ? dataUrls : []).filter(Boolean).slice(0, limit);
   const startedAt = Date.now();
   const res = await fetch(joinUrl(cfg.baseUrl, '/chat/completions'), {
     method: 'POST',

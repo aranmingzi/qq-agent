@@ -3,6 +3,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { DATA_DIR } from './config.js';
+import { writeJsonAtomic } from './atomic-write.js';
 
 const STICKER_FILE = path.join(DATA_DIR, 'stickers.json');
 // 收藏表情的本地副本目录：QQ 消息里的图片是带 rkey 的临时链接，过期就 404，
@@ -54,10 +55,8 @@ export function loadStickerStore(file = STICKER_FILE) {
 }
 
 export function saveStickerStore(entries, file = STICKER_FILE) {
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  const tmp = `${file}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(entries, null, 2), 'utf8');
-  fs.renameSync(tmp, file);
+  // P0-3：改用唯一实现（原来无重试 —— 梗库是"用着用着突然没了"的重灾区）。
+  writeJsonAtomic(file, entries, { pretty: 2 });
 }
 
 export function mergeStickerLibrary(existing, fetched) {

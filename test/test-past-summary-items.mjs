@@ -15,7 +15,7 @@ import assert from 'node:assert';
 process.env.QQ_AGENT_DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'qqagent-summary-items-'));
 
 const {
-  PastSummaryStore, itemsFromSummary, renderItems, itemIdOf,
+  PastSummaryStore, itemsFromSummary, renderItems, renderItemsWithSource, itemIdOf,
   parseEdits, applyEdits, buildEditMessages, pruneItems, SUMMARY_SLOTS
 } = await import('../src/past-summary.js');
 
@@ -324,6 +324,60 @@ ok('编辑请求：perSlotMax 开关只影响"每块上限"那句', () => {
   assert.ok(on.includes('合并成一条'));
   const off = buildEditMessages({ items: [], lines: ['x'], perSlotMax: 0 })[1].content;
   assert.ok(!off.includes('每块最多'), '关了就不该提每块上限（否则和 maxLines 打架）');
+});
+
+// ── 带来源渲染（2026-11-04）────────────────────────────────────────────
+// 背景：写入时早就记了来源消息 id（applyEdits 的 sources → 条目 src），
+// 但渲染侧从来没读过它，于是摘要读起来像一份无人称的会议纪要。
+// 下面四条锁的是「补了人名、但磁盘一个字节没动、而且不认识就别硬编」。
+
+ok('没来源时与不带来源渲染逐字相同（补人名的代价是零）', () => {
+  const items = itemsFromSummary(SAMPLE);
+  assert.equal(renderItemsWithSource(items), renderItems(items), '不传 nameOf 时两条路径必须完全一致');
+  assert.equal(renderItemsWithSource(items, { nameOf: () => '' }), renderItems(items), 'nameOf 取不到人名时也一样');
+});
+
+ok('有条目来源 → 尾部补「（张三说）」', () => {
+  const items = [{ id: 'asking:x', slot: 'asking', text: '问周末还聚不聚', src: [3] }];
+  const one = renderItemsWithSource(items, { nameOf: (id) => (Number(id) === 3 ? '张三' : '') });
+  assert.ok(one.includes('问周末还聚不聚（张三说）'), one);
+  // 取不到人的那一条不许编占位符
+  const none = renderItemsWithSource(items, { nameOf: () => '' });
+  assert.ok(none.includes('问周末还聚不聚'), none);
+  assert.ok(!none.includes('某人') && !none.includes('未知'), '认不出来就什么都不加，绝不写"（某人）"');
+});
+
+ok('带来源只影响渲染，磁盘上的 summary 一个字不改', () => {
+  const store = new PastSummaryStore();
+  const key = 'group_items_source';
+  store.applyEdits(key, {
+    edits: [{ op: 'add', slot: 'asking', text: '问周末还聚不聚' }],
+    uptoId: 3,
+    sources: [3]
+  });
+  const before = store.get(key).summary;
+  const withSrc = store.formatForPrompt(key, { withSource: true, nameOf: () => '张三' });
+  const after = store.get(key).summary;
+  assert.equal(after, before, '渲染必须只读，磁盘一个字节都不能变');
+  assert.ok(withSrc.includes('（张三说）'), withSrc);
+  // 旧路径（不传新参数）仍与改造前一致
+  assert.equal(store.formatForPrompt(key), before, '不传 withSource 时输出必须与旧版逐字相同');
+});
+
+ok('带来源后超预算仍然按整条丢，且不会因为人名撑爆配额', () => {
+  const store = new PastSummaryStore();
+  const key = 'group_items_source_cap';
+  store.applyEdits(key, {
+    edits: [
+      { op: 'add', slot: 'asking', text: '第一条'.repeat(30) },
+      { op: 'add', slot: 'decided', text: '第二条'.repeat(30) }
+    ],
+    uptoId: 9,
+    sources: [9]
+  });
+  const text = store.formatForPrompt(key, { maxChars: 200, withSource: true, nameOf: () => '张三' });
+  assert.ok(text.length <= 200 + 60, `超预算要裁（实际 ${text.length} 字）`);
+  assert.ok(!text.includes('- 第一条'.slice(0, 2) + '…'), '不许出现半句话被切成事实');
 });
 
 console.log(`\n[past-summary-items] ${pass} 项通过`);

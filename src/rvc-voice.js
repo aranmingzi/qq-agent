@@ -4,19 +4,27 @@
 //   配置：config.audio.rvc（enabled / url / model / device / f0upKey / method ...）
 import fs from 'node:fs';
 import path from 'node:path';
-import { spawn, spawnSync } from 'node:child_process';
-import { getConfig, ROOT } from './config.js';
+import { spawn } from 'node:child_process';
+import { getConfig, ENGINE_ROOT } from './config.js';
+import { runProc } from './media-tools.js';
+import { rvcModelLabel, voiceKeyOf } from './voice-names.js';
 
 const DEFAULT_URL = 'http://127.0.0.1:3211';
 // ⚠️ 不再写死 'huahuo'：曾三次因「model 字段读取不到就 fallback 到 huahuo」导致
 //   音色被静默切回花火。改为从 models 目录动态探测默认模型。
 function detectDefaultModel() {
   try {
-    const dir = path.join(ROOT, 'rvc', 'models');
+    const dir = path.join(ENGINE_ROOT, 'rvc', 'models');
     const files = fs.readdirSync(dir).filter((f) => /\.pth$/i.test(f));
-    // 优先 hutao（胡桃），其次任意非 huahuo 的模型，最后才 huahuo
+    // 优先 hutao（胡桃，含 48k 主力模型），其次任意非 huahuo 的模型，最后才 huahuo
     const names = files.map((f) => f.replace(/\.pth$/i, ''));
-    return names.find((n) => n === 'hutao') || names.find((n) => n !== 'huahuo') || names[0] || '';
+    return names.find((n) => n === 'hutao')
+      || names.find((n) => n === 'hutao_ai40zh')
+      || names.find((n) => n === 'hutao_ai48zh')
+      || names.find((n) => /^hutao/i.test(n))
+      || names.find((n) => n !== 'huahuo')
+      || names[0]
+      || '';
   } catch {
     return '';
   }
@@ -39,8 +47,8 @@ export function rvcConfig(raw = null) {
     autoStart: current.autoStart !== false,
     url,
     port,
-    pythonPath: String(current.pythonPath || '').trim() || path.join(ROOT, 'rvc', 'py310', 'python.exe'),
-    scriptPath: String(current.scriptPath || '').trim() || path.join(ROOT, 'rvc', 'rvc_service.py'),
+    pythonPath: String(current.pythonPath || '').trim() || path.join(ENGINE_ROOT, 'rvc', 'py310', 'python.exe'),
+    scriptPath: String(current.scriptPath || '').trim() || path.join(ENGINE_ROOT, 'rvc', 'rvc_service.py'),
     model: String(current.model || DEFAULT_MODEL).trim(),
     device: String(current.device || 'auto').trim(),
     f0upKey: Number.isFinite(Number(current.f0upKey)) ? Number(current.f0upKey) : 0,
@@ -60,7 +68,7 @@ export function rvcConfig(raw = null) {
     preferOverGsv: current.preferOverGsv === true,
     timeoutMs: Math.max(5000, Number(current.timeoutMs) || 180000),
     startTimeoutMs: Math.max(10000, Number(current.startTimeoutMs) || 150000),
-    logFile: String(current.logFile || '').trim() || path.join(ROOT, 'rvc', 'rvc-service.log'),
+    logFile: String(current.logFile || '').trim() || path.join(ENGINE_ROOT, 'rvc', 'rvc-service.log'),
     fallbackToRaw: current.fallbackToRaw !== false
   };
 }
@@ -143,6 +151,11 @@ async function startService(c, log) {
     return { ok: false, reason: '启动 RVC 失败：' + (error?.message ?? error) };
   }
   const tag = '[' + new Date().toLocaleTimeString('zh-CN', { hour12: false }) + '] ';
+  // spawn 失败是异步 'error' 事件，不接住会变成 unhandled error 把整个进程带崩。
+  child.on('error', (e) => {
+    appendLog(c.logFile, tag + 'RVC 服务启动失败 ' + String(e?.message ?? e) + '\n');
+    child = null;
+  });
   appendLog(c.logFile, tag + '启动 RVC 服务 pid=' + child.pid + ' ' + args.join(' ') + '\n');
   child.stdout.on('data', (b) => appendLog(c.logFile, tag + String(b)));
   child.stderr.on('data', (b) => appendLog(c.logFile, tag + String(b)));
@@ -179,14 +192,31 @@ export async function ensureRvcService({ log = null, force = false } = {}) {
   }
 }
 
-function pidOnPort(port) {
-  const script =
-    '$c=Get-NetTCPConnection -LocalPort ' + port +
-    ' -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1; if($c){$c.OwningProcess}';
+// ★ 异步查端口：powershell.exe 起一次要 ~1 秒，spawnSync 期间主线程全冻
+//   （见 src/powershell.js 顶部的实测数据）。停服务这种操作本来不需要卡住事件循环。
+//
+// ★ 2026-11-12 再改：换成 netstat。真机实测 Get-NetTCPConnection 一次 6.7 秒
+//   （起 powershell 2.2s + 加载 NetTCPIP 模块），netstat -ano 只要 94ms。
+//   停服务走这条路径时，6.7 秒直接顶穿 restart 的 8 秒预算，子进程没被杀掉，
+//   表现就是「重启之后端口还占着」。
+async function pidOnPort(port) {
+  const want = Number(port);
+  if (!Number.isInteger(want) || want <= 0) return 0;
   try {
-    const r = spawnSync('powershell.exe', ['-NoProfile', '-Command', script], { encoding: 'utf8', timeout: 15000 });
-    const pid = parseInt(String(r.stdout || '').trim(), 10);
-    return Number.isFinite(pid) && pid > 0 ? pid : 0;
+    const r = await runProc('netstat', ['-ano', '-p', 'TCP'], { timeoutMs: 10000 });
+    const text = String(r?.stdout || '');
+    for (const line of text.split(/\r?\n/)) {
+      if (!/LISTENING/i.test(line)) continue;
+      const cols = line.trim().split(/\s+/);
+      if (cols.length < 4) continue;
+      const local = cols[1] || '';
+      const idx = local.lastIndexOf(':');
+      if (idx < 0) continue;
+      if (Number(local.slice(idx + 1)) !== want) continue;
+      const pid = parseInt(cols[cols.length - 1], 10);
+      if (Number.isFinite(pid) && pid > 0) return pid;
+    }
+    return 0;
   } catch {
     return 0;
   }
@@ -197,7 +227,7 @@ function pidOnPort(port) {
  *   force=false：只停本进程拉起来的那一个
  *   force=true ：不管谁拉起来的，按端口找到进程一起停（设置界面「停止服务」用）
  */
-export function stopRvcService({ force = false } = {}) {
+export async function stopRvcService({ force = false } = {}) {
   const c = rvcConfig();
   let stopped = false;
   if (child) {
@@ -210,10 +240,17 @@ export function stopRvcService({ force = false } = {}) {
     stopped = true;
   }
   if (stopped && !force) return true;
-  const pid = pidOnPort(c.port);
+  const pid = await pidOnPort(c.port);
+  // 防自杀闸（2026-11-01 真机事故）：RVC 默认 URL 是 127.0.0.1:3211，console 端口自适应撞上
+  // 3211 时（3210 被别的实例占着），pidOnPort 找到的"RVC 服务"就是本进程的 HTTP server ——
+  // 下面的 taskkill /T /F 会把自己整棵进程树杀掉，现象是"stop() 卡死在半路、进程凭空消失"。
+  if (pid && pid === process.pid) {
+    console.warn('[rvc] 端口 ' + c.port + ' 上是自己（console 服务），不是 RVC —— 不杀（检查 audio.rvc.url 是否撞了 console 端口）');
+    return stopped;
+  }
   if (!pid) return stopped;
   try {
-    spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], { encoding: 'utf8', timeout: 15000 });
+    await runProc('taskkill', ['/PID', String(pid), '/T', '/F'], { timeoutMs: 15000 });
     stopped = true;
   } catch {
     /* ignore */
@@ -223,7 +260,7 @@ export function stopRvcService({ force = false } = {}) {
 
 /** 重启音色服务：停掉旧的，再按当前配置（模型/设备）重新拉起。 */
 export async function restartRvcService({ log = null } = {}) {
-  stopRvcService({ force: true });
+  await stopRvcService({ force: true });
   const deadline = Date.now() + 20000;
   while (Date.now() < deadline) {
     const h = await rvcHealth(700);
@@ -233,16 +270,21 @@ export async function restartRvcService({ log = null } = {}) {
   return ensureRvcService({ log, force: true });
 }
 
-/** 列出 rvc\models 里可用的音色模型（设置界面下拉用）。 */
+/**
+ * 列出 rvc\models 里可用的音色模型（设置界面下拉用）。
+ * label = 中文名（firefly→流萤），给 UI 显示；value 仍然是 name（英文文件名），
+ * 因为那是保存进 config 和拼 <name>.pth 路径的东西，不能换成中文。
+ */
 export function listRvcModels() {
-  const dir = path.join(ROOT, 'rvc', 'models');
+  const dir = path.join(ENGINE_ROOT, 'rvc', 'models');
   try {
     return fs
       .readdirSync(dir)
       .filter((f) => /\.pth$/i.test(f))
       .map((f) => {
         const st = fs.statSync(path.join(dir, f));
-        return { name: f.replace(/\.pth$/i, ''), file: f, sizeMB: Math.round(st.size / 1048576), mtime: st.mtimeMs };
+        const name = f.replace(/\.pth$/i, '');
+        return { name, label: rvcModelLabel(name), file: f, sizeMB: Math.round(st.size / 1048576), mtime: st.mtimeMs };
       })
       .sort((a, b) => a.name.localeCompare(b.name));
   } catch {
@@ -251,21 +293,48 @@ export function listRvcModels() {
 }
 
 /** 角色 key → RVC 模型名。sparkle（花火）的 pth 文件叫 huahuo，其余同名。 */
-const RVC_VOICE_ALIASES = { sparkle: 'huahuo', huahuo: 'huahuo' };
+// 流萤的 RVC 权重在 HF 上叫 firefly（Waterwzy/RVC-firefly-finetuning），
+// 而角色 key 是 liuying —— 不映射的话 rvcModelForVoice('liuying') 永远返回 null，
+// 一旦 GSV 挂了降级到千问 TTS，就会发出去一个没换声的嗓子。
+// 2026-11-08 起每个角色都有了自己的 pth（来源记录在 docs/语音人味-聊天参考音频落地-2026-11-08.md），
+// 别名表只剩 liuying→firefly 这一条真正必要的映射。
+// sparkle 曾指向 huahuo（当时只有花火的旧模型），现在 sparkle.pth 已就位，直接同名。
+const RVC_VOICE_ALIASES = {
+  hutao: ['hutao_ai40zh', 'hutao_ai48zh', 'hutao_p2', 'hutao'],
+  liuying: ['firefly', 'liuying'],
+};
 
 /**
  * 给定角色本音 key，返回 rvc\models 里**对得上**的那个模型名（没有则 null）。
  * ★ 为什么要这一步：以前 RVC 永远只换成 config.audio.rvc.model 那一个音色，
  *   请求纳西妲/流萤时也会被换成胡桃 —— 音色参数等于摆设。
- *   现在按角色找同名 pth，找不到就宁可不换（宁可没声音，也不要发错人的声音）。
+ *   现在按角色找同名 pth（或角色别名候选，如 hutao → hutao_ai48zh），
+ *   找不到就宁可不换（宁可没声音，也不要发错人的声音）。
  */
 export function rvcModelForVoice(voiceKey) {
-  const want = String(voiceKey || '').trim().toLowerCase();
-  if (!want) return null;
+  // 先归一化：群友/模型可能传中文名（"胡桃"）或大小写混乱（"Hutao"），
+  // 直接拼 .pth 会找不到 → 人声直通，而群里只看到"翻唱好了"。
+  const raw = String(voiceKey || '').trim();
+  if (!raw) return null;
   const available = listRvcModels().map((m) => m.name.toLowerCase());
-  const alias = RVC_VOICE_ALIASES[want] || want;
-  if (available.includes(alias)) return alias;
+  const rawLower = raw.toLowerCase();
+  // 直接传入真实模型文件名（如 hutao_ai48zh / hutao_p2）时精确命中
+  if (available.includes(rawLower)) return rawLower;
+  const want = (voiceKeyOf(raw) || raw).toLowerCase();
   if (available.includes(want)) return want;
+  // 同一角色有多个训练版本时，优先配置里指定的该角色权重（如 audio.svc.voiceModel = hutao_ai48zh）
+  try {
+    const cfgModel = String(getConfig()?.audio?.svc?.voiceModel || '').trim().toLowerCase();
+    if (cfgModel && available.includes(cfgModel)) {
+      const cfgKey = voiceKeyOf(cfgModel);
+      if (cfgKey === want || cfgModel.startsWith(`${want}_`)) return cfgModel;
+    }
+  } catch { /* 配置未就绪时走下方静态候选表 */ }
+  const aliases = RVC_VOICE_ALIASES[want];
+  const cands = Array.isArray(aliases) ? aliases : (aliases ? [aliases] : []);
+  for (const alias of cands) {
+    if (available.includes(alias)) return alias;
+  }
   return null;
 }
 

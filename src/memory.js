@@ -3,6 +3,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { DATA_DIR } from './config.js';
+import { writeJsonAtomic } from './atomic-write.js';
 import { rankEntries } from './recall.js';
 
 const MEMORY_DIR = path.join(DATA_DIR, 'memory');
@@ -30,17 +31,8 @@ function load(chatKey) {
 }
 
 function save(chatKey, state) {
-  fs.mkdirSync(MEMORY_DIR, { recursive: true });
-  const tmp = `${memoryFile(chatKey)}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(state, null, 1), 'utf8');
-  const target = memoryFile(chatKey);
-  try {
-    fs.renameSync(tmp, target);
-  } catch (error) {
-    if (!['EPERM', 'EBUSY', 'EACCES'].includes(error?.code)) throw error;
-    try { fs.rmSync(target, { force: true }); } catch { /* retry below */ }
-    fs.renameSync(tmp, target);
-  }
+  // P0-3：改用唯一实现。
+  writeJsonAtomic(memoryFile(chatKey), state, { pretty: 1 });
 }
 
 export class MemoryStore {

@@ -46,7 +46,7 @@ check('⑤ integrity 记录为 corrupt 且带上隔离路径',
 
 // ── ⑥ 好配置：不许误伤 ──────────────────────────────────────────────
 fs.writeFileSync(CONFIG_FILE, JSON.stringify({
-  persona: { botName: '大肥鱼', roleText: 'x'.repeat(200), masterQQ: '10000001' },
+  persona: { botName: '大肥鱼', roleText: 'x'.repeat(200), masterQQ: '' },
   allow: { groups: ['10001'] }
 }), 'utf8');
 const cfg2 = loadConfig();
@@ -78,7 +78,7 @@ check('⑪ 身份闸能识别"截断"（短 roleText 也算问题）',
 
 // ── ⑫ BOM：Windows 记事本存出来的文件不能被当成损坏 ───────────────────
 fs.writeFileSync(CONFIG_FILE, '\uFEFF' + JSON.stringify({
-  persona: { botName: 'BOM鱼', roleText: 'y'.repeat(200), masterQQ: '10000001' }
+  persona: { botName: 'BOM鱼', roleText: 'y'.repeat(200), masterQQ: '' }
 }), 'utf8');
 const cfg4 = loadConfig();
 check('⑫ 带 UTF-8 BOM 的配置能正常读（不算损坏）',

@@ -10,7 +10,8 @@ const ok = (name, fn) => {
 };
 
 const {
-  classifyUrl, parseMusicTitle, pickBestTrack, pickUrlFromText, linkSupportSummary
+  classifyUrl, parseMusicTitle, pickBestTrack, pickUrlFromText, linkSupportSummary, isQqCardUrl,
+  formatWantsVideo
 } = await import('../src/link-audio.js');
 
 console.log('\n[链接] 站点分流');
@@ -47,6 +48,17 @@ ok('YouTube / 抖音 → video', () => {
 });
 ok('不认识的站点 → unknown（不硬试）', () => {
   assert.equal(classifyUrl('https://example.com/article/1').kind, 'unknown');
+});
+ok('QQ 小程序卡片中转链 → qqcard（不是直链，也不是网页）', () => {
+  const CARD = 'https://qq.ugcimg.cn/v1/kgij0dgogojudbgdrb7hf10aj154bbcan7os6pagm3kccede31mln19n5mm3fo1cq4h4n14hc3t2ahjg1g0mr9krb41kirh5gh0vbq19lgsfuqotvq1b1mskq9j531cm5ba1sp7e2118ko9ageub6jq93v4/e9vf2tsqr6j29hl2kodb3vah1c';
+  assert.equal(classifyUrl(CARD).kind, 'qqcard');
+  assert.equal(classifyUrl(CARD).site, 'qq.ugcimg.cn');
+  assert.equal(isQqCardUrl(CARD), true);
+});
+ok('qq.ugcimg.cn 的伪装域不许被当成卡片', () => {
+  assert.equal(isQqCardUrl('https://qq.ugcimg.cn.evil.com/a.jpg'), false);
+  assert.equal(isQqCardUrl('https://notqq.ugcimg.cn/a.jpg'), false);
+  assert.equal(isQqCardUrl('随便一句话'), false);
 });
 ok('非 http 链接直接判无效', () => {
   assert.equal(classifyUrl('ftp://a/b.mp3').kind, 'invalid');
@@ -143,6 +155,20 @@ ok('支持范围一句话里同时提到视频站和音乐平台', () => {
   const s = linkSupportSummary();
   assert.match(s, /B站/);
   assert.match(s, /网易云|QQ音乐/);
+});
+
+console.log('\n[链接] 下游要音轨还是要画面');
+ok('分镜图那条路的 -f 表达式（worstvideo…）判成"要画面"', () => {
+  // 回归：以前这里用 /\bvideo\b/ 匹配不上 worstvideo，近路静默给回纯音轨，
+  // 于是抽帧全空、报「一张分镜图都没拼出来」。
+  assert.equal(formatWantsVideo('worstvideo[height<=480]/worstvideo/worst[height<=480]/worst'), true);
+  assert.equal(formatWantsVideo('bv*[height<=480]+ba'), true);
+  assert.equal(formatWantsVideo('bestvideo'), true);
+});
+ok('音轨默认值 / 显式 ba 表达式判成"要音轨"', () => {
+  assert.equal(formatWantsVideo(''), false);
+  assert.equal(formatWantsVideo('ba[ext=m4a]/ba[ext=mp4]/ba/b'), false);
+  assert.equal(formatWantsVideo('worstaudio'), false);
 });
 
 console.log('\n[链接] 结果 ' + pass + ' 通过 / ' + fail + ' 失败');

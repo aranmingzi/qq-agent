@@ -20,7 +20,7 @@ export const PLUGIN_API_VERSION = 1;
  * 宿主自身版本（用于清单 `engines.qqagent` 的兼容判断）。
  * ⚠️ 必须与 package.json 的 version 同步；改一处就改两处（有测试盯着）。
  */
-export const HOST_VERSION = '1.0.0';
+export const HOST_VERSION = '1.3.21';
 
 function parseVer(v) {
   const m = String(v ?? '').trim().replace(/^v/i, '').match(/^(\d+)(?:\.(\d+))?(?:\.(\d+))?/);

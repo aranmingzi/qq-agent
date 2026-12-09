@@ -103,6 +103,12 @@ function JudgeRow({ item }: { item: GateDecision }) {
   // 寻址（v4：她在旁听，还是被叫到了）—— 这是"她为什么没接这句"最常见的原因
   if (item.toOther) chips.push('对别人说');
   else if (item.sideTalk) chips.push('两人在对谈');
+  // 分寸（v5，"我说太多了 / 我该多说点"）—— 只在真的调过时才显示：
+  // 每一条决策都挂个"适中"看久了等于没有。
+  if (signals && signals.selfRatio !== undefined && item.selfTalkMul !== undefined && item.selfTalkMul !== 1) {
+    const pct = Math.round(signals.selfRatio * 100);
+    chips.push(item.selfTalkMul > 1 ? `我该多说点 ${pct}%` : `我话太多 ${pct}%`);
+  }
 
   return (
     <li className="px-4 py-3">

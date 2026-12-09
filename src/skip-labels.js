@@ -148,6 +148,18 @@ export const SKIP_LABELS = Object.freeze({
     hint: '这一分钟/小时的发言额度用完了，开跑前就放弃，**没花模型钱**。',
     action: '经常撞说明额度设太低，或模型话太密。',
     spent: false
+  },
+  [SKIP_STAGES.TOOL_DENIED]: {
+    label: '动作被拒',
+    hint: '模型想调一个这一轮不允许的工具，被动作权限挡下了 —— 它拿到了中文拒绝原因，会换个方式。',
+    action: '偶发是正常的（群友让它做主人专属的事）；一直出现就查 tools.policy 或主人号是不是没配对。',
+    spent: true
+  },
+  [SKIP_STAGES.REPLY_BUDGET]: {
+    label: '说够了',
+    hint: '这一批本来想插一嘴，但这个群本小时的主动发言额度已经用完 —— 没调模型，没花钱。',
+    action: '嫌它话少就调高 gate.replyBudget.perHourTarget；嫌它话多就调低。@ 和私聊不受这条限制。',
+    spent: false
   }
 });
 

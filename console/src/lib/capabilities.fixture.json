@@ -1,5 +1,5 @@
 {
-  "total": 34,
+  "total": 45,
   "tools": [
     {
       "name": "send_message",
@@ -11,7 +11,13 @@
         "replyToMessageId",
         "atUserId",
         "atName"
-      ]
+      ],
+      "policy": {
+        "scope": "write",
+        "risk": "low",
+        "where": "any",
+        "why": "发文字是主通道，不限制"
+      }
     },
     {
       "name": "send_sticker",
@@ -22,7 +28,13 @@
         "stickerId",
         "replyToMessageId",
         "atUserId"
-      ]
+      ],
+      "policy": {
+        "scope": "write",
+        "risk": "low",
+        "where": "any",
+        "why": "发表情有独立的每轮/每分钟额度，由 sticker-quota 管"
+      }
     },
     {
       "name": "send_image",
@@ -33,20 +45,49 @@
         "imageUrl",
         "replyToMessageId",
         "atUserId"
-      ]
+      ],
+      "policy": {
+        "scope": "write",
+        "risk": "medium",
+        "where": "any",
+        "why": "会往群里贴外链图片，图片本身走 egress 的安全校验"
+      }
     },
     {
       "name": "schedule_task",
       "group": "其它",
-      "description": "【主人专属】设置/查看/取消**定时任务**：到点机器人会主动发消息给主人，或执行提醒。主人说「X点提醒我…」「每天X点告诉我…」「每周X提醒我…」「N分钟后叫我…」时用它。\n时间由你来理解并换算成绝对时间：now 是当前时间，把「明天早上8点」「3小时后」等换算成 at（ISO 本地时间字符串，如 2026-09-14T08:00:00）。\naction=create（默认）新建；list 查看",
+      "description": "【主人专属】设置/查看/取消**定时任务**：到点机器人会主动发消息给主人，或执行提醒。主人说「X点提醒我…」「每天X点告诉我…」「每周X提醒我…」「N分钟后叫我…」「监督我一星期」时用它。\n⚠️ 你只要答应了\"以后/每天/每周/到点\"要主动做的事，就必须当场调用本工具建好任务再回话 —— 只口头说\"记好了\"而没建任务，到点什么都不会发生。\n时间由你来理解并换算成绝对时间：now 是当前时间，把「",
       "masterOnly": true,
       "params": [
         "action",
         "text",
         "at",
         "repeat",
+        "days",
         "taskId"
-      ]
+      ],
+      "policy": {
+        "scope": "master",
+        "risk": "medium",
+        "where": "any",
+        "why": "定时任务会主动给主人发消息，群友不该能设"
+      }
+    },
+    {
+      "name": "wait_for_mention",
+      "group": "其它",
+      "description": "【暂时安静，等被点名再开口】群聊里这一轮没什么好接的，但又不想彻底失联时用它：接下来一段时间（默认 20 分钟）除非有人 @你、叫你名字、引用你，否则不会被叫醒。私聊不要用。用完之后这一轮直接结束，不要再发消息。",
+      "masterOnly": false,
+      "params": [
+        "minutes",
+        "note"
+      ],
+      "policy": {
+        "scope": "control",
+        "risk": "low",
+        "where": "any",
+        "why": "只是让自己安静一段时间，随时会被 @ 解除"
+      }
     },
     {
       "name": "receive_file",
@@ -56,7 +97,13 @@
       "params": [
         "messageId",
         "fileIndex"
-      ]
+      ],
+      "policy": {
+        "scope": "master",
+        "risk": "medium",
+        "where": "any",
+        "why": "把 QQ 文件下载到本机磁盘 —— 文件来源不可控，只认主人"
+      }
     },
     {
       "name": "send_file",
@@ -66,17 +113,29 @@
       "params": [
         "filePath",
         "fileName"
-      ]
+      ],
+      "policy": {
+        "scope": "master",
+        "risk": "high",
+        "where": "any",
+        "why": "把本机磁盘上的文件发出去 —— 唯一能\"外带\"的通道，只能主人用"
+      }
     },
     {
       "name": "list_stickers",
       "group": "消息与互动",
-      "description": "查看/搜索你的 QQ 收藏表情（含备注和你的本地笔记）。",
+      "description": "查看/搜索表情库（含备注、场景标签和用法）。query 直接填场景词最有效，例如 嘲讽/无语/夸赞/撒娇/吐槽/AI话题/笑/哭。",
       "masterOnly": false,
       "params": [
         "query",
         "limit"
-      ]
+      ],
+      "policy": {
+        "scope": "read",
+        "risk": "low",
+        "where": "any",
+        "why": "只查表情库"
+      }
     },
     {
       "name": "get_sticker_image",
@@ -85,7 +144,13 @@
       "masterOnly": false,
       "params": [
         "stickerId"
-      ]
+      ],
+      "policy": {
+        "scope": "read",
+        "risk": "low",
+        "where": "any",
+        "why": "要看图，没配视觉模型时挂出来只会让模型反复试"
+      }
     },
     {
       "name": "sticker_note",
@@ -97,7 +162,13 @@
         "note",
         "tags",
         "usage"
-      ]
+      ],
+      "policy": {
+        "scope": "write",
+        "risk": "low",
+        "where": "any",
+        "why": "会改表情库里的理解记录"
+      }
     },
     {
       "name": "collect_sticker",
@@ -107,20 +178,33 @@
       "params": [
         "messageId",
         "note"
-      ]
+      ],
+      "policy": {
+        "scope": "write",
+        "risk": "low",
+        "where": "any",
+        "why": "会往表情库里加东西"
+      }
     },
     {
       "name": "send_voice",
       "group": "其它",
-      "description": "把一句话用语音发出去（作为 QQ 语音消息）。优先用角色本音（胡桃/纳西妲/花火，来自官方微调模型），失败时降级普通 TTS+音色转换。一条消息只能一条语音、不能带文字：想同时说话就先用 send_message 单独发文字。文本要短（建议 ≤120 字，最多 300 字），别拿它念长文；被要求\"说句话/用语音\"、或想带情绪语气时用它，别频繁发。",
+      "description": "把一句话用语音发出去（作为 QQ 语音消息）。优先用角色本音（胡桃/纳西妲/花火/流萤/芙宁娜/神里绫华，来自官方微调模型），失败时降级普通 TTS+音色转换。一条消息只能一条语音、不能带文字：想同时说话就先用 send_message 单独发文字。文本要短（30~50 字最像人，超过 80 字就分两条或改用文字），别拿它念长文；被要求\"说句话/用语音\"、或想带情绪语气时用它，别频繁发。",
       "masterOnly": false,
       "params": [
         "text",
         "voice",
         "style",
+        "emotion",
         "replyToMessageId",
         "atUserId"
-      ]
+      ],
+      "policy": {
+        "scope": "write",
+        "risk": "medium",
+        "where": "any",
+        "why": "语音合成要烧算力，且有独立的每分钟额度"
+      }
     },
     {
       "name": "sing_convert",
@@ -134,7 +218,13 @@
         "mix",
         "engine",
         "replyToMessageId"
-      ]
+      ],
+      "policy": {
+        "scope": "write",
+        "risk": "medium",
+        "where": "any",
+        "why": "要跑音色转换，是重任务"
+      }
     },
     {
       "name": "play_song",
@@ -146,7 +236,13 @@
         "random",
         "asVoice",
         "replyToMessageId"
-      ]
+      ],
+      "policy": {
+        "scope": "write",
+        "risk": "medium",
+        "where": "any",
+        "why": "会往群里推音频文件并占用点歌队列"
+      }
     },
     {
       "name": "sing_lyrics",
@@ -173,7 +269,13 @@
         "messageId",
         "url",
         "replyToMessageId"
-      ]
+      ],
+      "policy": {
+        "scope": "write",
+        "risk": "medium",
+        "where": "any",
+        "why": "要调 TTS/歌声模型，耗时且花钱"
+      }
     },
     {
       "name": "sing_cover",
@@ -190,7 +292,13 @@
         "dry",
         "full",
         "replyToMessageId"
-      ]
+      ],
+      "policy": {
+        "scope": "write",
+        "risk": "medium",
+        "where": "any",
+        "why": "要分轨+转换+混音，最重的一条链路"
+      }
     },
     {
       "name": "send_poke",
@@ -201,14 +309,57 @@
         "targetUserId",
         "targetName",
         "reason"
-      ]
+      ],
+      "policy": {
+        "scope": "write",
+        "risk": "low",
+        "where": "any",
+        "why": "拍一拍有拍人冷却与\"刚拍过会被拦\"，由 gesture 层管"
+      }
+    },
+    {
+      "name": "react_to_message",
+      "group": "其它",
+      "description": "给某条消息贴一个表情回应（QQ 那种挂在小气泡右下角的回应，不是发一张表情包）。它几乎不占额度、也不会打断对话节奏，是「我不打算开口，但我在」最自然的方式 —— 群友报个好消息、说句好笑的话、发张图，你只点头不想接话时用它。同一轮别连贴三个：真人不会给每条消息都点一下。",
+      "masterOnly": false,
+      "params": [
+        "messageId",
+        "reaction"
+      ],
+      "policy": {
+        "scope": "write",
+        "risk": "low",
+        "where": "any",
+        "why": "贴表情是低干扰的\"我在\"信号；只报一个表情、不改任何内容，协议端不支持时自动降级"
+      }
+    },
+    {
+      "name": "recall_message",
+      "group": "其它",
+      "description": "撤回自己刚发的一条消息。只在「话说错了/说漏了/发重复了」时用 —— 真人也只在刚发出去那一下才撤得回来，超过两分钟就撤不动了。不要用它来掩盖正常说过的话。",
+      "masterOnly": false,
+      "params": [
+        "messageId"
+      ],
+      "policy": {
+        "scope": "write",
+        "risk": "medium",
+        "where": "any",
+        "why": "撤回不可逆：只许撤自己发的、且在两分钟窗口内，判据在 recall-rule.js 里可测"
+      }
     },
     {
       "name": "queue_status",
       "group": "其它",
       "description": "查当前会话的点歌队列：正在唱哪首、进度、还要多久，以及后面排了几首。群友问「还要多久」「排队排到哪了」「唱到哪首了」时用；自己不用主动查。",
       "masterOnly": false,
-      "params": []
+      "params": [],
+      "policy": {
+        "scope": "read",
+        "risk": "low",
+        "where": "any",
+        "why": "只查点歌队列状态，不改任何东西"
+      }
     },
     {
       "name": "cancel_song",
@@ -217,17 +368,49 @@
       "masterOnly": false,
       "params": [
         "jobId"
-      ]
+      ],
+      "policy": {
+        "scope": "write",
+        "risk": "low",
+        "where": "any",
+        "why": "只影响本会话队列，安全"
+      }
     },
     {
       "name": "get_recent_messages",
       "group": "信息获取",
-      "description": "往前翻当前会话的更多历史消息（提示词里只带了最近一段；需要更早的上下文时用）。返回带 messageId（就是聊天记录里的 #数字），可用于引用或看图。",
+      "description": "往前翻当前会话的更多历史消息（提示词里只带了最近一段；需要更早的上下文时用）。返回带 messageId（就是聊天记录里的 #数字），可用于引用或看图。只想找某句话/某个链接时，用 search_messages 更快。",
       "masterOnly": false,
       "params": [
         "limit",
         "offset"
-      ]
+      ],
+      "policy": {
+        "scope": "read",
+        "risk": "low",
+        "where": "any",
+        "why": "只读本会话历史"
+      }
+    },
+    {
+      "name": "search_messages",
+      "group": "其它",
+      "description": "按关键词搜当前会话的历史（比一页页翻 get_recent_messages 省 token）。多个关键词用空格分隔，全部命中才算；返回新的在前。想起「上次那个链接/那个人说的那句话」时用它——内存里只有最近 2000 条，更早的会自动去归档里找。命中满页会给 nextBefore，把它填回 before 就是再往前一页。搜不到就如实说没印象，绝对不要编。",
+      "masterOnly": false,
+      "params": [
+        "keyword",
+        "sender",
+        "limit",
+        "before",
+        "after",
+        "scan"
+      ],
+      "policy": {
+        "scope": "read",
+        "risk": "low",
+        "where": "any",
+        "why": "只读本会话历史"
+      }
     },
     {
       "name": "get_active_members",
@@ -236,7 +419,13 @@
       "masterOnly": false,
       "params": [
         "limit"
-      ]
+      ],
+      "policy": {
+        "scope": "read",
+        "risk": "low",
+        "where": "any",
+        "why": "只读成员列表"
+      }
     },
     {
       "name": "get_message_detail",
@@ -245,27 +434,46 @@
       "masterOnly": false,
       "params": [
         "messageId"
-      ]
+      ],
+      "policy": {
+        "scope": "read",
+        "risk": "low",
+        "where": "any",
+        "why": "只读单条消息"
+      }
     },
     {
       "name": "qwen_vision",
       "group": "其它",
-      "description": "使用独立 Qwen-VL 识别图片并返回文字结果。可用 messageId 读取当前会话图片，或直接传 imageUrl。适合主模型不支持图片输入、OCR、截图和图表理解。",
+      "description": "使用独立的视觉模型识别图片并返回文字结果（截图/图表/OCR 走精度优先通道）。可用 messageId 读取当前会话图片，或直接传 imageUrl。适合主模型不支持图片输入、需要准确念出图上文字时。",
       "masterOnly": false,
       "params": [
         "messageId",
         "imageUrl",
         "prompt"
-      ]
+      ],
+      "policy": {
+        "scope": "read",
+        "risk": "medium",
+        "where": "any",
+        "why": "独立视觉通道，没有 key 时调用必然失败"
+      }
     },
     {
       "name": "get_message_images",
       "group": "信息获取",
-      "description": "查看某条消息里的图片/表情（视觉模型可以直接看懂）。消息文本出现 [图片] 时可用。id 用聊天记录里每条消息前的 #数字。",
+      "description": "查看某条消息里的图片/表情/视频（视觉模型可以直接看懂）。消息文本出现 [图片] 或 [视频] 时就用它：视频会取一帧画面（看得到拍的是什么，听不到声音、看不到过程）。id 用聊天记录里每条消息前的 #数字。",
       "masterOnly": false,
       "params": [
-        "messageId"
-      ]
+        "messageId",
+        "focus"
+      ],
+      "policy": {
+        "scope": "read",
+        "risk": "low",
+        "where": "any",
+        "why": "要视觉模型，没配就挂出来只会让模型反复试"
+      }
     },
     {
       "name": "voice_to_text",
@@ -274,7 +482,13 @@
       "masterOnly": false,
       "params": [
         "messageId"
-      ]
+      ],
+      "policy": {
+        "scope": "read",
+        "risk": "low",
+        "where": "any",
+        "why": "要 ASR，关掉后调用必然失败"
+      }
     },
     {
       "name": "memory_append",
@@ -285,7 +499,31 @@
         "category",
         "content",
         "target"
-      ]
+      ],
+      "policy": {
+        "scope": "write",
+        "risk": "low",
+        "where": "any",
+        "why": "轻量记忆，下次自己会看到"
+      }
+    },
+    {
+      "name": "update_affinity",
+      "group": "其它",
+      "description": "记一笔你对某个人的观感变化（好感度）。什么时候用：他刚做了一件让你明显改观的事 —— 帮了你、认真谢你、跟你聊到心里去、当众护着你，或者反过来嘲讽你、拿你开涮过了火、把你当工具使唤。**不要什么时候用**：日常闲聊、他多说两句、他说了句「厉害」这种随口的话。那些系统自己会记，这里只留给「值得记一笔」的转折点。一次对话最多调一次，别把分数当积分刷。direction 四档：strong_positi",
+      "masterOnly": false,
+      "params": [
+        "targetUserId",
+        "targetName",
+        "direction",
+        "reason"
+      ],
+      "policy": {
+        "scope": "write",
+        "risk": "low",
+        "where": "any",
+        "why": "改的是\"你对他的观感\"，工具内部有单笔上限、每日笔数上限，且不进提示词原文"
+      }
     },
     {
       "name": "memory_query",
@@ -294,7 +532,13 @@
       "masterOnly": false,
       "params": [
         "category"
-      ]
+      ],
+      "policy": {
+        "scope": "read",
+        "risk": "low",
+        "where": "any",
+        "why": "只读当前会话的轻量记忆，不改任何东西"
+      }
     },
     {
       "name": "memory_remove",
@@ -305,7 +549,46 @@
         "category",
         "content",
         "target"
-      ]
+      ],
+      "policy": {
+        "scope": "write",
+        "risk": "low",
+        "where": "any",
+        "why": "删一条轻量记忆"
+      }
+    },
+    {
+      "name": "memory_forget",
+      "group": "其它",
+      "description": "把某条长期记忆（对某个人的事实 / 对某个群的印象）打上墓碑：她从此不再想起，也不再被重新学到。**只有对方本人明确说\"忘掉/删掉/别记着\"时才能调用** —— 主动替人遗忘是越权。传 match=要忘掉的内容关键词（按原文包含匹配）。已经淡出休眠的条目同样可以被显式忘掉。记录本体保留（不物理删除），但永远退出召回。",
+      "masterOnly": false,
+      "params": [
+        "match",
+        "target"
+      ],
+      "policy": {
+        "scope": "write",
+        "risk": "medium",
+        "where": "any",
+        "why": "打墓碑是不可逆的，工具内部另有\"只有对方本人要求才允许\"的判据"
+      }
+    },
+    {
+      "name": "diary",
+      "group": "其它",
+      "description": "你自己的日记（每天一篇，程序自动写）。action=read：读最近几天的日记，days 默认 3，也可传 date（YYYY-MM-DD）；action=write：让程序把某天（默认今天）的聊天整理成一篇日记，同一天已写过就不会重写。别人问「你昨天日记写了啥」「你还记得昨天吗」时用 read 拿真内容，绝对不要凭空编日记。",
+      "masterOnly": false,
+      "params": [
+        "action",
+        "days",
+        "date"
+      ],
+      "policy": {
+        "scope": "read",
+        "risk": "low",
+        "where": "any",
+        "why": "读自己的日记"
+      }
     },
     {
       "name": "report_feedback",
@@ -315,16 +598,48 @@
       "params": [
         "level",
         "message"
-      ]
+      ],
+      "policy": {
+        "scope": "write",
+        "risk": "low",
+        "where": "any",
+        "why": "写给管理员看，不影响聊天"
+      }
     },
     {
       "name": "search_meme",
       "group": "其它",
-      "description": "查询本地网络梗库，返回释义、语气和用法。遇到不确定的网络梗先用它；没有结果再调 web_search。",
+      "description": "查梗。三级顺序：①这个群自己确认过的梗 → ②梗百科（6792 条公开词条，离线毫秒级）→ ③本地没有才联网。遇到没有十足把握的网络新词、缩写、谐音、黑话，先调它再决定怎么回 —— 别硬猜、别把两个不相干的梗拼一起。查到之后**先接梗、别科普**：照【怎么用 / 怎么接】用一句，像本来就会；只有对方明确问「这是什么梗/啥意思」才解释出处，一两句就够。",
       "masterOnly": false,
       "params": [
-        "keyword"
-      ]
+        "keyword",
+        "online"
+      ],
+      "policy": {
+        "scope": "read",
+        "risk": "low",
+        "where": "any",
+        "why": "查梗，只读"
+      }
+    },
+    {
+      "name": "propose_meme",
+      "group": "其它",
+      "description": "把一个新出现的网络梗记成「候选」。只有群里确实有人用、且你能说清意思和用法时才提；提了也**不算你会了**，要等人工确认。日常聊天不需要调它，遇到真没见过的梗才用。",
+      "masterOnly": false,
+      "params": [
+        "key",
+        "meaning",
+        "usage",
+        "aliases",
+        "tone"
+      ],
+      "policy": {
+        "scope": "write",
+        "risk": "low",
+        "where": "any",
+        "why": "只写\"候选\"库，候选永远进不了提示词"
+      }
     },
     {
       "name": "escalate_reasoning",
@@ -333,16 +648,46 @@
       "masterOnly": false,
       "params": [
         "reason"
-      ]
+      ],
+      "policy": {
+        "scope": "control",
+        "risk": "medium",
+        "where": "any",
+        "why": "会换到贵模型，没开路由时不该挂出来"
+      }
     },
     {
       "name": "web_search",
       "group": "信息获取",
-      "description": "联网搜索，返回标题/URL/摘要列表。适用：实时信息、新闻热点、网络用语/梗的含义、自己不确定的事实。可以换关键词连续搜 2~3 次；对最相关的 1~2 个结果用 web_fetch 读正文，不要只看摘要。",
+      "description": "联网搜索，返回标题/URL/摘要。不认识的梗、人名、外号、缩写、主播选手明星、只听过一耳朵的事，先搜再说，别硬猜。知道该去哪查就带 platform：bilibili=查梗怎么来的/UP主解说/谁在带（查\"这人是谁\"加 type=user 搜 UP主），douyin=抖音那边的热梗和网红，weibo=事件时间线和现场，zhihu=看\"如何看待XX\"，xiaohongshu=找笔记。一个平台没查到就",
       "masterOnly": false,
       "params": [
-        "query"
-      ]
+        "query",
+        "platform",
+        "type"
+      ],
+      "policy": {
+        "scope": "read",
+        "risk": "low",
+        "where": "any",
+        "why": "联网开关关掉时不该挂出来"
+      }
+    },
+    {
+      "name": "hot_board",
+      "group": "信息获取",
+      "description": "看此刻各平台的热搜/热门榜（微博、知乎、B站、抖音）。群友在聊\"今天那个事/那个瓜\"你插不上话，先看一眼再开口，别问\"什么事\"。也能拿它判断一个词是不是这两天刚火起来的：榜上有=正热，榜上没有=可能过气了或者还没出圈。",
+      "masterOnly": false,
+      "params": [
+        "platform",
+        "limit"
+      ],
+      "policy": {
+        "scope": "read",
+        "risk": "low",
+        "where": "any",
+        "why": "看各平台热搜，同样是联网读；联网关掉时挂出来只会让它空查"
+      }
     },
     {
       "name": "web_fetch",
@@ -351,16 +696,48 @@
       "masterOnly": false,
       "params": [
         "url"
-      ]
+      ],
+      "policy": {
+        "scope": "read",
+        "risk": "medium",
+        "where": "any",
+        "why": "直接抓网页正文，外部内容入口"
+      }
+    },
+    {
+      "name": "watch_video",
+      "group": "其它",
+      "description": "看懂一个视频链接大概讲了什么（B站 / YouTube / 抖音 / 西瓜 / 微博等）。群友甩链接、或有人问「这视频讲了啥」「这个值得看吗」时用。会去抓标题、简介、章节、字幕、弹幕、热评，并把整条语音转成带时间轴的文字（讲解类视频主要靠这个，官方字幕命中时直接用字幕）；语音太少时自动拼分镜图看全片画面。拿到什么材料、缺什么材料一并告诉你——缺的部分不要自己脑补。回答时优先引用转写里的时间点（几分",
+      "masterOnly": false,
+      "params": [
+        "url",
+        "title",
+        "focus",
+        "keyframes",
+        "from",
+        "to"
+      ],
+      "policy": {
+        "scope": "read",
+        "risk": "low",
+        "where": "any",
+        "why": "视频开关关掉时不该挂出来"
+      }
     },
     {
       "name": "finish",
       "group": "其它",
-      "description": "明确结束本次处理（表示你看完了、决定了下一步）。看完不打算说话时调用它（summary 写一句给自己看的理由）；说完话想收尾时也可以调用。不调用也可以——直接结束文本输出同样代表结束。",
+      "description": "明确结束本次处理。**只在你决定不说话时用**（summary 写一句给自己的理由）；已经发过消息就直接结束，不要再调它。不调用也完全可以——文本输出结束本身就代表结束。",
       "masterOnly": false,
       "params": [
         "summary"
-      ]
+      ],
+      "policy": {
+        "scope": "control",
+        "risk": "low",
+        "where": "any",
+        "why": "只是标记本轮结束"
+      }
     },
     {
       "name": "dsh_task",
@@ -370,7 +747,28 @@
       "params": [
         "task",
         "taskName"
-      ]
+      ],
+      "policy": {
+        "scope": "master",
+        "risk": "high",
+        "where": "any",
+        "why": "能在本机执行 agent 任务（写文件、跑命令）—— 权限只该挂在主人身上"
+      }
+    },
+    {
+      "name": "load_tools",
+      "group": "其它",
+      "description": "装载暂时没挂出来的工具包。群聊里为了省上下文，唱歌/点歌、表情库管理、网页正文、看视频、查梗、发图片、收发文件、遗忘记忆、定时任务、深度推理这些工具默认不挂着 —— 需要时先调本工具装载，**下一轮就能直接调那些工具**。pack：song=唱歌点歌翻唱；stickerBox=翻/记/收藏表情；webRead=打开链接正文、看视频；meme=查梗记梗；image=发图片；file=收发文件；for",
+      "masterOnly": false,
+      "params": [
+        "pack"
+      ],
+      "policy": {
+        "scope": "control",
+        "risk": "low",
+        "where": "any",
+        "why": "工具全挂着的时候它无事可做，纯噪声"
+      }
     }
   ]
 }
